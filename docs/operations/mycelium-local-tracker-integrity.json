@@ -1,0 +1,1130 @@
+{
+  "release": "hold",
+  "date_utc": "2027-01-01",
+  "scope": "Single Apple silicon Mac. Generated files in disposable pools, isolated same-user processes, loopback trackers, synthetic mailbox and practice budget. No real profiles or external services.",
+  "previous_build": {
+    "executables": {
+      "myceliumd": "38a98e25da6ae1e4f9e438e9c6f5f262a923f2886ce941d82c0b71530b4b58d8",
+      "mycelium-renewald": "faf4f722a965b1c9287c774471635eacd0559320482732a0b14be152ca8ef230",
+      "monarr-storaged": "0763162899629bcc927bd8f6bb832643fa97d610871b1c53845358a88ae1bae3",
+      "monarrbt": "5677106f7b7862e68cdbb576140be862d751624f7e1d3bed88544652b51e1798",
+      "monarr": "25d62e95689d805fb4e14362883b7f718170c09e69dd982433ecc67f30808d02",
+      "test_helper": "56b29d73310e6d21b790c9831d038fa0dd38d9b04ba7893bd5cd2d43d9afe7c7",
+      "membership_helper": "663e13546af01bfc06d0b85c489e2fffd4536e6dbb65ffe8abfdc532c307ef32"
+    },
+    "observed_failure": "A failed proof left a changed file marked verified. A changed file during a tracker pause was also still marked verified and sent another availability update.",
+    "test": "verify_mycelium_tracker_integrity.py"
+  },
+  "prefix_read_test": {
+    "name": "complete_boundary_comparison_reads",
+    "prefix_bytes": 262181,
+    "distinct_complete_sources": 100,
+    "largest_append_bytes": 16347,
+    "source_batch_size": 8,
+    "comparison_bytes_only": true,
+    "results": [
+      {
+        "changed_position": "end",
+        "baseline_comparison_bytes": 52441250,
+        "current_comparison_bytes": 3707834,
+        "reduction_percent": 92.9
+      },
+      {
+        "changed_position": "start",
+        "baseline_comparison_bytes": 3281850,
+        "current_comparison_bytes": 1856442,
+        "reduction_percent": 43.4
+      },
+      {
+        "changed_position": "interior",
+        "baseline_comparison_bytes": 52433850,
+        "current_comparison_bytes": 29631503,
+        "reduction_percent": 43.5
+      }
+    ]
+  },
+  "packaged": {
+    "bundle": {
+      "created": false,
+      "executable_sha256": {
+        "monarr": "f4eb8eaf9b028dc3b92cbdd3fcd695c1e4761075d152895cc0716f748836894c",
+        "monarr-storaged": "8b2300967726d94ebd350098466b91f957e272ea1be1a12ab97f2637222da300",
+        "monarrbt": "630d0febd6abdedaa8d57d39b0c7d72e9b551439d4eeb98d3390036edefaf5e2",
+        "mycelium-renewald": "66e518f190fa93621b90b62acc1207bff21b9d73c99287983c48eca0fcf0b529",
+        "myceliumd": "9b3e30054a96043395a873dd16ad1a2143e5e1d1809e27315236f4fa87c6506a"
+      },
+      "manifest_sha256": "bbfa090b17b0284cf3b7fd823fdae4a8cc3b95b7801b9c3d626c2b929e6f263d",
+      "release": "monarr-v0.1.4-darwin-arm64",
+      "signed": false,
+      "version": "0.1.4"
+    },
+    "loopback": true,
+    "orders": [
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "myceliumd",
+          "monarrbt",
+          "monarr"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 3,
+            "b": 3
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 49152
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 65536
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      },
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "myceliumd",
+          "monarr",
+          "monarrbt"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 3,
+            "b": 3
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 49194
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 65578
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      },
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "monarrbt",
+          "myceliumd",
+          "monarr"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 3,
+            "b": 3
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 32810
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 49194
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      },
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "monarrbt",
+          "monarr",
+          "myceliumd"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 3,
+            "b": 3
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 49152
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 65536
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      },
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "monarr",
+          "myceliumd",
+          "monarrbt"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 3,
+            "b": 3
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 49152
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 65536
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      },
+      {
+        "bindings": 4,
+        "fresh_tracker_identities": 2,
+        "names": 2,
+        "order": [
+          "monarr",
+          "monarrbt",
+          "myceliumd"
+        ],
+        "original_inode_preserved": true,
+        "physical_files": 1,
+        "reads_during_outages": {
+          "monarr": {
+            "a": 2,
+            "b": 2
+          },
+          "myceliumd": {
+            "a": 2,
+            "b": 2
+          },
+          "owner": {
+            "a": 2,
+            "b": 2
+          }
+        },
+        "resumed_jobs": {
+          "a": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 16426
+          },
+          "b": {
+            "announces": 3,
+            "periodic": 1,
+            "stopped_acknowledged": true,
+            "wire_bytes": 32810
+          }
+        },
+        "unexpected_pool_changes": 0,
+        "writers": 0
+      }
+    ],
+    "season_pack": {
+      "changed_route_and_wrong_pool_refused": true,
+      "different_ninth": {
+        "original_peer_reads": {
+          "a": 3,
+          "b": 3
+        },
+        "pack_announces": 0,
+        "physical_files": 2,
+        "preview_only": true,
+        "received_bytes": 0,
+        "remaining_bytes": 442701,
+        "reused_bytes": 49189
+      },
+      "episode_bytes": 49189,
+      "incumbent_file_identities_preserved": true,
+      "live_tracker_credit_verified": false,
+      "loopback": true,
+      "missing": [
+        1,
+        2,
+        3,
+        5,
+        6,
+        7,
+        8,
+        10
+      ],
+      "original_jobs": {
+        "a": {
+          "announces": 9,
+          "periodic": 7,
+          "stopped_acknowledged": true,
+          "wire_bytes": 327902
+        },
+        "b": {
+          "announces": 9,
+          "periodic": 7,
+          "stopped_acknowledged": true,
+          "wire_bytes": 327902
+        }
+      },
+      "original_peer_reads": {
+        "a": 25,
+        "b": 25
+      },
+      "pack": {
+        "announces": 3,
+        "periodic": 1,
+        "stopped_acknowledged": true,
+        "wire_bytes": 491890
+      },
+      "pack_bytes_left": 0,
+      "pack_completed_events": 0,
+      "pack_tracker_downloaded": 0,
+      "pause_bytes": 16384,
+      "physical_files": 10,
+      "received_bytes": 393512,
+      "refused_before_transfer": {
+        "missing_last": "file_map_mismatch",
+        "permuted": "source_proof_mismatch",
+        "unconfirmed": "trusted_source_proof_required",
+        "wrong_content": "source_proof_mismatch"
+      },
+      "rejected": {
+        "missing_episode": "complete_file_map_required",
+        "one_byte_changed_in_episode_9": "v1_piece_mismatch"
+      },
+      "rejected_pack_announces": 0,
+      "retry_bytes": 0,
+      "reused": [
+        4,
+        9
+      ],
+      "synthetic": true,
+      "v2_and_hybrid": {
+        "pack_announces": 0,
+        "received_bytes": 0,
+        "rejected_bad_hybrid_v1": true,
+        "rejected_slots": {
+          "hybrid": 9,
+          "v2": 10
+        },
+        "verified": [
+          "v2",
+          "hybrid"
+        ]
+      }
+    },
+    "separate_hosts": false,
+    "synthetic": true,
+    "tracker_integrity": {
+      "cross_seed_reads": {
+        "b": 248,
+        "e": 248
+      },
+      "damaged_jobs_held_after_crash": true,
+      "damaged_proof_job_withdrawn": true,
+      "damaged_wait_announces_after_pause": 0,
+      "implicit_announces_after_repair": 0,
+      "jobs": 5,
+      "loopback": true,
+      "original_inodes_preserved": true,
+      "physical_files": 4,
+      "resumed_healthy_seconds": 61.051,
+      "synthetic": true
+    }
+  },
+  "second_package_run": {
+    "startup_orders": [
+      [
+        "myceliumd",
+        "monarrbt",
+        "monarr"
+      ],
+      [
+        "myceliumd",
+        "monarr",
+        "monarrbt"
+      ],
+      [
+        "monarrbt",
+        "myceliumd",
+        "monarr"
+      ],
+      [
+        "monarrbt",
+        "monarr",
+        "myceliumd"
+      ],
+      [
+        "monarr",
+        "myceliumd",
+        "monarrbt"
+      ],
+      [
+        "monarr",
+        "monarrbt",
+        "myceliumd"
+      ]
+    ],
+    "tracker_recovery": {
+      "announces_after_opt_out": 0,
+      "automatic_recovery": true,
+      "early_announces": 0,
+      "forced_restarts": 4,
+      "minimum_wait_seconds": 60,
+      "new_peer_identity": true,
+      "opt_out_persisted": true,
+      "original_inode_and_library_alias_preserved": true,
+      "periodic_http_429": 2,
+      "requested_seconds": 8,
+      "second_seed_verified_reads_by_process": [
+        11,
+        245,
+        5,
+        228,
+        5
+      ],
+      "seconds_after_saved_deadline": 0.526,
+      "seconds_to_first_retry": 61.097
+    }
+  },
+  "prefix_guard": {
+    "held_at_bytes": 16384,
+    "loopback": true,
+    "original_bytes": 32768,
+    "preview_download_bytes": 0,
+    "proposed_bytes": 49189,
+    "receiver_reauthenticated": true,
+    "refused": [
+      "mycelium_receive",
+      "monarr_receive",
+      "monarr_season"
+    ],
+    "shared_pool": true,
+    "synthetic": true,
+    "tracking": {
+      "bindings_after": 8,
+      "checkpoints": {
+        "before": {
+          "a": 1,
+          "b": 1
+        },
+        "direct_refusal": {
+          "a": 2,
+          "b": 2
+        },
+        "monarr_receive": {
+          "a": 9,
+          "b": 9
+        },
+        "monarr_season": {
+          "a": 12,
+          "b": 12
+        },
+        "preview_receive": {
+          "a": 8,
+          "b": 8
+        },
+        "preview_season": {
+          "a": 10,
+          "b": 10
+        },
+        "receiver_offline": {
+          "a": 3,
+          "b": 3
+        },
+        "receiver_restart": {
+          "a": 5,
+          "b": 5
+        },
+        "season_replay": {
+          "a": 14,
+          "b": 14
+        }
+      },
+      "cross_episode_pieces": 1,
+      "distinct_tracker_identities": 2,
+      "episodes": 2,
+      "jobs": {
+        "a": {
+          "announces": 6,
+          "during_reads": 15,
+          "initial_pieces": 4,
+          "periodic": 4,
+          "stopped_acknowledged": true,
+          "wire_bytes": 217654
+        },
+        "b": {
+          "announces": 6,
+          "during_reads": 15,
+          "initial_pieces": 4,
+          "periodic": 4,
+          "stopped_acknowledged": true,
+          "wire_bytes": 234038
+        }
+      },
+      "loopback": true,
+      "original_inodes_preserved": true,
+      "partial_bytes": 16384,
+      "physical_files": 3,
+      "pool_directory_changes": 0,
+      "protected_generation_verified": true,
+      "synthetic": true,
+      "writers": 0
+    },
+    "unchanged_partial": true
+  },
+  "standalone": [
+    "PASS  Directory event observer detected a transient test file",
+    "PASS  Independent Mycelium and Monarr startup, no automatic pairing",
+    "PASS  Standalone MonarrBT, two private tracker jobs, two wire peers, one file",
+    "PASS  Season boundary reads and pack detach preserve both episode seeds",
+    "PASS  Pairwise connections, profile pin, signed binding, unaligned reads and mutation lock",
+    "PASS  Monarr preview, import, retry, conflicting title, path escape and reciprocal offer",
+    "PASS  Broker loss held new imports, both pinned jobs served and reconnected",
+    "PASS  Wrong profile, Monarr pool and MonarrBT pool held before allocation",
+    "PASS  Changed transport and wrong live service held, absent optional tracker allowed preview",
+    "PASS  Cold restart refused a replacement broker and rejoined the original pool",
+    "PASS  Second member, 94% crash restart, 3 remaining blocks, zero-byte retry, independent read",
+    "PASS  Mycelium detached. One library revision, unchanged source, peer reads {'A': 173, 'B': 173}",
+    "PASS  Independent comparison preserved all three original names and files plus one library link",
+    "PASS  Independent catalog after unpairing. One episode inode per member.",
+    "PASS  All ten manifests checked before first write, one existing, nine missing",
+    "PASS  Season resumed at 94%, concurrent retry fetched 3 blocks total, ten original inodes",
+    "PASS  Season inventory preserved the original episode and found zero duplicate files",
+    "PASS  Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads {'A': 135, 'B': 135}"
+  ],
+  "native_sha256": {
+    "myceliumd": "9b3e30054a96043395a873dd16ad1a2143e5e1d1809e27315236f4fa87c6506a",
+    "mycelium-renewald": "66e518f190fa93621b90b62acc1207bff21b9d73c99287983c48eca0fcf0b529",
+    "monarr-storaged": "8b2300967726d94ebd350098466b91f957e272ea1be1a12ab97f2637222da300",
+    "monarrbt": "630d0febd6abdedaa8d57d39b0c7d72e9b551439d4eeb98d3390036edefaf5e2",
+    "monarr": "f4eb8eaf9b028dc3b92cbdd3fcd695c1e4761075d152895cc0716f748836894c",
+    "test_helper": "27338490ff5235532ac72cf47c047c560dee6f941f0c31fc99a9a4ed25c4a1de",
+    "membership_helper": "1ee4ab63ab7a4c7beedf41c16199032e4bcb09c175a5ab6adf687b59326969f8"
+  },
+  "linux_build": {
+    "files": {
+      "myceliumd": "myceliumd",
+      "mycelium-renewald": "mycelium-renewald",
+      "monarr-storaged": "monarr-storaged",
+      "monarrbt": "monarrbt",
+      "monarr": "monarr",
+      "test_helper": "deps/myceliumd-1f4cac91cc3e7609",
+      "membership_helper": "deps/monarr_swarm-fb33090ac8df9d07",
+      "tracker_fixture": "examples/lab_tracker"
+    },
+    "executable_sha256": {
+      "myceliumd": "f71e545dddbeba62dd4d113890a21c19fe5f454efeca06d9cd219a5ea5afe164",
+      "mycelium-renewald": "dc8dd4d8787fb316c146c16fccf834f5f16c77a1d24bc503bb1d9263c52246e1",
+      "monarr-storaged": "35c0562e50518a80a734c188b5fbf7333f737392336efc4ae9b171c9c2fb3390",
+      "monarrbt": "46775adfce19366d356ba6ef970dfd90251539e2e9e45fdc398adedeed86dd8f",
+      "monarr": "bbbeed31383f843d5a62a9e4698f0e017ac6f9959e214eded9a21d79341e74e6",
+      "test_helper": "514eff71f164a7d196e563c7f9cbefc7a7523ebacbb3166b949c8ae07b4823a5",
+      "membership_helper": "be4c64e27fe400ecef3674be014a32546e5dfd1bad27f92a6b3fff10c8adf0ac",
+      "tracker_fixture": "81d10f58cb2e067a272a8a9871b4f38c23076cb27621373e5c0c8aaaca255b30"
+    },
+    "architecture": "x86_64-unknown-linux-musl",
+    "executed": false
+  },
+  "rust": {
+    "passed": 545,
+    "ignored": 16,
+    "suites": {
+      "mycelium": [
+        {
+          "passed": 209,
+          "ignored": 4
+        },
+        {
+          "passed": 25,
+          "ignored": 0
+        },
+        {
+          "passed": 153,
+          "ignored": 12
+        },
+        {
+          "passed": 11,
+          "ignored": 0
+        }
+      ],
+      "monarrbt": [
+        {
+          "passed": 11,
+          "ignored": 0
+        },
+        {
+          "passed": 23,
+          "ignored": 0
+        }
+      ],
+      "monarr": [
+        {
+          "passed": 11,
+          "ignored": 0
+        }
+      ],
+      "tracker": [
+        {
+          "passed": 1,
+          "ignored": 0
+        }
+      ],
+      "storage": [
+        {
+          "passed": 68,
+          "ignored": 0
+        },
+        {
+          "passed": 0,
+          "ignored": 0
+        },
+        {
+          "passed": 33,
+          "ignored": 0
+        }
+      ]
+    }
+  },
+  "python": {
+    "passed": 77,
+    "skipped": 1
+  },
+  "strict_clippy_passed": true,
+  "commands": [
+    "export RUSTC_WRAPPER=''",
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\"",
+    "export CARGO_INCREMENTAL=0",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-swarm --lib --test myceliumd --bin mycelium-renewald --bin myceliumd --message-format short --no-fail-fast -- --test-threads=2",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-bt --bin monarrbt --test standalone --message-format short --no-fail-fast -- --test-threads=2",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr --bin monarr --message-format short ecosystem:: -- --test-threads=1",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-bt --test private_tracker_release_gate gate2_gazelle_ocelot_unit3d_announce_accounting_oracle --message-format short -- --test-threads=1",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-storage --lib --bins --test storage_owner --message-format short --no-fail-fast -- --test-threads=2",
+    "~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-storage --lib complete_boundary_comparison_reads --message-format short -- --nocapture --test-threads=1",
+    "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm -p monarr-storage -p monarr-bt --no-default-features --bins --tests --no-deps --message-format short -- -D warnings && ~/bin/cargo-turn clippy --offline --locked --no-default-features -p monarr --bin monarr --no-deps --message-format short -- -D warnings",
+    "~/bin/cargo-turn build --offline --locked -p monarr-swarm --no-default-features --bin myceliumd --bin mycelium-renewald -p monarr-storage --bin monarr-storaged -p monarr-bt --bin monarrbt -p monarr --bin monarr --message-format short",
+    "python3 -B -m unittest discover -s scripts -p 'test*mycelium*.py' && python3 -B -m unittest -v scripts.release.test_mycelium_bundle",
+    "bash scripts/build_mycelium_lab.sh",
+    "python3 -B scripts/verify_mycelium_standalone.py --bin-dir \"$CARGO_TARGET_DIR/debug\"",
+    "python3 -B scripts/verify_mycelium_tracker_integrity.py --bin-dir \"$CARGO_TARGET_DIR/debug\"",
+    "python3 -B scripts/verify_mycelium_coexistence.py --bundle-dir \"$BUNDLE_DIR\" --manifest-sha256 \"$MANIFEST_SHA256\" --trust-local-binaries --season-pack --tracker-integrity",
+    "python3 -B scripts/verify_mycelium_coexistence.py --bundle-dir \"$BUNDLE_DIR\" --manifest-sha256 \"$MANIFEST_SHA256\" --trust-local-binaries --tracker-recovery",
+    "python3 -B scripts/verify_mycelium_quorum.py --integrated-timers --bin-dir \"$BIN_DIR\" --suite \"$SUITE\" --membership-suite \"$MEMBERSHIP_SUITE\"",
+    "python3 -B scripts/verify_mycelium_season_pack.py --bin-dir \"$BIN_DIR\""
+  ],
+  "notes": [
+    "The earlier and final builds are distinct. The final package's five executable hashes were identical to the native set used in the local timer and wallet exercises.",
+    "The prefix comparison reads are deterministic counts of data requested by the comparison helper. They exclude other storage operations and say nothing about disk throughput or wall time.",
+    "The storage check covers enrolled pools and exclusive writers. Generated file identity checks and transient event observers cannot cover every possible operation or out-of-band mutation.",
+    "Counts exclude repeat suite runs and rehearsal helpers. Monarr's test compilation issued 14 unused-item warnings with default features disabled. The package set is unsigned and Linux executables were cross-compiled without execution.",
+    "The separate season_preview_run repeated both scenarios after extending the test to compare the inventory against the exact tracker release even when the local episode 9 differs. The earlier packaged rehearsal stopped that case at the inventory step.",
+    "Practice awards are denominated in thousandths of a bonus point (mBP). The reward test used a separate three-episode edition. The proof covered one episode. No tracker bonus was assumed."
+  ],
+  "season_preview_run": {
+    "changed_route_and_wrong_pool_refused": true,
+    "different_ninth": {
+      "compatible_source": true,
+      "original_peer_reads": {
+        "a": 8,
+        "b": 8
+      },
+      "pack_announces": 0,
+      "physical_files": 2,
+      "preview_only": true,
+      "received_bytes": 0,
+      "registered": false,
+      "remaining_bytes": 442701,
+      "reused_bytes": 49189
+    },
+    "episode_bytes": 49189,
+    "incumbent_file_identities_preserved": true,
+    "live_tracker_credit_verified": false,
+    "loopback": true,
+    "missing": [
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8,
+      10
+    ],
+    "original_jobs": {
+      "a": {
+        "announces": 12,
+        "periodic": 10,
+        "stopped_acknowledged": true,
+        "wire_bytes": 442701
+      },
+      "b": {
+        "announces": 12,
+        "periodic": 10,
+        "stopped_acknowledged": true,
+        "wire_bytes": 442701
+      }
+    },
+    "original_peer_reads": {
+      "a": 35,
+      "b": 35
+    },
+    "pack": {
+      "announces": 3,
+      "periodic": 1,
+      "stopped_acknowledged": true,
+      "wire_bytes": 491890
+    },
+    "pack_bytes_left": 0,
+    "pack_completed_events": 0,
+    "pack_tracker_downloaded": 0,
+    "pause_bytes": 16384,
+    "physical_files": 10,
+    "received_bytes": 393512,
+    "refused_before_transfer": {
+      "missing_last": "file_map_mismatch",
+      "permuted": "source_proof_mismatch",
+      "unconfirmed": "trusted_source_proof_required",
+      "wrong_content": "source_proof_mismatch"
+    },
+    "rejected": {
+      "missing_episode": "complete_file_map_required",
+      "one_byte_changed_in_episode_9": "v1_piece_mismatch"
+    },
+    "rejected_pack_announces": 0,
+    "retry_bytes": 0,
+    "reused": [
+      4,
+      9
+    ],
+    "synthetic": true,
+    "v2_and_hybrid": {
+      "pack_announces": 0,
+      "received_bytes": 0,
+      "rejected_bad_hybrid_v1": true,
+      "rejected_slots": {
+        "hybrid": 9,
+        "v2": 10
+      },
+      "verified": [
+        "v2",
+        "hybrid"
+      ]
+    }
+  },
+  "renewal": {
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "executable_sha256": {
+      "membership_helper": "1ee4ab63ab7a4c7beedf41c16199032e4bcb09c175a5ab6adf687b59326969f8",
+      "monarr": "f4eb8eaf9b028dc3b92cbdd3fcd695c1e4761075d152895cc0716f748836894c",
+      "monarr-storaged": "8b2300967726d94ebd350098466b91f957e272ea1be1a12ab97f2637222da300",
+      "monarrbt": "630d0febd6abdedaa8d57d39b0c7d72e9b551439d4eeb98d3390036edefaf5e2",
+      "mycelium-renewald": "66e518f190fa93621b90b62acc1207bff21b9d73c99287983c48eca0fcf0b529",
+      "myceliumd": "9b3e30054a96043395a873dd16ad1a2143e5e1d1809e27315236f4fa87c6506a",
+      "test_helper": "27338490ff5235532ac72cf47c047c560dee6f941f0c31fc99a9a4ed25c4a1de"
+    },
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1,
+      2
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "accelerated_clock": false,
+      "allocation_markers_preserved": true,
+      "automatic_mailbox_recovery_seconds": 16,
+      "consecutive_revisions": [
+        1,
+        2
+      ],
+      "coordinator_outage": "governance_request",
+      "cross_seeds": {
+        "bindings": 4,
+        "broker_objects": 1,
+        "distinct_tracker_identities": 2,
+        "jobs": {
+          "a": {
+            "announces": 199,
+            "during_reads": 762,
+            "periodic": 197,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9396054
+          },
+          "b": {
+            "announces": 199,
+            "during_reads": 762,
+            "periodic": 197,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9412438
+          }
+        },
+        "loopback": true,
+        "synthetic": true,
+        "writers": 0
+      },
+      "current_permit_retained": true,
+      "denied_while_withdrawn": true,
+      "export_deadline_preserved": true,
+      "extra_grants_on_restart": 0,
+      "listener_preserved_during_renewals": true,
+      "mailbox_provider": "loopback_https",
+      "manual_logins": 0,
+      "monarr_clients": 2,
+      "monarr_resumed": true,
+      "monarr_verified_receipts": true,
+      "original_inode_preserved": true,
+      "original_profiles": 2,
+      "peer_reads": {
+        "connected": {
+          "a": 5,
+          "b": 5
+        },
+        "denied": {
+          "a": 695,
+          "b": 695
+        },
+        "members_offline": {
+          "a": 756,
+          "b": 756
+        },
+        "recovered": {
+          "a": 755,
+          "b": 755
+        },
+        "restarted": {
+          "a": 759,
+          "b": 759
+        },
+        "revision_1": {
+          "a": 230,
+          "b": 230
+        },
+        "revision_2": {
+          "a": 464,
+          "b": 464
+        },
+        "verified": {
+          "a": 761,
+          "b": 761
+        }
+      },
+      "prewrite_observed": true,
+      "profile_signers_unchanged": true,
+      "real_time": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_links": 1,
+      "receiver_objects": 1,
+      "reciprocal_permits_replaced": 4,
+      "replay_bytes": 0,
+      "restarted_services": 2,
+      "resumed_in_place": true,
+      "retired_witness_unchanged": true,
+      "same_day_rekey": true,
+      "scheduled_mailbox_denials": 1,
+      "scheduled_renewals": 4,
+      "seconds_to_first_renewal": [
+        60,
+        61
+      ],
+      "seconds_to_second_renewal": [
+        60,
+        60
+      ],
+      "sender_bindings": 4,
+      "sender_links": 1,
+      "sender_objects": 1,
+      "unchanged_governance_generation": 2,
+      "verified": true,
+      "witness_approvals": 8
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "reward": {
+    "synthetic": true,
+    "separate_hosts": false,
+    "authenticated_piece_reads": 6,
+    "episode_root_verified": true,
+    "distinct_witnesses": 2,
+    "independent_witnesses": 2,
+    "measured_seconds": 55,
+    "edition": {
+      "acknowledged_mbp": 1,
+      "edition_bytes": 68160547,
+      "edition_rate_mbp_per_hour": 167,
+      "files_with_evidence": 1,
+      "full_acknowledged_seconds": 0,
+      "full_coverage_seconds": 0,
+      "required_files": 3,
+      "reserved_mbp": 1
+    },
+    "exact_actor_credit_mbp": 1,
+    "service_before_ack": {
+      "confirmed_intervals": 0,
+      "first_watch_at": null,
+      "long_service_at": null,
+      "pending_intervals": 1,
+      "qualifying_months": 0,
+      "unscoped_intervals": 0,
+      "verified_seconds": 0
+    },
+    "service_after_ack": {
+      "confirmed_intervals": 1,
+      "first_watch_at": null,
+      "long_service_at": null,
+      "pending_intervals": 0,
+      "qualifying_months": 0,
+      "unscoped_intervals": 0,
+      "verified_seconds": 55
+    },
+    "replay_added_mbp": 0,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20819
+    },
+    "wallet_service": {
+      "external_loopback_mailbox": true,
+      "launches": 4,
+      "normal_daemon": true,
+      "posted_mbp": 1,
+      "previous_offer_absent": true,
+      "refused_post_before_credit": true,
+      "replay_added_mbp": 0,
+      "revoked_mailbox_checks": 1,
+      "revoked_offers_refused": true,
+      "same_renewed_identity": true,
+      "stopped_audits": [
+        "before",
+        "preview",
+        "first",
+        "replay",
+        "complete"
+      ],
+      "storage_attached": false,
+      "verified_logins": 4
+    },
+    "reward_matches_seed_profile": true,
+    "corrections": {
+      "reverse": {
+        "confirmed": {
+          "confirmed_count": 1,
+          "excluded_count": 1,
+          "files_with_evidence": 0,
+          "held_mbp": 1,
+          "ordered_count": 1,
+          "returned_mbp": 0,
+          "verified_seconds": 0
+        },
+        "ordered": {
+          "confirmed_count": 0,
+          "excluded_count": 1,
+          "files_with_evidence": 0,
+          "held_mbp": 0,
+          "ordered_count": 1,
+          "returned_mbp": 0,
+          "verified_seconds": 0
+        }
+      },
+      "restore": {
+        "confirmed": {
+          "confirmed_count": 2,
+          "excluded_count": 0,
+          "files_with_evidence": 1,
+          "held_mbp": 0,
+          "ordered_count": 2,
+          "returned_mbp": 1,
+          "verified_seconds": 55
+        },
+        "ordered": {
+          "confirmed_count": 1,
+          "excluded_count": 1,
+          "files_with_evidence": 0,
+          "held_mbp": 1,
+          "ordered_count": 2,
+          "returned_mbp": 0,
+          "verified_seconds": 0
+        }
+      },
+      "additional_issued_mbp": 0,
+      "restored_mbp": 1,
+      "replay_added_mbp": 0,
+      "changed_confirmations_denied": 2,
+      "stale_reversal_denied": true
+    },
+    "pool": {
+      "physical_files": 3,
+      "names": 4,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 269,
+          "cross_episode_reads_during": 3458,
+          "during_reads": 5187,
+          "periodic": 267,
+          "stopped_acknowledged": true,
+          "wire_bytes": 62047366
+        },
+        "B": {
+          "announces": 266,
+          "cross_episode_reads_during": 3458,
+          "during_reads": 5187,
+          "periodic": 264,
+          "stopped_acknowledged": true,
+          "wire_bytes": 62063750
+        }
+      },
+      "writers": 0,
+      "received_inodes_preserved": true,
+      "pool_directory_changes": 0
+    },
+    "handoff": {
+      "sender_to_helper": {
+        "bytes": 68160547,
+        "physical_files": 3,
+        "replay_bytes": 0,
+        "steps": 33
+      },
+      "helper_to_recipient": {
+        "bytes": 68160547,
+        "physical_files": 3,
+        "replay_bytes": 0,
+        "steps": 33
+      },
+      "measured_episode": 2,
+      "total_episodes": 3,
+      "original_helper_inodes_preserved": true,
+      "publisher_offline": true,
+      "revoked_offer_refused": true,
+      "same_episode_at_payment": true,
+      "same_member_profile_and_lease_at_acceptance": true
+    }
+  },
+  "additional_exercises": [
+    "mycelium_prefix_check.check(suite)",
+    "verify_mycelium_rewards.run_built(suite, verify_mycelium_rewards.options(['--received', '--corrections']))"
+  ]
+}

@@ -9,7 +9,7 @@
 //! - `PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);` on clean close and drop
 //! - Symlink refusal + `0o700` parent directories + `0o600` DB/backup files on Unix
 //! - Automatic `rusqlite::backup` pre-migration snapshot (`<db>.pre-v<target>.bak`)
-//!   inside an `EXCLUSIVE` transaction when upgrading an existing schema.
+//!   before the `EXCLUSIVE` migration transaction when upgrading an existing schema.
 
 use chrono::Utc;
 use monarr_core::{MonarrError, Result};
@@ -18,13 +18,12 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 /// Current `PRAGMA user_version` for `swarm.db`.
-pub const SWARM_DB_SCHEMA_VERSION: i64 = 6;
+pub const SWARM_DB_SCHEMA_VERSION: i64 = 8;
 /// Current `PRAGMA user_version` for `swarm_catalog.db`.
 pub const SWARM_CATALOG_SCHEMA_VERSION: i64 = 1;
 
@@ -38,8 +37,6 @@ pub const DEFAULT_TORRENT_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 const ACTOR_QUEUE_CAPACITY: usize = 256;
 const ACTOR_STACK_BYTES: usize = 1024 * 1024;
-
-static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SWARM_DB_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS swarm_schema_migrations (
@@ -734,9 +731,20 @@ fn create_premigrate_backup_with_rusqlite(
     let bak_path = db_path.with_file_name(&bak_name);
     reject_symlink_path(&bak_path, "pre-migration backup path")?;
 
-    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = db_path.with_file_name(format!("{bak_name}.{}.{seq}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
+    let tmp_path =
+        db_path.with_file_name(format!("{bak_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    // The rollback snapshot can contain the very mailbox routes that the
+    // migration removes. Keep it private from its first byte, even on failure.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&tmp_path).map_err(|e| {
+        MonarrError::Database(format!("failed creating private backup staging DB: {e}"))
+    })?;
 
     let backup_result = (|| -> Result<()> {
         let mut dst_conn = Connection::open(&tmp_path)
@@ -748,9 +756,14 @@ fn create_premigrate_backup_with_rusqlite(
             let backup = Backup::new(src_conn, &mut dst_conn)
                 .map_err(|e| MonarrError::Database(format!("rusqlite::backup init failed: {e}")))?;
             // Single-pass atomic copy under EXCLUSIVE connection lock; never spins forever on BUSY.
-            backup
+            let result = backup
                 .step(-1)
                 .map_err(|e| MonarrError::Database(format!("rusqlite::backup copy failed: {e}")))?;
+            if !matches!(result, rusqlite::backup::StepResult::Done) {
+                return Err(MonarrError::Database(
+                    "pre-migration SQLite snapshot incomplete".into(),
+                ));
+            }
         }
         // Normalize copied WAL header back to single-file DELETE mode so inspecting the
         // rollback backup never creates `*-wal` or `*-shm` sidecar files.
@@ -999,6 +1012,130 @@ pub(crate) fn migrate_swarm_db(
         conn.execute("INSERT INTO swarm_schema_migrations VALUES(6, ?1)", [&now])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
     }
+    if from_version < 7 && target_version >= 7 {
+        // Only SQL NULL selects the legacy downloader. Even an unreadable
+        // binding must stay read-only. Removing a staged job leaves the
+        // broker's payload in place, so retain its reservation across restarts.
+        conn.execute_batch(
+            "ALTER TABLE swarm_staged_torrents ADD COLUMN broker_seed TEXT;
+             -- Distinct torrents can contain the same file. A dedicated
+             -- reader profile must never create a local download, even when
+             -- the broker or the original approval directory is unavailable.
+             CREATE TABLE swarm_broker_profile (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+             ) WITHOUT ROWID;
+             CREATE TRIGGER swarm_broker_profile_insert BEFORE INSERT ON swarm_broker_profile
+             WHEN EXISTS (SELECT 1 FROM swarm_staged_torrents WHERE broker_seed IS NULL)
+             BEGIN
+                SELECT RAISE(ABORT,'Existing legacy transfers require a separate broker profile');
+             END;
+             CREATE TRIGGER swarm_broker_profile_delete BEFORE DELETE ON swarm_broker_profile
+             BEGIN
+                SELECT RAISE(ABORT,'Cannot remove the read-only broker profile marker');
+             END;
+             CREATE TRIGGER swarm_broker_profile_legacy BEFORE INSERT ON swarm_staged_torrents
+             WHEN NEW.broker_seed IS NULL AND EXISTS (SELECT 1 FROM swarm_broker_profile)
+             BEGIN
+                SELECT RAISE(ABORT,'Legacy transfers are disabled in a read-only broker profile');
+             END;
+             CREATE TABLE swarm_broker_seed_reservations (
+                info_hash_v1 TEXT COLLATE NOCASE PRIMARY KEY NOT NULL,
+                info_hash_v2 TEXT COLLATE NOCASE UNIQUE NOT NULL,
+                broker_seed TEXT NOT NULL
+             ) WITHOUT ROWID;
+             -- REPLACE implicitly deletes conflicting rows, even when SQLite
+             -- is configured not to fire recursive deletion triggers.
+             CREATE TRIGGER swarm_broker_reservation_insert BEFORE INSERT ON swarm_broker_seed_reservations
+             WHEN EXISTS (SELECT 1 FROM swarm_broker_seed_reservations
+                          WHERE info_hash_v1=NEW.info_hash_v1 OR info_hash_v2=NEW.info_hash_v2)
+               OR NOT EXISTS (SELECT 1 FROM swarm_staged_torrents
+                              WHERE info_hash_v1=NEW.info_hash_v1 AND info_hash_v2=NEW.info_hash_v2
+                                AND broker_seed=NEW.broker_seed)
+             BEGIN
+                SELECT RAISE(ABORT,'Conflicting swarm seed reservation');
+             END;
+             CREATE TRIGGER swarm_broker_reservation_update BEFORE UPDATE ON swarm_broker_seed_reservations
+             BEGIN
+                SELECT RAISE(ABORT,'Cannot change a swarm seed reservation');
+             END;
+             CREATE TRIGGER swarm_broker_reservation_delete BEFORE DELETE ON swarm_broker_seed_reservations
+             BEGIN
+                SELECT RAISE(ABORT,'Cannot remove a swarm seed reservation');
+             END;
+             CREATE TRIGGER swarm_broker_seed_insert BEFORE INSERT ON swarm_staged_torrents
+             WHEN (NEW.broker_seed IS NOT NULL AND NEW.state='downloading')
+               OR EXISTS (SELECT 1 FROM swarm_broker_seed_reservations r
+                          WHERE (r.info_hash_v1=NEW.info_hash_v1 OR r.info_hash_v2=NEW.info_hash_v2)
+                            AND (r.info_hash_v1 IS NOT NEW.info_hash_v1 OR r.info_hash_v2 IS NOT NEW.info_hash_v2
+                                 OR r.broker_seed IS NOT NEW.broker_seed))
+               OR (NEW.broker_seed IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM swarm_staged_torrents t
+                    WHERE (t.info_hash_v1=NEW.info_hash_v1 OR t.info_hash_v2=NEW.info_hash_v2)
+                      AND t.broker_seed IS NULL))
+             BEGIN
+                SELECT RAISE(ABORT,'Conflicting read-only swarm seed');
+             END;
+             CREATE TRIGGER swarm_broker_seed_reserve AFTER INSERT ON swarm_staged_torrents
+             WHEN NEW.broker_seed IS NOT NULL
+             BEGIN
+                INSERT INTO swarm_broker_seed_reservations(info_hash_v1,info_hash_v2,broker_seed)
+                SELECT NEW.info_hash_v1,NEW.info_hash_v2,NEW.broker_seed
+                WHERE NOT EXISTS (SELECT 1 FROM swarm_broker_seed_reservations WHERE info_hash_v1=NEW.info_hash_v1);
+             END;
+             CREATE TRIGGER swarm_broker_seed_update
+             BEFORE UPDATE OF broker_seed,state,info_hash_v1,info_hash_v2 ON swarm_staged_torrents
+             WHEN NEW.broker_seed IS NOT OLD.broker_seed
+               OR NEW.info_hash_v1 IS NOT OLD.info_hash_v1
+               OR NEW.info_hash_v2 IS NOT OLD.info_hash_v2
+               OR (NEW.broker_seed IS NOT NULL AND NEW.state='downloading')
+             BEGIN
+                SELECT RAISE(ABORT,'Cannot change swarm seed identity or download a read-only seed');
+             END;",
+        )
+        .map_err(|e| MonarrError::Database(format!("swarm.db v7 migration failed: {e}")))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(7, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+    if from_version < 8 && target_version >= 8 {
+        // Mailbox routes now come from the local operator. Retain the peer
+        // observations, signed certificates and P2P endpoints. An old URL
+        // containing a mailbox must still block automatic trust replacement.
+        // Keep the domain and public key pinned and use an unparseable URL.
+        let prior: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA secure_delete = ON;
+             ALTER TABLE swarm_capmail_peers DROP COLUMN capmail_address;
+             UPDATE swarm_capmail_state SET last_error='CAPMail operation failed (details redacted)'
+               WHERE last_error IS NOT NULL;
+             UPDATE swarm_capmail_state SET server_url='[CAPMail endpoint withheld]'
+               WHERE instr(server_url, '@') OR instr(server_url, '%40');
+             -- Old signed nonces were arbitrary text. V2 rejects @, so
+             -- these guards cannot match any valid new message. Keep each
+             -- expiry under a unique key outside the member:nonce grammar.
+             UPDATE swarm_replay_guards SET nonce_id='redacted-v1/' || rowid
+               WHERE scope='capmail_rx' AND instr(nonce_id, '@');
+             CREATE TRIGGER swarm_capmail_rx_private BEFORE INSERT ON swarm_replay_guards
+             WHEN NEW.scope='capmail_rx' AND instr(NEW.nonce_id, '@')
+             BEGIN
+                SELECT RAISE(ABORT,'Invalid CAPMail replay key');
+             END;",
+        )
+        .map_err(|e| MonarrError::Database(format!("swarm.db v8 migration failed: {e}")))?;
+        conn.pragma_update(
+            None,
+            "secure_delete",
+            match prior {
+                0 => "OFF",
+                2 => "FAST",
+                _ => "ON",
+            },
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute("INSERT INTO swarm_schema_migrations VALUES(8, ?1)", [&now])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1053,6 +1190,32 @@ impl SwarmDb {
             migrate_swarm_db,
         )?;
         Ok(Self { handle })
+    }
+
+    /// Reserve this profile for broker-backed readers before attempting to
+    /// connect or stage approvals. Keep the marker even after the last removal.
+    pub(crate) async fn reserve_broker_profile(&self) -> Result<()> {
+        self.call_conn(|conn| {
+            let legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM swarm_staged_torrents WHERE broker_seed IS NULL)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if legacy {
+                return Err(MonarrError::Policy(
+                    "Choose a separate broker profile to preserve existing Mycelium transfers.".into(),
+                ));
+            }
+            conn.execute(
+                "INSERT INTO swarm_broker_profile(singleton) VALUES(1) ON CONFLICT(singleton) DO NOTHING",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
     }
 
     /// Test/upgrade helper permitting custom `target_version` and migration callback

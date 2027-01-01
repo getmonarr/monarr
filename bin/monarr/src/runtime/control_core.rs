@@ -2796,6 +2796,7 @@ impl MonarrRuntime {
             stored.into_iter().map(|m| (m.key.clone(), m)).collect();
         // Internal runtime signing key sealed in secrets_vault; hidden from user custom slots.
         by_key.remove("artwork.hmac_secret");
+        by_key.remove("swarm.renewal_pending");
 
         let mut entries = Vec::new();
         for spec in KNOWN_SECRETS {
@@ -2897,6 +2898,11 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_set(&self, key: &str, req: Value) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "swarm.renewal_pending" {
+            return Err(MonarrError::Policy(
+                "Mycelium manages pending renewal data".into(),
+            ));
+        }
         if key == "artwork.hmac_secret" {
             return Err(MonarrError::Policy(
                 "reserved internal vault key 'artwork.hmac_secret' cannot be modified directly"
@@ -2956,7 +2962,9 @@ impl MonarrRuntime {
             });
         let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
 
-        let hint = if archive {
+        let hint = if key == "swarm.renewal_source" {
+            "••••".to_owned()
+        } else if archive {
             if raw_value.len() > 1024 {
                 return Err(MonarrError::Parse(
                     "archive password exceeds 1024 bytes".into(),
@@ -3153,6 +3161,11 @@ impl MonarrRuntime {
 
     pub(super) async fn cp_secrets_delete(&self, key: &str) -> Result<Value> {
         let key = validate_secret_key(key)?;
+        if key == "swarm.renewal_pending" {
+            return Err(MonarrError::Policy(
+                "Mycelium manages pending renewal data".into(),
+            ));
+        }
         if key == "artwork.hmac_secret" {
             return Err(MonarrError::Policy(
                 "reserved internal vault key 'artwork.hmac_secret' cannot be deleted".into(),

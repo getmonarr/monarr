@@ -93,7 +93,9 @@ pub fn diagnose_link_safety(
         .ok()
         .map(|id| id.dev);
 
-    let reflink_supported = probe_reflink_support(link_dir);
+    // A new reflink has a distinct inode. No on-disk capability probe can
+    // make it eligible under the single-copy policy. Diagnostics stay read-only.
+    let reflink_supported = Some(false);
     let mut roots = Vec::with_capacity(candidate_roots.len());
     let mut warnings = Vec::new();
     let mut all_hardlink_safe = true;
@@ -112,7 +114,7 @@ pub fn diagnose_link_safety(
             "same filesystem (hardlink safe)".to_string()
         } else {
             let msg = format!(
-                "cross-filesystem boundary (root dev={dev_id:?}, link_dir dev={link_dir_dev_id:?}): HardlinkStrict/Reflink will fail closed with EXDEV; configure same-FS link_dir or explicit link_type='symlink'"
+                "cross-filesystem boundary (root dev={dev_id:?}, link_dir dev={link_dir_dev_id:?}). Use a link directory on the same filesystem for strict hard links"
             );
             warnings.push(format!("{}: {msg}", root.display()));
             msg
@@ -127,9 +129,9 @@ pub fn diagnose_link_safety(
         });
     }
 
-    if link_type == CrossSeedLinkType::Reflink && reflink_supported == Some(false) {
+    if link_type == CrossSeedLinkType::Reflink {
         warnings.push(format!(
-            "link_type='reflink' configured, but '{}' does not support copy-on-write reflinks",
+            "New cross-seeds at '{}' require one underlying file. Select strict hard links and preserve existing seeds.",
             link_dir.display()
         ));
     }
@@ -155,25 +157,6 @@ fn existing_ancestor(path: &Path) -> &Path {
         }
     }
     cur
-}
-
-fn probe_reflink_support(link_dir: &Path) -> Option<bool> {
-    if !link_dir.exists() {
-        return None;
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let src = link_dir.join(format!(".monarr-reflink-probe-src-{stamp}"));
-    let dst = link_dir.join(format!(".monarr-reflink-probe-dst-{stamp}"));
-    if std::fs::write(&src, b"probe").is_err() {
-        return None;
-    }
-    let res = StorageEngine::link_file_strict(&src, &dst, CrossSeedLinkType::Reflink).is_ok();
-    let _ = std::fs::remove_file(&dst);
-    let _ = std::fs::remove_file(&src);
-    Some(res)
 }
 
 #[derive(Debug, Clone)]
@@ -1016,6 +999,19 @@ pub fn resolve_crossseed_category(cfg: &CrossSeedConfig, source_category: Option
 mod tests {
     use super::*;
     use monarr_core::config::ExternalClientsConfig;
+
+    #[test]
+    fn reflink_diagnostic_rejects_new_inodes_without_a_write_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("uncreated");
+        let d = diagnose_link_safety(&path, &[], CrossSeedLinkType::Reflink);
+        assert_eq!(d.reflink_supported, Some(false));
+        assert!(d
+            .warnings
+            .iter()
+            .any(|note| note.contains("strict hard links")));
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn should_fetch_candidate_fails_closed_when_strict_snatch_db_lookup_errors() {

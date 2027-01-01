@@ -16,7 +16,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 mod billing;
+#[cfg(test)]
+mod capmail_tests;
 mod membership;
+pub mod renewal;
 use membership::Member;
 
 fn policy(msg: &str) -> MonarrError {
@@ -123,6 +126,82 @@ impl SwarmDb {
         .await
     }
 
+    /// Re-read the pinned membership and require the precise committed pair.
+    /// A valid but superseded token, or an epoch row without its key, cannot
+    /// authorize a connection. Crypto verification is repeated at transport swap.
+    pub(crate) async fn check_live_authority(
+        &self,
+        lease: &monarr_swarm_crypto::certs::SwarmStandingLease,
+        raw: &str,
+        psk: &[u8; 32],
+        roster: &[monarr_swarm_crypto::certs::SwarmSupernodeCert],
+    ) -> Result<(i64, bool)> {
+        let member = self
+            .member()
+            .await?
+            .ok_or_else(|| policy("no membership"))?;
+        let now = Utc::now();
+        let day = now.timestamp().div_euclid(86400);
+        if !member.active
+            || member.cryo
+            || member.roster() != roster
+            || member.lease_id != Some(lease.lease_id)
+            || member.swarm != lease.swarm_id_hex
+            || lease.operational_epoch_day != day as u64
+            || lease.issued_at > now
+            || lease.expires_at <= now
+            || psk == &[0u8; 32]
+        {
+            return Err(policy("membership is inactive or mismatched"));
+        }
+        let generation = self
+            .sync_profile_governance(&member.swarm, None, now)
+            .await?
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(|| policy("missing governance"))?;
+        let head = self
+            .renewal_head(&member.swarm, generation, roster, now)
+            .await?;
+        if head
+            .as_ref()
+            .is_some_and(|h| lease.issued_at < h.effective_at())
+        {
+            return Err(policy("lease predates governance"));
+        }
+        let governance_digest = head.map(|h| h.digest());
+        let fingerprint = blake3::hash(raw.as_bytes()).to_hex().to_string();
+        let key = blake3::hash(psk).to_hex().to_string();
+        let rev = lease.operational_epoch_rev;
+        let id = lease.lease_id.to_string();
+        // Distinguish a verified key binding from the revision-zero legacy
+        // exception in the same read that authorizes the exact live pair.
+        let bound = self.call_conn(move |c| c.query_row(
+            "SELECT json_type(l.capabilities_json,'$.renewal') IS NOT NULL
+               FROM swarm_standing_leases l, swarm_operational_epochs e,
+                    swarm_identity i, swarm_controls c
+              WHERE i.member_id = l.member_id AND l.lease_id=?1 AND l.raw_token=?2
+                AND l.revoked_at IS NULL AND l.standing='ACTIVE' AND c.cryo=0
+                AND unixepoch(l.issued_at)<=unixepoch() AND unixepoch(l.expires_at)>unixepoch()
+                AND e.epoch_day=?3 AND e.psk_vault_ref='swarm.epoch_psk'
+                AND unixepoch(e.starts_at)<=unixepoch() AND unixepoch(e.expires_at)>unixepoch()
+                AND NOT EXISTS(SELECT 1 FROM swarm_revocation_deltas WHERE target_id IN
+                    (i.member_id,i.node_pubkey_b64,i.sponsor_cert_id,i.cluster_supernode_id,l.lease_id)
+                    OR target_id IN (SELECT json_extract(value,'$.cert_id') FROM json_each(
+                    (SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1))
+                    UNION SELECT json_extract(value,'$.ed25519_pubkey_b64') FROM json_each(
+                    (SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1))))
+                AND (SELECT MAX(epoch_num) FROM swarm_governance_epochs)=?6
+                AND ((json_extract(l.capabilities_json,'$.renewal.day')=?3
+                  AND json_extract(l.capabilities_json,'$.renewal.governance_digest') IS ?7
+                  AND json_extract(l.capabilities_json,'$.renewal.rev')=?4
+                  AND json_extract(l.capabilities_json,'$.renewal.key_digest')=?5)
+                  OR (?4=0 AND NOT EXISTS(SELECT 1 FROM swarm_standing_leases
+                    WHERE json_type(capabilities_json,'$.renewal') IS NOT NULL)))",
+            params![id,fingerprint,day,rev,key,generation,governance_digest], |r| r.get::<_,bool>(0)).optional().map_err(db_err)).await?
+            .ok_or_else(|| policy("lease or operational key is not current"))?;
+        Ok((generation, bound))
+    }
+
     async fn standing(&self, now: i64) -> Result<Value> {
         self.call_conn(move |conn|{
             let raw:String=conn.query_row(
@@ -163,6 +242,76 @@ impl SwarmDb {
 }
 
 impl SwarmModule {
+    // HTTP, MCP and the CLI all use this projection. An inactive bridge may
+    // still have historical routing information in the local database.
+    async fn public_capmail_status(&self, db: &SwarmDb) -> Result<Value> {
+        if let Some(bridge) = self.capmail_bridge_if_open().await {
+            let mut status = bridge.status_snapshot().await?.public_status();
+            status["capmail_wire_version"] = json!(bridge.wire_version());
+            Ok(status)
+        } else {
+            Ok(
+                crate::capmail_bridge::load_capmail_status_from_db(db, false)
+                    .await?
+                    .public_status(),
+            )
+        }
+    }
+
+    // Keep the status read guard through the standing query. A pass cannot
+    // publish and finish between these reads. Never wait for its mutex while
+    // holding the guard, since the worker publishes under that mutex.
+    async fn renewal_report(
+        &self,
+        backend: &MonarrSwarmBackend,
+        status: &crate::live::RenewalStatus,
+    ) -> (Value, bool, Option<&'static str>) {
+        let mut report = json!(status);
+        report["transport_epoch_day"] = Value::Null;
+        report["transport_epoch_revision"] = Value::Null;
+        report["transport_governance_generation"] = Value::Null;
+        report["transport_key_bound"] = Value::Null;
+        report["transport_lease_issued_at"] = Value::Null;
+        report["transport_lease_expires_at"] = Value::Null;
+        report["transport_issuer_activated"] = Value::Null;
+        // The read guard prevents a pass finishing between the snapshot and
+        // try_lock. Keep the worker mutex free during the read-only checks.
+        let transport = backend.live_transport_arc();
+        let version = match &transport {
+            Some(t) if status.transport_ready => t.managed_transport_version().await,
+            _ => None,
+        };
+        let Ok(_pass) = self.renewal_lock.try_lock() else {
+            report["state"] = json!("renewing");
+            report["governance_generation"] = Value::Null;
+            report["transport_ready"] = json!(false);
+            return (report, false, Some("Renewing membership"));
+        };
+        // Directly attached transports may have no renewal worker.
+        if status.checked_at.is_none() {
+            return (report, backend.has_live_transport(), None);
+        }
+        // An attached listener may be held or superseded between worker runs.
+        if let Some(version) = version.filter(|v| {
+            report["governance_generation"].as_u64() == Some(v.generation)
+                && transport
+                    .zip(backend.live_transport_arc())
+                    .is_some_and(|(before, after)| std::sync::Arc::ptr_eq(&before, &after))
+        }) {
+            report["transport_epoch_day"] = json!(version.day);
+            report["transport_epoch_revision"] = json!(version.revision);
+            report["transport_governance_generation"] = json!(version.generation);
+            report["transport_key_bound"] = json!(version.key_bound);
+            report["transport_lease_issued_at"] = json!(version.issued_at);
+            report["transport_lease_expires_at"] = json!(version.expires_at);
+            report["transport_issuer_activated"] =
+                json!(version.key_bound && status.last_issuer_lease == Some(version.lease_id));
+            return (report, true, None);
+        }
+        report["transport_ready"] = json!(false);
+        (report, false, Some("Peer credentials unavailable"))
+    }
+
     /// Secret arguments are passed out of band only by the local CLI.
     pub async fn dispatch(
         &self,
@@ -288,22 +437,19 @@ impl SwarmModule {
                         && p.locking_mode.eq_ignore_ascii_case("exclusive")
                         && p.journal_mode.eq_ignore_ascii_case("wal")
                 };
-                let capmail_snap = if let Some(bridge) = self.capmail_bridge_if_open().await {
-                    bridge.status_snapshot().await?
-                } else {
-                    let cfg_addr = crate::SwarmCapmailConfig::from_env().map(|c| c.address);
-                    crate::capmail_bridge::load_capmail_status_from_db(db, cfg_addr, false).await?
-                };
+                let capmail = self.public_capmail_status(db).await?;
                 let mut out = json!({"swarm_db_integrity":db.integrity_check().await?,"catalog_db_integrity":catalog.integrity_check().await?,
                     "swarm_db_journal_mode":sw.journal_mode,"catalog_db_journal_mode":cat.journal_mode,
                     "swarm_db_locking_mode":sw.locking_mode,"catalog_db_locking_mode":cat.locking_mode,
                     "cache_total_bytes":catalog.cache_total_bytes().await?,"cache_max_bytes":self.config().catalog_cache_max_bytes,
                     "data_dir_exists":self.paths().root().exists(),
-                    "peer_transport_available":backend.has_live_transport(),
                     "checks":[{"name":"swarm_db_exclusive_wal_full","ok":valid(&sw)},{"name":"catalog_db_exclusive_wal_full","ok":valid(&cat)}]});
-                let cm_val = json!(capmail_snap);
-                if let (Some(dst), Some(src)) = (out.as_object_mut(), cm_val.as_object()) {
-                    dst.extend(src.clone());
+                let status = self.renewal_status.read().await;
+                let (report, available, _) = self.renewal_report(&backend, &status).await;
+                out["membership_renewal"] = report;
+                out["peer_transport_available"] = json!(available);
+                if let (Some(dst), Value::Object(fields)) = (out.as_object_mut(), capmail) {
+                    dst.extend(fields);
                 }
                 return Ok(out);
             }
@@ -314,52 +460,48 @@ impl SwarmModule {
                     .ok_or_else(|| policy("CAPMail bridge not active"))?;
                 if dry {
                     let snap = bridge.status_snapshot().await?;
-                    return Ok(
-                        json!({"dry_run":true,"address":snap.capmail_address,"configured_peers":bridge.config().peers,"known_peers":snap.capmail_peer_count}),
-                    );
+                    let plan = bridge.route_plan().await?;
+                    return Ok(json!({
+                        "dry_run":true,
+                        "address_configured":!bridge.config().address.is_empty(),
+                        "configured_peer_count":bridge.config().peers.len(),
+                        "known_peers":snap.capmail_peer_count,
+                        "unconfigured_certificates":plan.unconfigured_certificates,
+                        "withheld_routes":plan.withheld_routes,
+                        "capmail_wire_version":bridge.wire_version(),
+                    }));
                 }
-                let (domain, pubkey) = bridge.discover_server().await?;
+                bridge.discover_server().await?;
                 let beacons_sent = bridge.broadcast_beacon().await?;
                 let processed = bridge.poll_inbox_once().await?;
                 let snap = bridge.status_snapshot().await?;
-                return Ok(
-                    json!({"dry_run":false,"server_domain":domain,"server_pubkey":pubkey,"beacons_sent":beacons_sent,"messages_processed":processed,"capmail_peer_count":snap.capmail_peer_count}),
-                );
+                return Ok(json!({
+                    "dry_run":false,
+                    "beacons_sent":beacons_sent,
+                    "messages_processed":processed,
+                    "capmail_peer_count":snap.capmail_peer_count,
+                    "capmail_wire_version":bridge.wire_version(),
+                }));
             }
             "capmail_ping" => {
                 let bridge = self
                     .capmail_bridge_if_open()
                     .await
                     .ok_or_else(|| policy("CAPMail bridge not active"))?;
-                let targets: Vec<String> = if let Some(to) = body
-                    .get("to")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    vec![to.to_ascii_lowercase()]
-                } else {
-                    let snap = bridge.status_snapshot().await?;
-                    if snap.capmail_peers.is_empty() {
-                        bridge.config().peers.clone()
-                    } else {
-                        snap.capmail_peers
-                            .into_iter()
-                            .map(|p| p.capmail_address)
-                            .collect()
-                    }
-                };
+                // A malformed explicit destination must never expand to a broadcast.
+                let explicit = body.get("to").map(|_| required(&body, "to")).transpose()?;
+                let targets = bridge.ping_targets(explicit).await?;
                 if targets.is_empty() {
-                    return Err(policy("no CAPMail ping target configured or discovered"));
+                    return Err(policy("no CAPMail ping target configured"));
                 }
                 if dry {
-                    return Ok(json!({"dry_run":true,"targets":targets}));
+                    return Ok(json!({"dry_run":true,"target_count":targets.len()}));
                 }
                 let mut ping_ids = Vec::with_capacity(targets.len());
                 for t in &targets {
-                    ping_ids.push(json!({"to":t,"ping_id":bridge.ping_peer(t).await?}));
+                    ping_ids.push(json!({"ping_id":bridge.ping_peer(t).await?}));
                 }
-                return Ok(json!({"dry_run":false,"pings":ping_ids}));
+                return Ok(json!({"dry_run":false,"target_count":targets.len(),"pings":ping_ids}));
             }
             "capmail_announce" => {
                 let bridge = self
@@ -545,7 +687,12 @@ impl SwarmModule {
             "status" | "standing" | "ingest_policy" | "ingest_preview"
         ) {
             let (cryo, mut p) = db.controls(None, None, true).await?;
+            let status = self.renewal_status.read().await;
+            let now = Utc::now();
+            let ts = now.timestamp();
             let mut v = db.standing(ts).await?;
+            let (report, available, warning) = self.renewal_report(&backend, &status).await;
+            drop(status);
             let pause = if cryo {
                 Some("cryo_freeze".to_owned())
             } else {
@@ -564,7 +711,7 @@ impl SwarmModule {
                     "Tracker isolation",
                     "Separate egress and identity",
                     "Private hybrid metainfo",
-                    "No-follow copy-on-write seeds"
+                    "Shared seeds stay read-only on the original file"
                 ]);
                 return Ok(val);
             }
@@ -573,6 +720,7 @@ impl SwarmModule {
                     .preview(&p, &body, v["member_id"].as_str().unwrap_or_default(), now)
                     .await;
             }
+            v["membership_renewal"] = report;
             let (level, label) = if v["member_id"].is_null() {
                 (1, "Not enrolled")
             } else if v["unpaid_clawback_debt_mbp"].as_i64().unwrap_or(0) > 0 {
@@ -585,6 +733,8 @@ impl SwarmModule {
                 (1, "Paused")
             } else if v["psk_ttl_secs"].as_i64().unwrap_or_default() <= 0 {
                 (1, "Epoch key unavailable")
+            } else if let Some(reason) = warning {
+                (1, reason)
             } else {
                 (0, "Healthy")
             };
@@ -597,20 +747,14 @@ impl SwarmModule {
             if action == "status" {
                 v.as_object_mut().unwrap().remove("obligations");
             }
-            let capmail_snap = if let Some(bridge) = self.capmail_bridge_if_open().await {
-                bridge.status_snapshot().await?
-            } else {
-                let cfg_addr = crate::SwarmCapmailConfig::from_env().map(|c| c.address);
-                crate::capmail_bridge::load_capmail_status_from_db(db, cfg_addr, false).await?
-            };
-            let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":backend.has_live_transport(),"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
+            let capmail = self.public_capmail_status(db).await?;
+            let extra = json!({"module":"swarm","compiled":true,"enabled":true,"opened":true,"peer_transport_available":available,"standing_state":level,"standing_label":label,"urgent_count":usize::from(level==2),
                 "auto_ingest_paused_reason":pause,"catalog_sync_age_secs":sync,"cryo_active":cryo,"private_swarm_peers":peers,"observed_at":now});
             v.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let cm_val = json!(capmail_snap);
-            if let (Some(dst), Some(src)) = (v.as_object_mut(), cm_val.as_object()) {
-                dst.extend(src.clone());
+            if let (Some(dst), Value::Object(fields)) = (v.as_object_mut(), capmail) {
+                dst.extend(fields);
             }
             return Ok(v);
         }
@@ -708,7 +852,10 @@ impl SwarmModule {
                     json!({"dry_run":false,"hnr_obligations_waived":out.hnr_obligations_waived,"self_retract_count_90d":out.self_retract_count_90d}),
                 )
             }
-            "bounty_fill" => backend.fill(&body, member, &sign, dry).await,
+            "bounty_fill" => {
+                let _writer = self.ingest_lock.lock().await;
+                backend.fill(&body, member, &sign, dry).await
+            }
             _ => Err(MonarrError::NotFound("unknown Mycelium action".into())),
         }
     }
@@ -827,6 +974,7 @@ impl SwarmModule {
             .await
             .ok_or_else(|| policy("Mycelium is unavailable"))?;
         let db = backend.swarm_db();
+        ingest::require_legacy_profile(db).await?;
         let (frozen, p) = db.controls(None, None, true).await?;
         if frozen
             || p.circuit_breaker_paused_reason.is_some()
@@ -893,7 +1041,9 @@ impl SwarmModule {
             .backend_if_open()
             .await
             .ok_or_else(|| policy("Mycelium is unavailable"))?;
-        Ok(ingest::count_recent_auto_publishes(backend.swarm_db(), Utc::now()).await? < limit)
+        let db = backend.swarm_db();
+        ingest::require_legacy_profile(db).await?;
+        Ok(ingest::count_recent_auto_publishes(db, Utc::now()).await? < limit)
     }
 
     pub async fn backfill_import(
@@ -1033,9 +1183,18 @@ impl SwarmModule {
                     .matched_info_hash
                     .ok_or_else(|| policy("missing seed identity"))?;
                 let lookup = hash.clone();
-                let raw:String=catalog.call_conn(move|c|c.query_row(
-                    "SELECT raw_info_sha256 FROM catalog_releases WHERE info_hash_v1=?1 AND quarantined_state='active'",
-                    [lookup],|r|r.get(0)).map_err(db_err)).await?;
+                let (raw, v2): (String, String) = catalog
+                    .call_conn(move |c| {
+                        c.query_row(
+                            "SELECT raw_info_sha256, info_hash_v2 FROM catalog_releases
+                             WHERE info_hash_v1=?1 AND quarantined_state='active'",
+                            [lookup],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(db_err)
+                    })
+                    .await?;
+                ingest::require_legacy_seed(db, &hash, &v2).await?;
                 let bytes = if let Some(path) = outcome.torrent_path {
                     tokio::fs::read(path).await?
                 } else {
@@ -1048,6 +1207,7 @@ impl SwarmModule {
                 let (meta, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
                     let meta = crate::backend::validate_swarm_metainfo(&bytes, &cfg)?;
                     if meta.info_hash_v1_hex != expected
+                        || meta.info_hash_v2_hex.as_deref() != Some(v2.as_str())
                         || crate::peer_transport::torrent_raw_info_sha256(&bytes)? != digest
                     {
                         return Err(policy("Mycelium release identity mismatch"));
@@ -1071,7 +1231,12 @@ impl SwarmModule {
                         SELECT ?1,?2,?3,unixepoch(),'seeding',?4,?4,?5,lower(hex(randomblob(16)))
                         FROM swarm_controls WHERE singleton=1 AND cryo=0 ON CONFLICT DO NOTHING",
                         params![meta.info_hash_v1_hex,meta.info_hash_v2_hex,meta.total_size,count,bits.as_bytes()]).map_err(db_err)?;
-                    if inserted==0 && !c.query_row("SELECT EXISTS(SELECT 1 FROM swarm_staged_torrents WHERE info_hash_v1=?1 AND state='seeding')",[meta.info_hash_v1_hex],|r|r.get::<_,bool>(0)).map_err(db_err)?{
+                    if inserted == 0 && !c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM swarm_staged_torrents
+                         WHERE info_hash_v1=?1 AND info_hash_v2=?2 AND state='seeding' AND broker_seed IS NULL)",
+                        params![meta.info_hash_v1_hex,meta.info_hash_v2_hex],
+                        |r| r.get::<_, bool>(0),
+                    ).map_err(db_err)? {
                         return Err(policy("Mycelium frozen or transfer already staged"));
                     }
                     Ok(())
@@ -1144,6 +1309,7 @@ impl MonarrSwarmBackend {
         {
             return Err(policy("fill requires a matching local signed release"));
         }
+        ingest::require_legacy_seed(self.swarm_db(), &hash, &release.info_hash_v2).await?;
         let svc = SwarmRequestService::new(self.swarm_db().clone());
         let names: Vec<_> = release.files.iter().map(|f| f.rel_path.clone()).collect();
         let seeds = self.paths().seeds_dir();

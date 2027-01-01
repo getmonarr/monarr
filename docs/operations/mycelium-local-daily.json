@@ -1,0 +1,121 @@
+{
+  "release": "hold",
+  "scope": "Three test members and two active renewal clients on one Mac using local TLS, generated media, temporary directories and practice accounts. A synthetic publisher supplies the independent authority directories with approved daily documents. Each tracker endpoint is a loopback test service.",
+  "commands": {
+    "build": "~/bin/cargo-turn build --offline --locked -p monarr-swarm --bin myceliumd --bin mycelium-renewald --message-format short",
+    "tests": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bin mycelium-renewald --bin myceliumd --no-fail-fast --message-format short -- --test-threads=2",
+    "exercise": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_daily.py --bin-dir \"$PWD/target/debug\" --suite \"$PWD/target/debug/deps/myceliumd-<build-hash>\""
+    ],
+    "lint": "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --lib --bin myceliumd --bin mycelium-renewald --no-deps --message-format short -- -D warnings",
+    "linux": "bash scripts/build_mycelium_lab.sh",
+    "linux_check": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet"
+  },
+  "checks": {
+    "rust": {
+      "passed": 349,
+      "failed": 0,
+      "ignored": 16
+    },
+    "strict_clippy": true,
+    "linux_compile_only": true,
+    "days_in_separate_clock_controlled_test": 4
+  },
+  "notes": [
+    "The source transferred all three episodes before going offline. The middle member switched once from incoming service to its handoff listener before the recovery interval. An earlier setup with no signed upstream receipts could not start that listener.",
+    "The two measured rotations use two revisions of the same UTC day. The future document was staged to ensure it could not stand in for the missing day. The four-day study used injected times and did not change the host clock.",
+    "The daemon chooses approved daily documents. Quorum generation and delivery by independent live operators, live CAPMail, Linux runtime, externally authorized tracker operation and live budget settlement remain unqualified.",
+    "Tracker events and open file identities attest only these managed paths during the observation windows. File events on a Mac may coalesce. No reward was offered or issued by this test."
+  ],
+  "automatic_renewals": 4,
+  "bootstrap_role_switches": 1,
+  "destination_inodes_preserved": true,
+  "epoch_day": 20819,
+  "executable_sha256": {
+    "monarr": "b245e09102968440cde72af968b903648f26009d797a4051d4a4b8c5c75a12c6",
+    "monarr-storaged": "a8266cbc1f18accada2e2673d861b628cadb3d706a44be1c7608f324018517ef",
+    "monarrbt": "1c4c5fb5bfe1446e52a1d80fff812b7e340170839757f505b9d063a3a89fb8dc",
+    "mycelium-renewald": "0021f8d42c1141f24b0b3a4df89076c321a70756f47a066e97935d8ae5cc880b",
+    "myceliumd": "4059787f826c006d9c4f56910dd6410355c539900072b1a8b016a87b2f1c6766",
+    "test_helper": "05611c8c551da9827f35f397e3397db75473fda0cca773fee73c308c2456f4ea"
+  },
+  "held_without_today": 2,
+  "loopback": true,
+  "mail_logins": {
+    "recipient": 4,
+    "relay": 4
+  },
+  "manual_logins": 0,
+  "observed_key_signatures": 12,
+  "physical_files_per_pool": 3,
+  "real_time": true,
+  "recovery_restarts": 0,
+  "replay_bytes": 0,
+  "resumed_bytes": 34771,
+  "revisions": [
+    1,
+    2
+  ],
+  "same_listener": true,
+  "seconds_to_both_installed": [
+    59.75,
+    59.77
+  ],
+  "separate_hosts": false,
+  "shared_epoch_key": true,
+  "synthetic": true,
+  "tracking": {
+    "bindings_after": 9,
+    "checkpoints": {
+      "completed_on_second_key": {
+        "a": 699,
+        "b": 699
+      },
+      "enrolled": {
+        "a": 1,
+        "b": 1
+      },
+      "missing_today": {
+        "a": 234,
+        "b": 234
+      },
+      "paused_on_first_key": {
+        "a": 466,
+        "b": 466
+      },
+      "publisher_offline": {
+        "a": 3,
+        "b": 3
+      }
+    },
+    "cross_episode_pieces": 2,
+    "distinct_tracker_identities": 2,
+    "episodes": 3,
+    "jobs": {
+      "a": {
+        "announces": 184,
+        "during_reads": 700,
+        "initial_pieces": 13,
+        "periodic": 182,
+        "stopped_acknowledged": true,
+        "wire_bytes": 9468944
+      },
+      "b": {
+        "announces": 184,
+        "during_reads": 700,
+        "initial_pieces": 13,
+        "periodic": 182,
+        "stopped_acknowledged": true,
+        "wire_bytes": 9485328
+      }
+    },
+    "loopback": true,
+    "original_inodes_preserved": true,
+    "physical_files": 3,
+    "pool_directory_changes": 0,
+    "synthetic": true,
+    "writers": 0
+  },
+  "unchanged_policies_and_enrollment": true
+}

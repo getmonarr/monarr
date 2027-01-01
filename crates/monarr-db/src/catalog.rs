@@ -1676,6 +1676,116 @@ impl Database {
         .await
     }
 
+    /// Preflight the path, recorded inode and catalog slot before exposing
+    /// any new name. The same check runs under the final write transaction.
+    pub async fn preflight_verified_link(
+        &self,
+        item: &CatalogItem,
+        file: &MediaFileEntry,
+        expected_sha256: &str,
+    ) -> Result<bool> {
+        let owner = Self::prepare_catalog_item_write(item)?;
+        let file = file.clone();
+        let digest = expected_sha256.to_owned();
+        self.with_conn(move |conn| Self::check_verified_link(conn, &owner, &file, &digest))
+            .await
+    }
+
+    fn check_verified_link(
+        conn: &Connection,
+        owner: &PreparedCatalogItem,
+        f: &MediaFileEntry,
+        digest: &str,
+    ) -> Result<bool> {
+        let conflict = || MonarrError::Policy("library link identity or ownership conflict".into());
+        let path = f.path.to_str().ok_or_else(conflict)?;
+        if owner.id != f.catalog_item_id
+            || f.ino == 0
+            || RestrictedInodeScope::load(conn)?.is_restricted(path, f.dev as i64, f.ino as i64)
+        {
+            return Err(conflict());
+        }
+        if let Some(scope) = movie_owner::current()? {
+            check_registration(scope, f)?;
+        }
+        let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+        let occupied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1)
+                OR EXISTS(SELECT 1 FROM media_files WHERE id=?2 OR path=?3)",
+                params![owner.id, f.id, path],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if occupied {
+            let same: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_files f
+                   JOIN catalog_items i ON i.id=f.catalog_item_id
+                   JOIN media_file_revisions r ON r.media_file_id=f.id
+                  WHERE i.id=?1 AND f.id=?2 AND f.path=?3 AND f.superseded=0
+                    AND i.kind=?4 AND i.title=?5 AND i.root_path=?6
+                    AND f.dev=?7 AND f.ino=?8 AND f.size_bytes=?9 AND lower(hex(r.sha256))=?10)",
+                    params![
+                        owner.id,
+                        f.id,
+                        path,
+                        owner.kind,
+                        owner.title,
+                        owner.root_path,
+                        f.dev as i64,
+                        f.ino as i64,
+                        f.size_bytes as i64,
+                        digest
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !same {
+                return Err(conflict());
+            }
+        }
+        Ok(occupied)
+    }
+
+    /// Append a broker link and its owner atomically. A retry may observe the
+    /// exact receipt but can never relabel an existing file or clear a hold.
+    pub async fn register_verified_link(
+        &self,
+        item: &CatalogItem,
+        file: &MediaFileEntry,
+        expected_sha256: &str,
+    ) -> Result<bool> {
+        let owner = Self::prepare_catalog_item_write(item)?;
+        let capture = self
+            .capture_revisions(vec![file.clone()], false)
+            .await?
+            .pop()
+            .ok_or_else(|| MonarrError::Policy("missing verified link".into()))?;
+        let actual = capture
+            .revision
+            .as_ref()
+            .map(|r| r.sha256())
+            .filter(|s| s == expected_sha256)
+            .ok_or_else(|| MonarrError::Policy("unverified library link".into()))?;
+        self.with_conn(move |conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )
+            .map_err(db_err)?;
+            let occupied = Self::check_verified_link(&tx, &owner, &capture.file, &actual)?;
+            if !occupied {
+                Self::exec_insert_catalog_item(&tx, &owner)?;
+                Self::exec_insert_media_file(&tx, &capture)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(!occupied)
+        })
+        .await
+    }
+
     pub async fn insert_media_files_batch(
         &self,
         files: &[MediaFileEntry],
@@ -5662,6 +5772,73 @@ mod inode_stats_visibility_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_link_preflight_rejects_restricted_inodes_and_stale_slots() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "local".into(),
+            kind: MediaKind::Movie,
+            title: "Test link".into(),
+            root_path: "/public".into(),
+            quality_profile: "default".into(),
+            status: "available".into(),
+            monitored: false,
+            external_id: None,
+            year: None,
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut file = MediaFileEntry {
+            id: "new".into(),
+            catalog_item_id: item.id.clone(),
+            path: "/public/new.mkv".into(),
+            size_bytes: 512,
+            dev: 10,
+            ino: 200,
+            quality_label: "Unknown".into(),
+            score: 0,
+            source_info_hash: None,
+            imported_at: now,
+        };
+        let digest = "a".repeat(64);
+        assert!(!db
+            .preflight_verified_link(&item, &file, &digest)
+            .await
+            .unwrap());
+        seed_restricted_item(&db, "hidden", "adult", "").await;
+        seed_media_file_row(
+            &db,
+            "held",
+            "hidden",
+            "/absent",
+            (10, 200, 512),
+            IDENTITY_HOLD,
+        )
+        .await;
+        assert!(db
+            .preflight_verified_link(&item, &file, &digest)
+            .await
+            .is_err());
+        file.ino = 201;
+        seed_restricted_item(&db, "other", "movie", "/public").await;
+        seed_media_file_row(
+            &db,
+            "retired",
+            "other",
+            "/public/new.mkv",
+            (10, 500, 512),
+            1,
+        )
+        .await;
+        assert!(db
+            .preflight_verified_link(&item, &file, &digest)
+            .await
+            .is_err());
+        assert!(db.get_catalog_item("local").await.unwrap().is_none());
     }
 
     #[tokio::test]

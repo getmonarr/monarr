@@ -1,6 +1,8 @@
 mod auto_triage;
 #[cfg(unix)]
 mod container;
+#[cfg(unix)]
+mod ecosystem;
 #[cfg(feature = "edge")]
 mod edge;
 mod email;
@@ -83,6 +85,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Connect to standalone services through the running Monarr daemon.
+    #[cfg(unix)]
+    Ecosystem {
+        #[command(subcommand)]
+        action: ecosystem::Action,
+    },
     /// Copy tracks to MP4 or MKV without decoding or replacing the source.
     Remux { input: PathBuf, output: PathBuf },
     /// Fully decode recorded audio and video in Rust and print a JSON summary.
@@ -1593,6 +1601,17 @@ fn sanitize_video_migration_reverse_summary(
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(unix)]
+        Commands::Ecosystem { action } => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            let reply = local_status::request(&cfg, local_status::LocalRequest::Ecosystem(action))
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("start monarr serve with this configuration first")
+                })?;
+            println!("{}", serde_json::to_string_pretty(&reply)?);
+            Ok(())
+        }
         #[cfg(unix)]
         Commands::MediaEvidence { .. } => unreachable!(),
         Commands::Remux { .. }

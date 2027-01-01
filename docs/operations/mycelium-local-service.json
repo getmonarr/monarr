@@ -1,0 +1,209 @@
+{
+  "scope": "Single macOS host. Synthetic standing leases and epoch, loopback HTTPS mailbox provider, SwarmNoise, separate local budget authority and a disposable member wallet.",
+  "release": "hold",
+  "environment": "Offline locked Rust builds via cargo-turn with RUSTC_WRAPPER disabled for this run.",
+  "packages": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr-storage -p monarr-bt -p monarr-swarm -p monarr-swarm-econ -p monarr-capmail -p monarr-crossseed -p monarr-swarm-crypto --lib --bins --test storage_owner --test myceliumd --test myceliumd_issuer --test standalone --test swarm_live_transfer_e2e --test swarm_chaos_e2e --no-fail-fast --quiet -- --test-threads=2",
+    "passed": 621,
+    "failed": 0,
+    "ignored": 11
+  },
+  "measured": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py --measured",
+    "balanced_legs": 2,
+    "catalog_conflict_denied": true,
+    "denied_before_post": true,
+    "distinct_witnesses": 2,
+    "exact_actor_credit_mbp": 1,
+    "mailbox": {
+      "denied": 1,
+      "discovered": 4,
+      "domain_denied": 0,
+      "explicit": [
+        3,
+        0
+      ],
+      "implicit": [
+        3,
+        0
+      ],
+      "revoked": 1,
+      "successful": 6,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "measured_seconds": 24,
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "original_inode_preserved": true,
+    "reauthenticated": true,
+    "replay_added_mbp": 0,
+    "samples_per_check": 8,
+    "seed_bytes": 68157513,
+    "seed_links": 2,
+    "separate_hosts": false,
+    "separate_settler_process": true,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "synthetic": true
+  },
+  "fixture": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py",
+    "balanced_legs": 2,
+    "separate_hosts": false,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 38,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 38,
+      "utc_day": 20818
+    },
+    "synthetic": true
+  },
+  "independent_timed_test": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --test swarm_live_transfer_e2e timed_witness_checks_to_single_reservation -- --ignored --exact --test-threads=1",
+    "passed": 1
+  },
+  "clippy": {
+    "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bins --tests --message-format short -- -D warnings",
+    "passed": true
+  },
+  "linux_compile_only": {
+    "target": "x86_64-unknown-linux-musl",
+    "packages": [
+      "monarr",
+      "monarr-swarm"
+    ],
+    "binaries": [
+      "monarr",
+      "myceliumd",
+      "mycelium-renewald"
+    ],
+    "features": [
+      "monarr/full"
+    ],
+    "default_features": false,
+    "passed": true
+  },
+  "limits": [
+    "The two observer identities and reviewer share the recipient process. Holder count, continuity and review are synthetic inputs.",
+    "The witness test checks one original file and one hard link outside a broker-managed pool. Observer file counts refer to their seed directories after each measurement.",
+    "No remote machines, live CAPMail credentials, external tracker, production funds or real user payload were used.",
+    "Renewal, measured rewards and broker-backed tracker reads are separate local scenarios. The renewal issuer begins with operator-provisioned epoch material."
+  ],
+  "transfer_regression": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --message-format short --quiet pos_wake_cannot_authorize_a_paused_replaced_or_frozen_seed",
+    "passed": 1,
+    "failed": 0,
+    "ignored": 0
+  },
+  "governance": {
+    "command": "python3 -B scripts/verify_mycelium_quorum.py --governance",
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 4,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "allocation_markers_preserved": true,
+      "authority_withdrawn_before_allocation": true,
+      "directory_events": {
+        "no_unauthorized_allocation": true,
+        "resume_and_replay_unchanged": true,
+        "source_unchanged": true
+      },
+      "discovery_pin_blocked_bearer": true,
+      "governance_generation": 2,
+      "mailbox": {
+        "denied": 3,
+        "discovered": 7,
+        "domain_denied": 1,
+        "explicit": [
+          2,
+          2
+        ],
+        "implicit": [
+          3,
+          2
+        ],
+        "revoked": 1,
+        "successful": 9,
+        "unexpected": 0,
+        "wrong_selector": 1
+      },
+      "member_transport_version": 2,
+      "original_inode_preserved": true,
+      "reauthenticated_before_resume": true,
+      "received_bytes": 32810,
+      "receiver_bindings": 1,
+      "receiver_objects": 1,
+      "replay_bytes": 0,
+      "resumed_in_place": true,
+      "revocation_blocked_next_block": true,
+      "sender_bindings": 2,
+      "sender_objects": 1,
+      "verified": true
+    },
+    "standalone_profile_grants": 2,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "services": {
+    "command": "scripts/verify_mycelium_ecosystem.sh",
+    "checks": [
+      "Directory event observer detected a transient test file",
+      "Independent Mycelium and Monarr startup, no automatic pairing",
+      "Standalone MonarrBT, two private tracker jobs, two wire peers, one file",
+      "Season boundary reads and pack detach preserve both episode seeds",
+      "Pairwise connections, profile pin, signed binding, unaligned reads and mutation lock",
+      "Monarr preview, import, retry, conflicting title, path escape and reciprocal offer",
+      "Broker loss held new imports, both pinned jobs served and reconnected",
+      "Second member, 94% crash restart, 3 remaining blocks, zero-byte retry, independent read",
+      "Mycelium detached. One library revision, unchanged source, peer reads {'A': 92, 'B': 92}",
+      "Independent comparison preserved all three original names and files plus one library link",
+      "Independent catalog after unpairing. One episode inode per member.",
+      "All ten manifests checked before first write, one existing, nine missing",
+      "Season resumed at 94%, concurrent retry fetched 3 blocks total, ten original inodes",
+      "Season inventory preserved the original episode and found zero duplicate files",
+      "Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads {'A': 67, 'B': 67}"
+    ]
+  }
+}

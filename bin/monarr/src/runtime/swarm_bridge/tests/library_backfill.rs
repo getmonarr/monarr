@@ -5,6 +5,7 @@ mod mail {
     ));
 }
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Duration as LeaseDuration;
 #[cfg(not(feature = "media-movies"))]
 use monarr_core::{AddTransferRequest, TransferSource};
@@ -15,11 +16,14 @@ use monarr_swarm::{
 };
 use monarr_swarm::{SwarmCapmailBridge, SwarmCapmailConfig};
 use monarr_swarm_crypto::{
-    certs::{StandingState, SwarmStandingLease, SwarmSupernodeCert},
-    generate_x25519_pubkey_b64, AlgId, SwarmSigningKey,
+    certs::{StandingState, SwarmMemberCert, SwarmStandingLease, SwarmSupernodeCert},
+    generate_x25519_pubkey_b64,
+    genesis::{GenesisSupernode, SwarmGenesis},
+    AlgId, SigEnvelope, SwarmSigningKey,
 };
 fn make_roster(count: usize) -> Vec<(SwarmSigningKey, SwarmSupernodeCert)> {
-    let start = Utc::now() - LeaseDuration::hours(1);
+    let start =
+        DateTime::from_timestamp((Utc::now().timestamp().div_euclid(3600) - 1) * 3600, 0).unwrap();
     (0..count)
         .map(|i| {
             let sk = SwarmSigningKey::generate().unwrap();
@@ -42,7 +46,7 @@ fn mint_lease(
     standing_state: StandingState,
     witnesses: &[(SwarmSigningKey, SwarmSupernodeCert)],
 ) -> (Uuid, String) {
-    let now = Utc::now() - LeaseDuration::seconds(5);
+    let now = Utc::now();
     let lease_id = Uuid::new_v4();
     let mut lease = SwarmStandingLease {
         proto_epoch: 1,
@@ -64,6 +68,57 @@ fn mint_lease(
     lease.sign_witnesses(&refs).unwrap();
     (lease_id, lease.encode().unwrap())
 }
+
+async fn enroll_peer(
+    node: &SwarmModule,
+    mailbox: &str,
+    subnet: [u8; 3],
+    genesis: &SigEnvelope<SwarmGenesis>,
+    witnesses: &[(SwarmSigningKey, SwarmSupernodeCert)],
+) -> (Uuid, SwarmSigningKey, String) {
+    let signer = SwarmSigningKey::generate().unwrap();
+    let swarm = &genesis.swarm_id_hex;
+    let anchor = witnesses[0].1.cert_id;
+    let id = Uuid::new_v4();
+    let mut cert = SwarmMemberCert {
+        cert_id: id,
+        tree_depth: 1,
+        cluster_anchor_cert_id: anchor,
+        parent_id: anchor,
+        lineage_path: vec![anchor],
+        member_ed25519_pubkey_b64: signer.public_key_b64(),
+        capmail_commitment: monarr_capmail::payload_blake3_hex(mailbox.as_bytes()),
+        can_invite: true,
+        invite_quota: 2,
+        issued_at: Utc::now() - LeaseDuration::minutes(5),
+        expires_at: Utc::now() + LeaseDuration::days(30),
+        witness_sigs: vec![],
+    };
+    cert.sign_witnesses(swarm, &witnesses[1..3]).unwrap();
+    let (lease_id, lease) = mint_lease(swarm, id, StandingState::Active, witnesses);
+    let attestations: Vec<_> = witnesses[1..3]
+        .iter()
+        .map(|(key, _)| {
+            SigEnvelope::sign(
+                key,
+                "monarr.swarm.subnet_attestation.v1",
+                swarm,
+                json!({
+                    "lease_id": lease_id, "member_cert_id": id, "subnet": {"V4": subnet},
+                }),
+            )
+            .unwrap()
+        })
+        .collect();
+    let key = SecretString::new(STANDARD.encode(signer.pkcs8_der()));
+    let token = SecretString::new(lease.clone());
+    node.dispatch("invites", json!({
+        "dry_run": false, "swarm_id": swarm,
+        "membership": {"genesis": genesis, "certificate": cert, "subnet_attestations": attestations}
+    }), Some(&token), Some(&key)).await.unwrap();
+    (id, signer, lease)
+}
+
 #[tokio::test]
 async fn existing_library_to_authenticated_peer() {
     let tmp = TempDir::new().unwrap();
@@ -82,7 +137,59 @@ async fn existing_library_to_authenticated_peer() {
         ))
     };
     let source = node("source");
-    let (member, signer) = enroll_active_member_and_enable_policy(&source, &db, &vault).await;
+    let dest = node("dest");
+    let from = "node-a@mail.example.test";
+    let to = "node-b@mail.example.test";
+    let witnesses = make_roster(4);
+    let root = SwarmSigningKey::generate().unwrap();
+    let seeds = witnesses
+        .iter()
+        .map(|(_, sn)| GenesisSupernode {
+            cert_id: sn.cert_id,
+            ed25519_pubkey_b64: sn.ed25519_pubkey_b64.clone(),
+            x25519_pubkey_b64: sn.sn_x25519_pubkey_b64.clone(),
+            capmail_commitment: sn.capmail_commitment.clone(),
+            invite_quota: sn.invite_quota,
+        })
+        .collect();
+    let genesis = SwarmGenesis::new(
+        root.public_key_b64(),
+        "ef".repeat(32),
+        witnesses[0].1.issued_at,
+        seeds,
+        vec![],
+    )
+    .unwrap();
+    let swarm_id = genesis.swarm_id().unwrap();
+    let genesis = genesis.sign_genesis(&root).unwrap();
+    let (member, signer, source_lease) =
+        enroll_peer(&source, from, [8, 8, 8], &genesis, &witnesses).await;
+    let (remote, peer_key, dest_lease) =
+        enroll_peer(&dest, to, [1, 1, 1], &genesis, &witnesses).await;
+    source
+        .dispatch(
+            "ingest_policy_set",
+            json!({
+                "dry_run": false, "allow_qbittorrent": true, "auto_publish_enabled": true,
+                "auto_cross_seed_enabled": true, "require_probe_ok": false
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (ciphertext, nonce) = vault
+        .seal(NODE_KEY_VAULT_SLOT, &STANDARD.encode(signer.pkcs8_der()))
+        .unwrap();
+    db.upsert_vault_secret(
+        NODE_KEY_VAULT_SLOT,
+        &ciphertext,
+        &nonce,
+        "Swarm Node Ed25519 Key",
+        "ed25519",
+    )
+    .await
+    .unwrap();
     let mut bytes=hex::decode("1a45dfa38b4282886d6174726f736b6118538067ff1654ae6b96ae948381018685565f565039e088b0820500ba8202d0").unwrap();
     bytes.resize(32768, 0);
     // No FileImported events. Force a second page with blocked history.
@@ -92,7 +199,17 @@ async fn existing_library_to_authenticated_peer() {
         ("y", "other.example", "c"),
     ] {
         let file = tmp.path().join(format!("private-canary-{id}.mkv"));
-        std::fs::write(&file, &bytes).unwrap();
+        match id {
+            "a" => {
+                // The blocked release is unrelated to the two eligible tracker names.
+                let mut blocked = bytes.clone();
+                *blocked.last_mut().unwrap() = 1;
+                std::fs::write(&file, blocked).unwrap();
+            }
+            "x" => std::fs::write(&file, &bytes).unwrap(),
+            "y" => std::fs::hard_link(tmp.path().join("private-canary-x.mkv"), &file).unwrap(),
+            _ => unreachable!(),
+        }
         seed_imported_movie(
             &db,
             id,
@@ -111,18 +228,8 @@ async fn existing_library_to_authenticated_peer() {
  INSERT INTO media_files(id,catalog_item_id,path,size_bytes,source_info_hash,imported_at,superseded)
  SELECT 'blocked-'||x,catalog_item_id,path||x,size_bytes,source_info_hash,imported_at,0 FROM media_files,nums WHERE id='a'",[]).map_err(|e|MonarrError::Database(e.to_string()))?;
  Ok(())}).await.unwrap();
-    let remote = Uuid::new_v4();
-    let peer_key = SwarmSigningKey::generate().unwrap();
     let (url, _hub) =
         mail::spawn_mock_hub(SwarmSigningKey::generate().unwrap().public_key_b64()).await;
-    let swarm_id = [0x42; 32];
-    let dest = node("dest");
-    // Stand in for the prior peer enrollment. The recipient must already trust the signing key.
-    dest.ensure_opened().await.unwrap();
-    dest.shutdown_graceful(Duration::from_secs(2)).await;
-    monarr_db::rusqlite::Connection::open(dest.paths().swarm_db_path()).unwrap().execute(
-        "INSERT INTO swarm_member_keys(member_id,node_pubkey_b64,cert_json,updated_at) VALUES(?1,?2,'{}',?3)",
-        monarr_db::rusqlite::params![member.to_string(),signer.public_key_b64(),Utc::now().to_rfc3339()]).unwrap();
     let receiver = dest.ensure_opened().await.unwrap();
     let mail_config = |address: &str, peer: &str| SwarmCapmailConfig {
         server_url: url.clone(),
@@ -133,9 +240,6 @@ async fn existing_library_to_authenticated_peer() {
         beacon_interval_secs: 60,
         allow_private_endpoints: true,
     };
-    let from = "source@mail.example.test";
-    let to = "dest@mail.example.test";
-    let token = || SecretString::new(format!("mbx_{}", "a".repeat(64)));
     {
         let sender = source.ensure_opened().await.unwrap();
         let outbox = SwarmCapmailBridge::new(
@@ -143,7 +247,7 @@ async fn existing_library_to_authenticated_peer() {
             hex::encode(swarm_id),
             member.to_string(),
             signer.clone(),
-            token(),
+            SecretString::new("mbx_node_a"),
             sender.swarm_db().clone(),
             sender.catalog_db().clone(),
             source.paths(),
@@ -151,6 +255,7 @@ async fn existing_library_to_authenticated_peer() {
         )
         .unwrap();
         outbox.discover_server().await.unwrap();
+        assert_eq!(outbox.broadcast_beacon().await.unwrap(), 1);
         source.attach_capmail_bridge(Arc::new(outbox)).await;
     }
     let inbox = SwarmCapmailBridge::new(
@@ -158,7 +263,7 @@ async fn existing_library_to_authenticated_peer() {
         hex::encode(swarm_id),
         remote.to_string(),
         peer_key.clone(),
-        token(),
+        SecretString::new("mbx_node_b"),
         receiver.swarm_db().clone(),
         receiver.catalog_db().clone(),
         dest.paths(),
@@ -166,6 +271,11 @@ async fn existing_library_to_authenticated_peer() {
     )
     .unwrap();
     inbox.discover_server().await.unwrap();
+    // Learn the source key from a verified peer beacon before accepting its releases.
+    assert_eq!(inbox.poll_inbox_once().await.unwrap(), 1);
+    let status = inbox.status_snapshot().await.unwrap();
+    assert!(status.capmail_connected);
+    assert_eq!(status.capmail_peers[0].member_id, member.to_string());
     let (jobs, rx) = backfill::Backfill::new();
     let stop = CancellationToken::new();
     let task = tokio::spawn({
@@ -254,18 +364,11 @@ async fn existing_library_to_authenticated_peer() {
         inbox.poll_inbox_once().await.unwrap(),
         if cfg!(feature = "media-tv") { 4 } else { 1 }
     );
-    let witnesses = make_roster(4);
-    let identity = |id: Uuid, key: SwarmSigningKey| SwarmTransportIdentity {
+    let identity = |id: Uuid, key: SwarmSigningKey, lease: String| SwarmTransportIdentity {
         swarm_id,
         member_id: id.to_string(),
         local_signer: key,
-        standing_lease_b64: mint_lease(
-            &hex::encode(swarm_id),
-            id,
-            StandingState::Active,
-            &witnesses,
-        )
-        .1,
+        standing_lease_b64: lease,
         epoch_psk: [42; 32],
         prev_epoch_psk: None,
         epoch_day: Utc::now().timestamp().div_euclid(86400) as u64,
@@ -278,7 +381,7 @@ async fn existing_library_to_authenticated_peer() {
 
     let a = Arc::new(
         SwarmPeerTransport::new(
-            identity(member, signer.clone()),
+            identity(member, signer.clone(), source_lease),
             source.paths().clone(),
             source.config(),
             sender.swarm_db().clone(),
@@ -288,7 +391,7 @@ async fn existing_library_to_authenticated_peer() {
     );
     let b = Arc::new(
         SwarmPeerTransport::new(
-            identity(remote, peer_key.clone()),
+            identity(remote, peer_key.clone(), dest_lease),
             dest.paths().clone(),
             dest.config(),
             receiver.swarm_db().clone(),
@@ -472,11 +575,16 @@ async fn automatic_library_backfill_restarts_and_reconciles_missed_events() {
     enroll_active_member_and_enable_policy(&source, &db, &vault).await;
     let add = |id: &'static str| {
         let file = tmp.path().join(format!("{id}.mkv"));
+        let original = tmp.path().join("a.mkv");
         let db = db.clone();
         async move {
             let mut bytes=hex::decode("1a45dfa38b4282886d6174726f736b6118538067ff1654ae6b96ae948381018685565f565039e088b0820500ba8202d0").unwrap();
             bytes.resize(32768, 0);
-            std::fs::write(&file, &bytes).unwrap();
+            if file == original {
+                std::fs::write(&file, &bytes).unwrap();
+            } else {
+                std::fs::hard_link(original, &file).unwrap();
+            }
             seed_imported_movie(
                 &db,
                 id,
@@ -570,7 +678,15 @@ async fn publish_tv(
     for season in [2, 1] {
         let path = dir.join(format!("North.Pass.S{season:02}E01.mkv"));
         let data = episode_bytes(base, season, 1);
-        std::fs::write(&path, &data).unwrap();
+        if season == 1 {
+            std::fs::hard_link(
+                dir.join("private-canary-d/private-canary-S01E01.mkv"),
+                &path,
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&path, &data).unwrap();
+        }
         let input = json!({"title":"North Pass","media_kind":"tv","season":season,"episode":1,
             "media_file_id":format!("release-{season}"),"catalog_item_id":"north",
             "source_backend":"qbittorrent","source_tracker_domain":"private.example",
@@ -760,7 +876,15 @@ async fn qbit_season(
         let origin = letter.repeat(40);
         let folder = dir.join(format!("private-canary-{letter}"));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("passkey.nfo"), b"secret-tag-canary").unwrap();
+        if letter == "d" {
+            std::fs::write(folder.join("passkey.nfo"), b"secret-tag-canary").unwrap();
+        } else {
+            std::fs::hard_link(
+                dir.join("private-canary-d/passkey.nfo"),
+                folder.join("passkey.nfo"),
+            )
+            .unwrap();
+        }
         let total: usize = (1..=3).map(|ep| episode_bytes(base, 1, ep).len()).sum();
         let key = origin.clone();
         db.with_conn(move|c|{
@@ -770,8 +894,13 @@ async fn qbit_season(
         }).await.unwrap();
         for ep in [3, 1, 2] {
             let data = episode_bytes(base, 1, ep);
-            let file = folder.join(format!("private-canary-S01E{ep:02}.mkv"));
-            std::fs::write(&file, &data).unwrap();
+            let name = format!("private-canary-S01E{ep:02}.mkv");
+            let file = folder.join(&name);
+            if letter == "d" {
+                std::fs::write(&file, &data).unwrap();
+            } else {
+                std::fs::hard_link(dir.join("private-canary-d").join(&name), &file).unwrap();
+            }
             let id = format!("north-{letter}-{ep}");
             let key = origin.clone();
             let fid = id.clone();

@@ -350,6 +350,13 @@ Check the required statuses on a pull request after applying the policy. Avoid `
 ## Mycelium verification in an isolated installation
 
 Keep `[modules].swarm = false` in production pending deployment qualification.
+For the independent daemons and managed storage, follow the
+[standalone service guide](MYCELIUM_LOCAL_SERVICES.md). That route keeps the
+embedded module disabled. Use the [two-machine runbook](operations/mycelium-qualification.md)
+to check the release gates. Review [seed continuity](operations/seed-reader-pins.md)
+before a restart. Follow [issuer review](operations/mycelium-review.md) and
+[signed settlement](operations/mycelium-rewards.md) before allocating points. The instructions below cover the embedded module.
+
 In an isolated installation, enabling the module registers the local Mycelium catalog
 for interactive and backlog searches unless an explicit indexer configuration takes precedence.
 Search reads active records from the synchronized local catalog. Publishing requires
@@ -424,12 +431,23 @@ with a known tracker and an imported movie or TV video. Strict trackers includin
 BTN and PTP, exclusive items and opt-out tags remain blocked. Only share material
 you have permission to distribute. Monarr creates fresh private hybrid metainfo,
 uses a generic filename and shares catalog metadata without copying tracker URLs,
-tags or original torrent identities. A hardlink or local copy preserves the original
-media bytes, including any embedded metadata or watermarks. Content fingerprints,
+tags or original torrent identities. A same-filesystem hard link preserves the original
+media bytes, including embedded metadata and watermarks. Hold the import if it would
+require a second physical file. Content fingerprints,
 catalog titles, member identities and peer addresses can still identify participants.
 A verified local seed appears paused while transport is unavailable.
 
 ### Check membership and enrollment
+
+For an enrolled member, see [automatic renewal and recovery](operations/mycelium-renewal.md).
+The embedded runtime requests a fresh witness-approved pair at lease half-life
+and on expiry. Set up an authorized renewal source first. A [coordinator and
+independent witnesses](operations/mycelium-renewal.md#issue-fresh-leases-using-separate-witnesses)
+can issue fresh leases from signed genesis and a verified history of witness removals.
+Enable [roster synchronization](operations/mycelium-renewal.md#synchronize-a-roster-change)
+to poll the coordinator and rekey after a checkpoint. A mailbox poll alone
+cannot renew a lease. Check the running service's `membership_renewal` status,
+lease and epoch lifetimes before accepting new work.
 
 Use a separate test data directory with the module enabled. The CLI opens its own
 runtime and requires exclusive access to the databases. Stop the test daemon before

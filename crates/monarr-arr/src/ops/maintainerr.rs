@@ -896,7 +896,7 @@ impl RetentionEngine {
         .map_err(|e| MonarrError::Internal(format!("retention stat failed: {e}")))?;
 
         for ((item, unwatched_days), (observed_files, total_bytes, root_dev)) in
-            pending_items.into_iter().zip(stat_results.into_iter())
+            pending_items.into_iter().zip(stat_results)
         {
             let bindings = bindings_by_item.get(&item.id);
             let has_bindings = bindings.is_some_and(|bs| !bs.is_empty());

@@ -1,6 +1,9 @@
 // Scoped across awaits, never inherited by unrelated tasks. Publication
 // receipts distinguish a deliberate new attempt from a replay of the old one.
 tokio::task_local! { static IMPORT_BINDING: String; }
+// Only the checked extraction handoff may distinguish a derivative from
+// actual torrent payload. Archive directory membership alone is insufficient.
+tokio::task_local! { static EXTRACTED_IMPORT: Option<ExtractedImport>; }
 // A storage grab can only publish a second copy, even if the policy changes
 // during probing. Only Guardian can retire the original after verification.
 tokio::task_local! { static STORAGE_IMPORT: Option<monarr_core::StorageResolution>; }
@@ -220,6 +223,53 @@ enum ArchivePreparation {
     Ready(Box<(TransferBinding, TransferDetailView)>),
     BlockedHold,
     TransientDefer,
+}
+
+struct ExtractedImport {
+    binding: String,
+    hash: String,
+    path: PathBuf,
+    identity: monarr_storage::FileIdentity,
+}
+
+impl ExtractedImport {
+    fn checked(
+        binding: &TransferBinding,
+        original: &TransferInfo,
+        extracted: &TransferInfo,
+        source: &Path,
+    ) -> Result<Self> {
+        monarr_storage::payload::guard_legacy_path(source)?;
+        let identity = StorageEngine::catalog_source_identity(
+            source,
+            std::slice::from_ref(&extracted.save_path),
+        )?;
+        // The processor returns synthetic slots above the torrent manifest.
+        // Hold ambiguous same-length outputs instead of treating a potential
+        // copy of a torrented file as a newly extracted item.
+        if identity.nlink != 1
+            || original.files.is_empty()
+            || !original.info_hash.eq_ignore_ascii_case(&binding.info_hash)
+            || !extracted.info_hash.eq_ignore_ascii_case(&binding.info_hash)
+            || original
+                .files
+                .iter()
+                .any(|f| f.path == source || f.size_bytes == identity.size_bytes)
+            || !extracted.files.iter().any(|f| {
+                f.path == source
+                    && f.size_bytes == identity.size_bytes
+                    && f.index >= torrent_archive::next_archive_slot_base(&original.files)
+            })
+        {
+            return Err(MonarrError::Policy("unverified archive derivative".into()));
+        }
+        Ok(Self {
+            binding: binding.id.clone(),
+            hash: binding.info_hash.clone(),
+            path: source.to_owned(),
+            identity,
+        })
+    }
 }
 
 impl TargetProcessResult {
@@ -1079,6 +1129,25 @@ impl MediaManager {
         }
     }
 
+    // The manager's configured mode is a general library preference. Known
+    // torrent payloads must retain their original inode regardless of that
+    // preference. An explicit low-level storage Copy still fails closed.
+    fn catalog_staging_mode(
+        origin: monarr_storage::ImportOrigin,
+        mode: ImportMode,
+    ) -> Result<ImportMode> {
+        if origin == monarr_storage::ImportOrigin::Torrent
+            && matches!(mode, ImportMode::Copy | ImportMode::Reflink)
+        {
+            warn!(
+                configured_mode = ?mode,
+                "using a strict hardlink for torrent publication to preserve seeding"
+            );
+            return Ok(ImportMode::Hardlink);
+        }
+        origin.staging_mode(mode)
+    }
+
     pub(crate) async fn import_file_confined(
         &self,
         kind: MediaKind,
@@ -1094,6 +1163,15 @@ impl MediaManager {
             .ensure_public_paths(&[source_path, dest_path])
             .await?;
         let mode = self.effective_import_mode(source_path, source_info_hash.as_deref());
+        let mode = if matches!(mode, ImportMode::Copy | ImportMode::Reflink) {
+            let origin = self
+                .storage
+                .import_origin(source_path, source_info_hash.as_deref())
+                .await?;
+            Self::catalog_staging_mode(origin, mode)?
+        } else {
+            mode
+        };
         let download_roots = self.storage_download_roots();
         let media_roots = self.configured_media_roots(kind);
         if media_roots.is_empty() {
@@ -4985,17 +5063,30 @@ impl MediaManager {
                 if let Some(attempt) = &torrent {
                     self.db.active_attempt(&attempt.reference()?).await?;
                 }
+                let extraction = match (&archive_detail_override, &live_detail) {
+                    (Some(detail), Some(original)) => Some(ExtractedImport::checked(
+                        &binding,
+                        &original.info,
+                        &detail.info,
+                        file_path,
+                    )?),
+                    (None, _) => None,
+                    _ => return Err(MonarrError::Policy("unverified archive derivative".into())),
+                };
                 match IMPORT_BINDING
                     .scope(
                         binding.id.clone(),
                         STORAGE_IMPORT.scope(
                             replacement,
-                            self.import_file_with_nodes_and_safety(
-                                &binding.catalog_item_id,
-                                file_path,
-                                release_hint,
-                                Some(binding.info_hash.clone()),
-                                &target_nodes,
+                            EXTRACTED_IMPORT.scope(
+                                extraction,
+                                self.import_file_with_nodes_and_safety(
+                                    &binding.catalog_item_id,
+                                    file_path,
+                                    release_hint,
+                                    Some(binding.info_hash.clone()),
+                                    &target_nodes,
+                                ),
                             ),
                         ),
                     )
@@ -5534,9 +5625,10 @@ impl MediaManager {
         let mut next_lag_recovery = tokio::time::Instant::now();
         let mut lagged = false;
         let repair_running = Arc::new(AtomicBool::new(false));
-        // Dropping the loop cancels outstanding observers. A single sweep
-        // owns its bounded page workers even when ticks and lag events overlap.
+        // A single sweep owns its bounded page workers even when ticks and lag
+        // events overlap. On shutdown stop admitting work before draining it.
         let mut sweeps = tokio::task::JoinSet::new();
+        let shutdown = cancel.child_token();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -5552,8 +5644,9 @@ impl MediaManager {
                         let manager = self.clone();
                         let domains = allowed.clone();
                         let retry = std::mem::take(&mut lagged);
+                        let stop = shutdown.clone();
                         sweeps.spawn(async move {
-                            manager.recover_transfer_work(domains.as_ref(),retry).await
+                            manager.recover_until_shutdown(domains.as_ref(),retry,&stop).await
                         });
                     }
                     if repair_running
@@ -5925,6 +6018,23 @@ impl MediaManager {
                 }
             }
         }
+        // FileImported can precede the final binding and H&R state update.
+        // Dropping JoinSet at that point would leave a published file marked
+        // Snatched. Let current claims finish within the runtime's 3s deadline.
+        shutdown.cancel();
+        let drain = async {
+            while let Some(done) = sweeps.join_next().await {
+                if !matches!(done, Ok(Ok(_))) {
+                    warn!("Transfer recovery stopped before reconciliation");
+                }
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .is_err()
+        {
+            warn!("Transfer recovery needs reconciliation on next startup");
+        }
     }
 
     #[cfg(not(test))]
@@ -6167,10 +6277,9 @@ impl MediaManager {
         let merged = merged.clone();
         self.db.with_conn(move |conn| {
             let err = |e: Error| MonarrError::Database(e.to_string());
-            let tx = conn.transaction().map_err(err)?;
-            let changes = tx.total_changes();
-            let deleted = tx.execute(
-                "DELETE FROM catalog_items WHERE id=?1 AND kind='tv' AND root_path=?2
+            let mut tx = conn.transaction().map_err(err)?;
+            let eligible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind='tv' AND root_path=?2
                    AND updated_at=?3 AND external_id IS NULL AND bucket_id IS NULL
                    AND monitored=1 AND quality_profile='default' AND metadata_json=?4
                    AND NOT EXISTS(SELECT 1 FROM catalog_nodes WHERE catalog_item_id=?1)
@@ -6178,13 +6287,12 @@ impl MediaManager {
                    AND NOT EXISTS(SELECT 1 FROM media_files WHERE catalog_item_id=?1)
                    AND NOT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE catalog_item_id=?1)
                    AND NOT EXISTS(SELECT 1 FROM compat_id_map WHERE internal_id=?1)
-                   AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path=?2 AND id NOT IN (?1,?5))",
+                   AND NOT EXISTS(SELECT 1 FROM catalog_items WHERE root_path=?2 AND id NOT IN (?1,?5)))",
                 params![stub.id,stub.root_path.to_string_lossy(),stub.updated_at.to_rfc3339(),
                     stub.metadata_json.to_string(),owner.id],
+                |row| row.get(0),
             ).map_err(err)?;
-            // SQLite counts cascades in total_changes. Roll back if any
-            // additional state (tags, playback history, etc.) was affected.
-            if deleted != 1 || tx.total_changes() != changes + 1 {
+            if !eligible || !Database::retire_tv_stub(tx.savepoint().map_err(err)?, &stub.id).map_err(err)? {
                 return Ok(false);
             }
             if tx.execute(
@@ -12226,6 +12334,28 @@ mod tests {
         assert_eq!(
             extracted_slot.media_file_id.as_deref(),
             Some(imported[0].media_file_id.as_str())
+        );
+
+        // A path beneath the configured output root does not authorize an
+        // arbitrary copy. Require the exact new slot and distinct file.
+        let mut original = backend.get_transfer(&binding.info_hash).await?.unwrap();
+        let mut extracted = original.clone();
+        extracted.save_path = archive_root.clone();
+        extracted.files = vec![TransferFile {
+            path: derivative_path.clone(),
+            size_bytes: derivative_id.size_bytes,
+            index: extracted_slot.file_index,
+            ..Default::default()
+        }];
+        ExtractedImport::checked(&binding, &original, &extracted, &derivative_path)?;
+        extracted.files[0].index = 0;
+        assert!(
+            ExtractedImport::checked(&binding, &original, &extracted, &derivative_path).is_err()
+        );
+        extracted.files[0].index = extracted_slot.file_index;
+        original.files[0].size_bytes = derivative_id.size_bytes;
+        assert!(
+            ExtractedImport::checked(&binding, &original, &extracted, &derivative_path).is_err()
         );
 
         // Repeated completion must not re-invoke processor or duplicate media files.

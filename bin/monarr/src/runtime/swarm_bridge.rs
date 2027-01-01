@@ -511,6 +511,7 @@ pub(crate) fn spawn_auto_ingest_listener(
     })
 }
 
+#[cfg(all(test, feature = "indexers"))]
 async fn open_vault_slot(db: &Database, vault: &SecretVault, slot: &str) -> Option<SecretString> {
     match db.get_vault_secret_blob(slot).await {
         Ok(Some(blob)) => match vault.open(slot, &blob.ciphertext, &blob.nonce) {
@@ -525,39 +526,6 @@ async fn open_vault_slot(db: &Database, vault: &SecretVault, slot: &str) -> Opti
             warn!(slot, error = %err, "failed reading swarm secret from vault");
             None
         }
-    }
-}
-
-/// Attempt to start live `SwarmPeerTransport` and `SwarmCapmailBridge` from Vault secrets
-/// when enrolled and configured. Fails softly without blocking node boot.
-pub(crate) async fn try_start_swarm_live_services(
-    swarm: &SwarmModule,
-    db: &Database,
-    vault: &SecretVault,
-    cancel: CancellationToken,
-) {
-    if !swarm.config().enabled {
-        return;
-    }
-    let node_key = open_vault_slot(db, vault, NODE_KEY_VAULT_SLOT).await;
-    let capmail_token = open_vault_slot(db, vault, "swarm.capmail_token").await;
-    let standing_lease = open_vault_slot(db, vault, "swarm.standing_lease").await;
-    let epoch_psk = open_vault_slot(db, vault, "swarm.epoch_psk").await;
-    match swarm
-        .try_start_live_services(
-            node_key.as_ref(),
-            capmail_token.as_ref(),
-            standing_lease.as_ref(),
-            epoch_psk.as_ref(),
-            cancel,
-        )
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            debug!("swarm live transport/CAPMail deferred (unenrolled or missing vault slots)")
-        }
-        Err(err) => warn!(error = %err, "failed starting swarm live transport/CAPMail"),
     }
 }
 
@@ -1496,15 +1464,15 @@ mod tests {
                 .unwrap();
             let torrent = String::from_utf8_lossy(&bytes);
             assert!(torrent.contains("media.mkv"));
-            // A separate import of identical bytes must join the existing release.
+            // A second tracker owns another name for the same physical movie.
             // The first queue row remains a publish for hourly quota accounting.
-            let copy = lib_dir.join("other-private-name.mkv");
-            std::fs::write(&copy, &payload).unwrap();
+            let alias = lib_dir.join("other-private-name.mkv");
+            std::fs::hard_link(&movie, &alias).unwrap();
             seed_imported_movie(
                 &db,
                 "cat-match",
                 "mf-match",
-                &copy,
+                &alias,
                 payload.len() as i64,
                 &"d".repeat(40),
                 "qbittorrent",
@@ -1514,6 +1482,11 @@ mod tests {
             .await;
             handle_imported_file(&swarm, &db, &vault, &events, "mf-match").await;
             assert_eq!(backend.list_transfers().await.unwrap().len(), 1);
+            for path in [&movie, &alias] {
+                let meta = std::fs::symlink_metadata(path).unwrap();
+                assert_eq!((meta.dev(), meta.ino()), (before_meta.dev(), before_ino));
+                assert_eq!(std::fs::read(path).unwrap(), payload);
+            }
             drop(hub);
             drop(backend);
             swarm.shutdown_graceful(Duration::from_secs(2)).await;

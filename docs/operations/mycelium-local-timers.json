@@ -1,0 +1,396 @@
+{
+  "release": "hold",
+  "scope": "One host. Separate synthetic members, storage pools and authorization services. Loopback HTTPS mailbox fixtures. The integrated run adds two Monarr clients and one MonarrBT with two disposable loopback trackers and peers. No real credentials, existing seeds, external announces or rewards.",
+  "limits": [
+    "The operator staged a higher revision on the same UTC day.",
+    "No live mailbox, third-party witness, real tracker, reward settlement or cross-host deployment.",
+    "Directory watches cover the original source and the destination from the empty file barrier through replay. They cannot exclude other writers outside the observed pools."
+  ],
+  "commands": {
+    "standalone": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_quorum.py --wall-clock"
+    ],
+    "integrated": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_quorum.py --integrated-timers"
+    ],
+    "accelerated": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_quorum.py --governance"
+    ]
+  },
+  "standalone": {
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1,
+      2
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "accelerated_clock": false,
+      "allocation_markers_preserved": true,
+      "automatic_mailbox_recovery_seconds": 16,
+      "consecutive_revisions": [
+        1,
+        2
+      ],
+      "coordinator_outage": "governance_request",
+      "current_permit_retained": true,
+      "denied_while_withdrawn": true,
+      "export_deadline_preserved": true,
+      "extra_grants_on_restart": 0,
+      "listener_preserved_during_renewals": true,
+      "mailbox_provider": "loopback_https",
+      "manual_logins": 0,
+      "original_inode_preserved": true,
+      "original_profiles": 2,
+      "prewrite_observed": true,
+      "profile_signers_unchanged": true,
+      "real_time": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_links": 1,
+      "receiver_objects": 1,
+      "reciprocal_permits_replaced": 4,
+      "replay_bytes": 0,
+      "restarted_services": 2,
+      "resumed_in_place": true,
+      "retired_witness_unchanged": true,
+      "same_day_rekey": true,
+      "scheduled_mailbox_denials": 1,
+      "scheduled_renewals": 4,
+      "seconds_to_first_renewal": [
+        60,
+        61
+      ],
+      "seconds_to_second_renewal": [
+        61,
+        60
+      ],
+      "sender_bindings": 2,
+      "sender_links": 1,
+      "sender_objects": 1,
+      "unchanged_governance_generation": 2,
+      "verified": true,
+      "witness_approvals": 8
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "accelerated": {
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "allocation_markers_preserved": true,
+      "authority_withdrawn_before_allocation": true,
+      "auto_renewed_profiles": 2,
+      "bytes_after_reauthentication": 42,
+      "directory_events": {
+        "no_unauthorized_allocation": true,
+        "resume_and_replay_unchanged": true,
+        "source_unchanged": true
+      },
+      "discovery_pin_blocked_bearer": true,
+      "export_deadline_preserved": true,
+      "governance_generation": 2,
+      "idle_channel_revoked": true,
+      "mailbox": {
+        "denied": 3,
+        "discovered": 13,
+        "domain_denied": 1,
+        "explicit": [
+          5,
+          5
+        ],
+        "implicit": [
+          6,
+          5
+        ],
+        "revoked": 1,
+        "successful": 21,
+        "unexpected": 0,
+        "wrong_selector": 1
+      },
+      "matching_epoch_installed": true,
+      "member_transport_version": 2,
+      "mid_transfer_renewals": 2,
+      "observed_from_empty_inode": true,
+      "original_inode_preserved": true,
+      "permit_reconnects": 2,
+      "prior_grants_held": true,
+      "reauthenticated_before_resume": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_objects": 1,
+      "recovered_pending_profiles": 2,
+      "renewal_receipts": [
+        {
+          "governance_polls": 6,
+          "issuer_grants": 2,
+          "quorum_renewals": 2,
+          "witness_approvals": 4
+        },
+        {
+          "governance_polls": 4,
+          "issuer_grants": 2,
+          "quorum_renewals": 2,
+          "witness_approvals": 4
+        }
+      ],
+      "replay_bytes": 0,
+      "resumed_in_place": true,
+      "revocation_blocked_next_block": true,
+      "sender_bindings": 2,
+      "sender_objects": 1,
+      "short_permit_replacements": 2,
+      "single_writer_during_renewals": true,
+      "tampered_epoch_denials": 2,
+      "terminal_denial_dropped_channel": true,
+      "timer_passes": 4,
+      "verified": true
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "integrated": {
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1,
+      2
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "accelerated_clock": false,
+      "allocation_markers_preserved": true,
+      "automatic_mailbox_recovery_seconds": 15,
+      "consecutive_revisions": [
+        1,
+        2
+      ],
+      "coordinator_outage": "governance_request",
+      "cross_seeds": {
+        "bindings": 4,
+        "broker_objects": 1,
+        "distinct_tracker_identities": 2,
+        "jobs": {
+          "a": {
+            "announces": 197,
+            "during_reads": 758,
+            "periodic": 195,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9346860
+          },
+          "b": {
+            "announces": 197,
+            "during_reads": 758,
+            "periodic": 195,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9363244
+          }
+        },
+        "loopback": true,
+        "synthetic": true,
+        "writers": 0
+      },
+      "current_permit_retained": true,
+      "denied_while_withdrawn": true,
+      "export_deadline_preserved": true,
+      "extra_grants_on_restart": 0,
+      "listener_preserved_during_renewals": true,
+      "mailbox_provider": "loopback_https",
+      "manual_logins": 0,
+      "monarr_clients": 2,
+      "monarr_resumed": true,
+      "monarr_verified_receipts": true,
+      "original_inode_preserved": true,
+      "original_profiles": 2,
+      "peer_reads": {
+        "connected": {
+          "a": 18,
+          "b": 18
+        },
+        "denied": {
+          "a": 693,
+          "b": 693
+        },
+        "members_offline": {
+          "a": 752,
+          "b": 752
+        },
+        "recovered": {
+          "a": 751,
+          "b": 751
+        },
+        "restarted": {
+          "a": 755,
+          "b": 755
+        },
+        "revision_1": {
+          "a": 239,
+          "b": 239
+        },
+        "revision_2": {
+          "a": 459,
+          "b": 459
+        },
+        "verified": {
+          "a": 757,
+          "b": 757
+        }
+      },
+      "prewrite_observed": true,
+      "profile_signers_unchanged": true,
+      "real_time": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_links": 1,
+      "receiver_objects": 1,
+      "reciprocal_permits_replaced": 4,
+      "replay_bytes": 0,
+      "restarted_services": 2,
+      "resumed_in_place": true,
+      "retired_witness_unchanged": true,
+      "same_day_rekey": true,
+      "scheduled_mailbox_denials": 1,
+      "scheduled_renewals": 4,
+      "seconds_to_first_renewal": [
+        61,
+        61
+      ],
+      "seconds_to_second_renewal": [
+        59,
+        59
+      ],
+      "sender_bindings": 4,
+      "sender_links": 1,
+      "sender_objects": 1,
+      "unchanged_governance_generation": 2,
+      "verified": true,
+      "witness_approvals": 8
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "checks": {
+    "rust": {
+      "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bin myceliumd --bin mycelium-renewald --test myceliumd --test swarm_live_transfer_e2e --message-format short --no-fail-fast --quiet -- --test-threads=1",
+      "passed": 251,
+      "failed": 0,
+      "ignored": 12
+    },
+    "clippy": {
+      "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bin myceliumd --bin mycelium-renewald --test myceliumd --test swarm_live_transfer_e2e --message-format short -- -D warnings",
+      "passed": true
+    },
+    "linux": {
+      "check_only": true,
+      "command": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet",
+      "passed": true
+    },
+    "python": {
+      "suites": [
+        "test_audit_mycelium_pool.py",
+        "test_mycelium_pool_observer.py",
+        "test_mycelium_status.py"
+      ],
+      "passed": 25
+    }
+  }
+}

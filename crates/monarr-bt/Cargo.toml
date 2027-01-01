@@ -19,6 +19,7 @@ base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+clap.workspace = true
 hex.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
@@ -28,7 +29,6 @@ monarr-storage.workspace = true
 monarr-swarm-crypto.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
-reflink-copy.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
@@ -44,9 +44,17 @@ tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 axum.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tempfile.workspace = true

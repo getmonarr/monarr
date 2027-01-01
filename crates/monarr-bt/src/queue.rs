@@ -910,6 +910,10 @@ mod tests {
         let hashes: Vec<String> = (0..1000u32).map(|i| format!("{i:040x}")).collect();
         let hashes_seed = hashes.clone();
         db.with_conn(move |conn| {
+            // This benchmark explicitly measures FULL, independent of the
+            // application database's default WAL synchronization setting.
+            conn.pragma_update(None, "synchronous", "FULL")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             let sync_mode: i64 = conn
                 .query_row("PRAGMA synchronous", [], |r| r.get(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;

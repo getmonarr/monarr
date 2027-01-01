@@ -360,6 +360,9 @@ pub(crate) struct PeerHandle {
 /// 4. **Domain 4 — Tracker / Persistence / Ops**: `tracker`, `tracker_status`, `category`,
 ///    `tags`, `completed_at`, `last_state_save`, `last_activity_at`, `have_tx`, etc.
 pub struct TorrentRuntimeEntry {
+    // Only set by the startup verifier. Never sample files on a periodic save.
+    pub(crate) verified_layout: OnceLock<String>,
+    pub(crate) resume_requires_recheck: AtomicBool,
     // --- Domain 1: Meta / Lifecycle ---
     pub metainfo: std::sync::RwLock<Arc<TorrentMetainfo>>,
     pub policy: std::sync::RwLock<SwarmPolicy>,
@@ -522,6 +525,8 @@ impl TorrentRuntimeEntry {
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
             dial_scheduler_wake: OnceLock::new(),
+            verified_layout: OnceLock::new(),
+            resume_requires_recheck: AtomicBool::new(false),
             metadata_ready_notify: Arc::new(Notify::new()),
             piece_slot_notify: Arc::new(Notify::new()),
             piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(8, 32 * 1024 * 1024)),
@@ -588,6 +593,32 @@ impl TorrentRuntimeEntry {
 
     pub fn total_piece_count(&self) -> usize {
         self.piece_map_arc().piece_count
+    }
+
+    // A finished file selection and a cached byte count are both insufficient
+    // to claim the whole torrent. The picker also survives cold seed compaction.
+    pub(crate) fn tracker_bytes_left(&self, total: u64) -> u64 {
+        let count = self.total_piece_count();
+        if total == 0 || count == 0 || self.missing_files.load(Ordering::Acquire) {
+            return total.max(1);
+        }
+        let Ok(pk) = self.picker.lock() else {
+            return total;
+        };
+        if pk.have().piece_count() != count {
+            return total;
+        }
+        // Piece writes and invalidations update this count under the picker
+        // lock. A normal partial transfer or compact seed needs no scan.
+        let cached = self.downloaded_bytes.load(Ordering::Acquire);
+        if cached < total {
+            return total - cached;
+        }
+        if pk.is_compacted() || pk.is_complete() {
+            return 0;
+        }
+        // A stale full count must never override a partial bitfield.
+        total.saturating_sub(pk.verified_bytes()).max(1)
     }
 
     pub fn pieces_v1_arc(&self) -> Option<Arc<[[u8; 20]]>> {
@@ -684,6 +715,7 @@ impl TorrentRuntimeEntry {
             }
             if let Ok(mut pm) = self.piece_map.write() {
                 if !pm.pieces_v1.is_empty() {
+                    pm.remember_metainfo(torrent_file_path(resume_dir, &hash));
                     *pm = Arc::new(pm.without_pieces_v1());
                 }
             }
@@ -700,6 +732,9 @@ impl TorrentRuntimeEntry {
         }
         if let Some(existing) = self.pieces_v1_arc() {
             if !existing.is_empty() {
+                if existing.len() != cur_map.piece_count {
+                    return Err(MonarrError::Storage("cached piece count mismatch".into()));
+                }
                 let updated = Arc::new(cur_map.with_pieces_v1(existing));
                 if let Ok(mut pm) = self.piece_map.write() {
                     *pm = Arc::clone(&updated);
@@ -707,8 +742,9 @@ impl TorrentRuntimeEntry {
                 return Ok(updated);
             }
         }
-        let hash = self.metainfo_arc().info_hash_v1_hex.clone();
-        let path = torrent_file_path(resume_dir, &hash);
+        let expected = self.metainfo_arc();
+        let path =
+            crate::resume::checked_torrent_file_path(resume_dir, &expected.info_hash_v1_hex)?;
         let raw = std::fs::read(&path).map_err(|e| {
             MonarrError::Storage(format!(
                 "failed to reload torrent hashes from {}: {e}",
@@ -716,6 +752,18 @@ impl TorrentRuntimeEntry {
             ))
         })?;
         let parsed = TorrentMetainfo::from_bytes(&raw)?;
+        // Tracker URLs can change. The cached job still pins the original
+        // info dictionary and piece geometry before either cache is updated.
+        if parsed.info_hash_v1 != expected.info_hash_v1
+            || parsed.info_hash_v2 != expected.info_hash_v2
+            || parsed.pieces_v1.len() != cur_map.piece_count
+            || parsed.piece_length != cur_map.piece_length
+            || parsed.total_size != cur_map.total_size
+        {
+            return Err(MonarrError::Storage(
+                "reloaded torrent does not match the original seed".into(),
+            ));
+        }
         let shared: Arc<[[u8; 20]]> = Arc::from(parsed.pieces_v1.into_boxed_slice());
         if let Ok(mut pv1) = self.pieces_v1.write() {
             *pv1 = Some(Arc::clone(&shared));
@@ -842,11 +890,18 @@ impl TorrentRuntimeEntry {
 
     pub fn to_compact_state(&self) -> CompactTorrentState {
         let meta = self.metainfo_arc();
-        let bitfield_hex = self
-            .picker
-            .lock()
-            .map(|p| p.have().to_hex())
-            .unwrap_or_default();
+        let count = self.total_piece_count();
+        let state = self.current_state();
+        let (state, bitfield_hex, downloaded_bytes) = match self.picker.lock() {
+            Ok(pk) if pk.have().piece_count() == count => (
+                state,
+                pk.have().to_hex(),
+                self.downloaded_bytes.load(Ordering::Acquire),
+            ),
+            // Empty hex is a legacy shortcut for a full seed on resume. Persist
+            // explicit missing pieces and require a recheck before sharing.
+            _ => (TransferState::Error, Bitfield::new(count).to_hex(), 0),
+        };
         let completed_sent = self
             .tracker
             .lock()
@@ -868,9 +923,11 @@ impl TorrentRuntimeEntry {
             save_path: self.save_path_buf(),
             category: self.category.lock().ok().and_then(|g| g.clone()),
             tags: self.tags.lock().map(|g| g.clone()).unwrap_or_default(),
-            state: self.current_state(),
+            state,
             verified_bitfield_hex: bitfield_hex,
-            downloaded_bytes: self.downloaded_bytes.load(Ordering::Relaxed),
+            verified_layout: self.verified_layout.get().cloned(),
+            resume_requires_recheck: self.resume_requires_recheck.load(Ordering::Acquire),
+            downloaded_bytes,
             uploaded_bytes: self.uploaded_bytes.load(Ordering::Relaxed),
             seed_time_secs: self.seed_time_secs.load(Ordering::Relaxed),
             tracker_status: self.tracker_status.lock().ok().and_then(|g| g.clone()),
@@ -1145,6 +1202,9 @@ pub struct SwarmCoordinator {
     pub disk: DiskIoEngine,
     pub events: EventBus,
     pub entries: Arc<tokio::sync::RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>>,
+    // Path changes and removals are exclusive with registration of new
+    // file maps. Peer reads and ordinary tracker operations never take it.
+    pub(crate) path_changes: Arc<tokio::sync::RwLock<()>>,
     pub telemetry: Arc<BtTelemetryCounters>,
     pub dials: Arc<BtTuningDials>,
     pub global_active_peers: Arc<AtomicUsize>,
@@ -1262,6 +1322,7 @@ impl SwarmCoordinator {
             disk,
             events,
             entries,
+            path_changes: Arc::default(),
             telemetry,
             dials,
             global_active_peers: Arc::new(AtomicUsize::new(0)),
@@ -2194,8 +2255,7 @@ impl SwarmCoordinator {
         let left = if is_fetching_meta {
             16_384
         } else {
-            meta.total_size
-                .saturating_sub(entry.downloaded_bytes.load(Ordering::Relaxed))
+            entry.tracker_bytes_left(meta.total_size)
         };
         if event == AnnounceEvent::Completed && left > 0 {
             return None;
@@ -6176,6 +6236,61 @@ impl SwarmCoordinator {
             return;
         }
 
+        // The metadata response gives a magnet its first path claims.
+        let admission = self.path_changes.write().await;
+        if !entry.is_fetching_metadata() {
+            return; // Removed while we were waiting for a path change.
+        }
+        let save_path = entry.save_path_buf();
+        let layout = entry.content_layout_val();
+        let shared_pieces_v1: Arc<[[u8; 20]]> =
+            Arc::from(std::mem::take(&mut new_meta.pieces_v1).into_boxed_slice());
+        let pieces_v1_opt = (!shared_pieces_v1.is_empty()).then(|| Arc::clone(&shared_pieces_v1));
+        let new_map = Arc::new(PieceMap::from_metainfo_with_layout_and_pieces(
+            &new_meta,
+            &save_path,
+            layout,
+            Some(shared_pieces_v1),
+        ));
+        let (verified, claims) = match self
+            .verify_shared_admission(Arc::clone(&new_map), None)
+            .await
+        {
+            Ok((bits, claims)) => (
+                bits.unwrap_or_else(|| Bitfield::new(new_map.piece_count)),
+                claims,
+            ),
+            Err(error) => {
+                // Keep the unresolved magnet out of the allocation, picker and
+                // resume paths. No payload or conflicting metainfo is published.
+                if let Ok(mut fetch) = entry.metadata_fetch.lock() {
+                    *fetch = None;
+                }
+                if let Ok(mut state) = entry.state.lock() {
+                    *state = TransferState::Error;
+                    entry.sync_state_atomic(TransferState::Error);
+                }
+                if let Ok(mut status) = entry.tracker_status.lock() {
+                    *status = Some(format!("metadata admission failed: {error}"));
+                }
+                entry.mark_dirty();
+                entry.metadata_ready_notify.notify_waiters();
+                self.stop_swarm_detached(entry, false);
+                return;
+            }
+        };
+        let complete = new_map.piece_count > 0 && verified.is_complete();
+        entry
+            .downloaded_bytes
+            .store(new_map.verified_bytes(&verified), Ordering::Release);
+        if complete {
+            if let Ok(mut completed) = entry.completed_at.lock() {
+                *completed = Some(Utc::now());
+            }
+            if let Ok(mut tracker) = entry.tracker.lock() {
+                tracker.completed_sent = true;
+            }
+        }
         let new_policy = SwarmPolicy::derive_with_strict(&new_meta, &self.cfg, strict_now);
         let announce_tiers: Vec<Vec<String>> = trackers.iter().map(|t| vec![t.clone()]).collect();
         let raw_torrent = build_torrent_bytes_from_raw_info(
@@ -6196,17 +6311,6 @@ impl SwarmCoordinator {
             entry.has_torrent_file.store(true, Ordering::Release);
         }
 
-        let save_path = entry.save_path_buf();
-        let layout = entry.content_layout_val();
-        let shared_pieces_v1: Arc<[[u8; 20]]> =
-            Arc::from(std::mem::take(&mut new_meta.pieces_v1).into_boxed_slice());
-        let pieces_v1_opt = (!shared_pieces_v1.is_empty()).then(|| Arc::clone(&shared_pieces_v1));
-        let new_map = Arc::new(PieceMap::from_metainfo_with_layout_and_pieces(
-            &new_meta,
-            &save_path,
-            layout,
-            Some(shared_pieces_v1),
-        ));
         let mut prios = vec![TransferFilePriority::Normal; new_meta.files.len()];
         if let Ok(init_g) = entry.initial_file_priorities.lock() {
             if let Some(init_map) = init_g.as_ref() {
@@ -6220,7 +6324,6 @@ impl SwarmCoordinator {
         if let Ok(mut fp_g) = entry.file_priorities.lock() {
             *fp_g = prios.clone();
         }
-        let piece_count = new_map.piece_count;
         let piece_prios = compute_piece_priorities(
             &new_map,
             &prios,
@@ -6228,7 +6331,7 @@ impl SwarmCoordinator {
         );
         {
             if let Ok(mut pk) = entry.picker.lock() {
-                let mut new_pk = PiecePicker::new(Bitfield::new(piece_count), &new_map);
+                let mut new_pk = PiecePicker::new(verified, &new_map);
                 new_pk.set_runtime_hooks(
                     Arc::clone(&self.dials),
                     Arc::clone(&self.telemetry),
@@ -6245,6 +6348,9 @@ impl SwarmCoordinator {
         if let Ok(mut raw_g) = entry.raw_info_bytes.lock() {
             *raw_g = Some(raw_info);
         }
+        self.disk
+            .shared_paths
+            .register(new_meta.info_hash_v1, claims);
         entry.set_total_size_bytes(new_meta.total_size);
         if let Ok(mut pv1) = entry.pieces_v1.write() {
             *pv1 = pieces_v1_opt;
@@ -6263,7 +6369,7 @@ impl SwarmCoordinator {
         }
         let start_paused = entry.start_paused_after_metadata.load(Ordering::Relaxed);
         let mut low_disk_space_pause_msg: Option<String> = None;
-        if !start_paused {
+        if !start_paused && !complete {
             let min_free_gib = self.cfg.min_free_disk_gib;
             if min_free_gib.is_finite() && min_free_gib > 0.0 && new_meta.total_size > 0 {
                 let reserve_f64 = min_free_gib * 1024.0 * 1024.0 * 1024.0;
@@ -6332,7 +6438,7 @@ impl SwarmCoordinator {
             self.stop_swarm_detached(entry, true);
             return;
         }
-        if !start_paused {
+        if !start_paused && !complete {
             let _ = self
                 .disk
                 .preallocate_files_filtered(Arc::clone(&new_map), prios)
@@ -6345,8 +6451,12 @@ impl SwarmCoordinator {
                 .register_downloading(&new_meta.info_hash_v1_hex);
             self.set_swarm_downloading(&new_meta.info_hash_v1_hex, true);
         } else if let Ok(mut st) = entry.state.lock() {
-            *st = TransferState::Paused;
-            entry.sync_state_atomic(TransferState::Paused);
+            *st = if start_paused {
+                TransferState::Paused
+            } else {
+                TransferState::Seeding
+            };
+            entry.sync_state_atomic(*st);
         }
         entry.mark_dirty();
         let snapshot = entry.to_compact_state();
@@ -6357,6 +6467,7 @@ impl SwarmCoordinator {
         ) {
             let _ = entry.take_dirty();
         }
+        drop(admission);
         entry.metadata_ready_notify.notify_waiters();
         if start_paused {
             self.stop_swarm_detached(entry, true);
@@ -6890,11 +7001,14 @@ impl SwarmCoordinator {
     }
 
     async fn on_download_completed(&self, entry: &Arc<TorrentRuntimeEntry>, expected_epoch: u64) {
-        let transitioned = {
+        let meta = entry.metainfo_arc();
+        let count = entry.total_piece_count();
+        let fully_complete = {
             let Ok(mut st) = entry.state.lock() else {
                 return;
             };
             if entry.lifecycle_epoch.load(Ordering::Acquire) != expected_epoch
+                || entry.missing_files.load(Ordering::Acquire)
                 || matches!(
                     *st,
                     TransferState::Seeding
@@ -6903,32 +7017,32 @@ impl SwarmCoordinator {
                         | TransferState::Error
                 )
             {
-                false
-            } else {
-                *st = TransferState::Seeding;
-                entry.sync_state_atomic(TransferState::Seeding);
-                true
+                return;
             }
+            // Recheck the selection under the lifecycle lock before reporting
+            // completion. Priorities can change after the final piece write.
+            let Ok(pk) = entry.picker.lock() else {
+                return;
+            };
+            if count == 0 || pk.have().piece_count() != count || !pk.is_wanted_complete() {
+                return;
+            }
+            let verified = pk.verified_bytes();
+            if verified == 0 || verified > meta.total_size {
+                return;
+            }
+            entry.downloaded_bytes.store(verified, Ordering::Release);
+            *st = TransferState::Seeding;
+            entry.sync_state_atomic(TransferState::Seeding);
+            pk.is_complete() && verified == meta.total_size
         };
-        if !transitioned {
-            return;
-        }
         entry.mark_dirty();
         if let Ok(mut c) = entry.completed_at.lock() {
             if c.is_none() {
                 *c = Some(Utc::now());
             }
         }
-        let meta = entry.metainfo_arc();
         let save_path = entry.save_path_buf();
-        let (verified_bytes, fully_complete) = entry
-            .picker
-            .lock()
-            .map(|pk| (pk.verified_bytes(), pk.is_complete()))
-            .unwrap_or((meta.total_size, false));
-        entry
-            .downloaded_bytes
-            .store(verified_bytes, Ordering::Relaxed);
         entry.piece_buf_pool.clear();
         if let Ok(mut q) = entry.peer_candidates.lock() {
             q.clear();
@@ -6954,7 +7068,7 @@ impl SwarmCoordinator {
             }
         }
 
-        if fully_complete && verified_bytes >= meta.total_size {
+        if fully_complete {
             let _ = self
                 .announce_event(entry, AnnounceEvent::Completed, true)
                 .await;
@@ -7007,11 +7121,7 @@ mod tests {
         dummy_runtime_entry_with_piece_len(dir, piece_hashes, 16_384)
     }
 
-    fn dummy_runtime_entry_with_piece_len(
-        dir: &std::path::Path,
-        piece_hashes: &[[u8; 20]],
-        piece_len: i64,
-    ) -> TorrentRuntimeEntry {
+    fn dummy_torrent_bytes(piece_hashes: &[[u8; 20]], piece_len: i64, announce: &[u8]) -> Vec<u8> {
         let piece_count = piece_hashes.len();
         let pieces: Vec<u8> = piece_hashes
             .iter()
@@ -7037,10 +7147,20 @@ mod tests {
         let mut root = std::collections::BTreeMap::new();
         root.insert(
             b"announce".to_vec(),
-            crate::bencode::BencodeValue::Bytes(b"http://127.0.0.1:9999/announce".to_vec()),
+            crate::bencode::BencodeValue::Bytes(announce.to_vec()),
         );
         root.insert(b"info".to_vec(), crate::bencode::BencodeValue::Dict(info));
-        let meta_bytes = crate::bencode::BencodeValue::Dict(root).encode();
+        crate::bencode::BencodeValue::Dict(root).encode()
+    }
+
+    fn dummy_runtime_entry_with_piece_len(
+        dir: &std::path::Path,
+        piece_hashes: &[[u8; 20]],
+        piece_len: i64,
+    ) -> TorrentRuntimeEntry {
+        let piece_count = piece_hashes.len();
+        let url = b"http://127.0.0.1:9999/announce";
+        let meta_bytes = dummy_torrent_bytes(piece_hashes, piece_len, url);
         let metainfo = TorrentMetainfo::from_bytes(&meta_bytes).unwrap();
         let policy = SwarmPolicy::derive_with_strict(&metainfo, &BtNativeConfig::default(), false);
         TorrentRuntimeEntry::new(
@@ -7065,6 +7185,32 @@ mod tests {
 
     fn dummy_runtime_entry(dir: &std::path::Path) -> TorrentRuntimeEntry {
         dummy_runtime_entry_with_hashes(dir, &[[0xABu8; 20]])
+    }
+
+    #[test]
+    fn cold_reload_pins_info_dictionary_but_allows_tracker_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dummy_runtime_entry(dir.path());
+        let hash = entry.metainfo_arc().info_hash_v1_hex.clone();
+        let save = |piece| {
+            let raw = dummy_torrent_bytes(&[[piece; 20]], 16_384, b"http://127.0.0.1:8888/new");
+            crate::resume::save_torrent_bytes(dir.path(), &hash, &raw).unwrap();
+        };
+        save(0xab);
+        *entry.state.lock().unwrap() = TransferState::Seeding;
+        *entry.picker.lock().unwrap() = PiecePicker::new(Bitfield::full(1), &entry.piece_map_arc());
+        assert!(entry.compact_for_cold_seeding(dir.path()));
+
+        // Identical filename, piece count and length. Only the piece hash differs.
+        save(0xcd);
+        assert!(entry.ensure_pieces_v1_loaded(dir.path()).is_err());
+        assert!(entry.pieces_v1_arc().is_none());
+        assert!(entry.piece_map_arc().pieces_v1.is_empty());
+
+        save(0xab);
+        let restored = entry.ensure_pieces_v1_loaded(dir.path()).unwrap();
+        assert_eq!(&*restored.pieces_v1, &[[0xab; 20]]);
+        assert_eq!(entry.current_state(), TransferState::Seeding);
     }
 
     #[test]
@@ -7708,6 +7854,7 @@ mod tests {
     async fn on_download_completed_drops_seed_peers_and_clears_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        assert!(entry.picker.lock().unwrap().commit_verified_piece(0));
         let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
         let seed_cancel = CancellationToken::new();
         let leech_cancel = CancellationToken::new();
@@ -8544,6 +8691,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_requires_current_selection_and_verified_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = make_test_coord(dir.path());
+        let entry = Arc::new(dummy_runtime_entry_with_hashes(dir.path(), &[[1; 20]; 2]));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+
+        // Selecting nothing is vacuously complete. Re-enabling a missing
+        // piece after the callback was queued also invalidates completion.
+        entry
+            .picker
+            .lock()
+            .unwrap()
+            .set_piece_priorities(vec![0, 0]);
+        coord.on_download_completed(&entry, epoch).await;
+        assert_eq!(entry.current_state(), TransferState::Downloading);
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            pk.set_piece_priorities(vec![1, 0]);
+            assert!(pk.commit_verified_piece(0));
+            pk.set_piece_priorities(vec![1, 1]);
+        }
+        coord.on_download_completed(&entry, epoch).await;
+        assert_eq!(entry.current_state(), TransferState::Downloading);
+        assert!(entry.completed_at.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn poisoned_picker_cannot_complete_announce_or_resume_as_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = make_test_coord(dir.path());
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        entry.uploaded_bytes.store(987, Ordering::Release);
+        entry.tracker.lock().unwrap().record_uploaded(321);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _picker = entry.picker.lock().unwrap();
+            panic!("simulate a failed picker update");
+        }))
+        .is_err());
+        coord.on_download_completed(&entry, epoch).await;
+        assert_eq!(entry.current_state(), TransferState::Downloading);
+        assert!(entry.completed_at.lock().unwrap().is_none());
+        assert_eq!(entry.downloaded_bytes.load(Ordering::Acquire), 0);
+
+        // Even if a previous session said "full", this session cannot
+        // substantiate it. Neither the tracker nor the next boot may infer it.
+        entry.downloaded_bytes.store(16_384, Ordering::Release);
+        *entry.state.lock().unwrap() = TransferState::Seeding;
+        assert_eq!(entry.tracker_bytes_left(16_384), 16_384);
+        let saved = entry.to_compact_state();
+        assert_eq!(saved.state, TransferState::Error);
+        assert_eq!(saved.verified_bitfield_hex, "00");
+        assert_eq!(saved.downloaded_bytes, 0);
+        assert_eq!(saved.uploaded_bytes, 987);
+        assert_eq!(entry.tracker.lock().unwrap().session_uploaded, 321);
+    }
+
+    #[tokio::test]
     async fn partial_file_completion_gates_completed_event_strictly_on_left_zero() {
         use crate::bencode::BencodeValue;
         use sha1::{Digest, Sha1};
@@ -8672,8 +8877,22 @@ mod tests {
             .await;
         assert_eq!(entry.current_state(), TransferState::Seeding);
         assert_eq!(entry.downloaded_bytes.load(Ordering::Relaxed), 16_384);
+        // A stale resume counter on a locally finished selection must not
+        // upgrade the tracker claim or change actual session byte counts.
+        entry.downloaded_bytes.store(32_768, Ordering::Release);
+        entry.tracker.lock().unwrap().record_uploaded(123);
+        coord
+            .announce_event(&entry, AnnounceEvent::Completed, true)
+            .await;
+        coord
+            .announce_event(&entry, AnnounceEvent::None, true)
+            .await;
         {
             let reqs = observed.lock().unwrap();
+            let update = reqs.last().unwrap();
+            assert!(update.contains("left=16384"), "{update}");
+            assert!(update.contains("downloaded=16384"), "{update}");
+            assert!(update.contains("uploaded=123"), "{update}");
             assert!(
                 !reqs.iter().any(|r| r.contains("event=completed")),
                 "partial-file completion must NOT send event=completed; got: {reqs:?}"

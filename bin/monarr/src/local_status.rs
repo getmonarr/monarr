@@ -19,14 +19,31 @@ const MAX_RPC_REQ_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LocalRequest {
+    #[cfg(unix)]
+    Ecosystem(crate::ecosystem::Action),
     Check,
-    DbCheck { full: bool, telemetry: bool },
-    DbCheckpoint { telemetry: bool },
-    DbBackup { output: PathBuf, telemetry: bool },
+    DbCheck {
+        full: bool,
+        telemetry: bool,
+    },
+    DbCheckpoint {
+        telemetry: bool,
+    },
+    DbBackup {
+        output: PathBuf,
+        telemetry: bool,
+    },
     SecretsList,
-    SecretsSet { key: String, payload: Value },
-    SecretsDelete { key: String },
-    Drain { stop_intake: bool },
+    SecretsSet {
+        key: String,
+        payload: Value,
+    },
+    SecretsDelete {
+        key: String,
+    },
+    Drain {
+        stop_intake: bool,
+    },
 }
 
 #[cfg_attr(not(feature = "media-library"), allow(unused_variables, unused_mut))]
@@ -279,6 +296,7 @@ mod unix {
             return Ok(None);
         };
         let timeout_secs = match &req {
+            LocalRequest::Ecosystem(action) => action.timeout_secs(),
             LocalRequest::DbBackup { .. } | LocalRequest::DbCheck { full: true, .. } => 120,
             _ => 30,
         };
@@ -286,7 +304,7 @@ mod unix {
         if payload.len() > MAX_RPC_REQ_BYTES {
             anyhow::bail!("CLI socket request payload exceeds size bound");
         }
-        tokio::time::timeout(Duration::from_secs(timeout_secs), async move {
+        tokio::time::timeout(Duration::from_secs(timeout_secs + 5), async move {
             socket.write_u8(OP_JSON_RPC).await?;
             socket.write_u32(payload.len() as u32).await?;
             socket.write_all(&payload).await?;
@@ -309,6 +327,9 @@ mod unix {
         req: LocalRequest,
     ) -> monarr_core::Result<Value> {
         match req {
+            LocalRequest::Ecosystem(action) => crate::ecosystem::handle(rt, action)
+                .await
+                .map_err(|e| monarr_core::MonarrError::Policy(e.to_string())),
             LocalRequest::Check => {
                 let (dl_roots, media_roots) = {
                     let cfg = rt.config.read().await;
@@ -455,6 +476,7 @@ mod unix {
             tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut req_buf)).await??;
             let req: LocalRequest = serde_json::from_slice(&req_buf)?;
             let timeout_secs = match &req {
+                LocalRequest::Ecosystem(action) => action.timeout_secs(),
                 LocalRequest::DbBackup { .. } | LocalRequest::DbCheck { full: true, .. } => 120,
                 _ => 30,
             };

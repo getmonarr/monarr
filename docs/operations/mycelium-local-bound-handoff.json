@@ -1,0 +1,477 @@
+{
+  "release": "hold",
+  "scope": "One development Mac with three temporary managed pools, generated files, test membership authorities, HTTPS test mailboxes and two loopback trackers. No live membership, external tracker, reward settlement or user files. File observation applies to the monitored intervals only.",
+  "commands": [
+    "~/bin/cargo-turn test --offline --locked -p monarr-swarm --bin myceliumd --message-format short -- --test-threads=1",
+    "python3 -B -m unittest discover -s scripts -p 'test*mycelium*.py'",
+    "umask 077",
+    "python3 -B scripts/verify_mycelium_handoff.py --via-monarr --prebound-episode"
+  ],
+  "tests": {
+    "myceliumd": {
+      "passed": 146,
+      "failed": 0,
+      "ignored": 12
+    },
+    "python": {
+      "passed": 52,
+      "failed": 0,
+      "skipped": 1
+    }
+  },
+  "fixture": {
+    "note": "The test helper ran the three members. Pinned executable hashes include supporting build outputs, even those not launched. No Monarr or automatic renewal in this fixture.",
+    "exercise": {
+      "auth": {
+        "distinct_pools": 3,
+        "distinct_tls_identities": 4,
+        "loopback": true,
+        "member_profiles": 3,
+        "principal_preserved": true,
+        "real_mailboxes": false,
+        "roles": {
+          "receiver": {
+            "crashes": 0,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "recipient": {
+            "crashes": 1,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "relay": {
+            "crashes": 0,
+            "launches": 1,
+            "mail_denials": 1,
+            "mail_logins": 6
+          },
+          "sender": {
+            "crashes": 1,
+            "launches": 1,
+            "mail_denials": 0,
+            "mail_logins": 1
+          }
+        },
+        "signed_grants": 4,
+        "synthetic": true
+      },
+      "destination_inodes_preserved_on_resume": true,
+      "episodes": 3,
+      "existing_episode": {
+        "onward_grant_verified": true,
+        "original_inode_preserved": true,
+        "other_episode_bytes_received": 133852,
+        "received_bytes": 0,
+        "reused_bytes": 66567,
+        "unchanged_binding": true
+      },
+      "film_bytes": 82034,
+      "film_replay_bytes": 0,
+      "invalid_last_grant_blocked": true,
+      "original_route_preserved": true,
+      "physical_files_per_pool": 4,
+      "rejected_supplements": 2,
+      "resumed_bytes": 34771,
+      "revoked_grant_blocked": true,
+      "season_bytes": 200419,
+      "season_replay_bytes": 0,
+      "tracking": {
+        "bindings_after": 11,
+        "checkpoints": {
+          "invalid_approvals_refused": {
+            "a": 4,
+            "b": 4
+          },
+          "mail_denied": {
+            "a": 9,
+            "b": 9
+          },
+          "movie_replayed": {
+            "a": 6,
+            "b": 6
+          },
+          "original_online": {
+            "a": 1,
+            "b": 1
+          },
+          "original_pins_reopened": {
+            "a": 14,
+            "b": 14
+          },
+          "publisher_and_receiver_offline": {
+            "a": 2,
+            "b": 2
+          },
+          "recipient_restarted": {
+            "a": 11,
+            "b": 11
+          },
+          "replay_and_revocation": {
+            "a": 13,
+            "b": 13
+          },
+          "season_paused": {
+            "a": 8,
+            "b": 8
+          }
+        },
+        "cross_episode_pieces": 2,
+        "distinct_tracker_identities": 2,
+        "episodes": 3,
+        "jobs": {
+          "a": {
+            "announces": 6,
+            "during_reads": 15,
+            "initial_pieces": 13,
+            "periodic": 4,
+            "stopped_acknowledged": true,
+            "wire_bytes": 395887
+          },
+          "b": {
+            "announces": 6,
+            "during_reads": 15,
+            "initial_pieces": 13,
+            "periodic": 4,
+            "stopped_acknowledged": true,
+            "wire_bytes": 412271
+          }
+        },
+        "loopback": true,
+        "original_inodes_preserved": true,
+        "physical_files": 4,
+        "pool_directory_changes": 0,
+        "synthetic": true,
+        "writers": 0
+      },
+      "upstream_offline": true,
+      "writers_after_recovery": 0
+    },
+    "programs": {
+      "monarr": "5df3488ba9f5dc4c6eafef201fb2a73ff07e6986450f58274dc465cedf6d26dc",
+      "monarr-storaged": "25f1a8b0dc8431818e4c761a384e210fa7ca5e8105f607cefc8d7b8dff1a462a",
+      "monarrbt": "2af99e12d3766b03a493b7129165a09f8386ebeb281e19fccc9cffe18cb591d2",
+      "mycelium-renewald": "e471dd66453c77e3d7f657daad1b69d09e5b3e354f5f6b2dd22d43a2239a00ed",
+      "myceliumd": "d1d76341dea0c9fcbaa8353d9cddd260ad276c195e7896ce88c5bceba9376ddf",
+      "test_helper": "7121aaaae883a78a9b8b7eca912712620b5199c2be5f30113b029a2b139ca758"
+    }
+  },
+  "services": {
+    "note": "Ordinary Mycelium daemons, Monarr season recovery, storage and MonarrBT. All program hashes were verified before and after the pinned run. The renewal binary was included in the hash set but did not run.",
+    "exercise": {
+      "auth": {
+        "distinct_pools": 3,
+        "distinct_tls_identities": 4,
+        "loopback": true,
+        "member_profiles": 3,
+        "principal_preserved": true,
+        "production_daemon": true,
+        "real_mailboxes": false,
+        "roles": {
+          "receiver": {
+            "crashes": 0,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "recipient": {
+            "crashes": 1,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "relay": {
+            "crashes": 0,
+            "launches": 1,
+            "mail_denials": 1,
+            "mail_logins": 6
+          },
+          "sender": {
+            "crashes": 1,
+            "launches": 1,
+            "mail_denials": 0,
+            "mail_logins": 1
+          }
+        },
+        "signed_grants": 4,
+        "synthetic": true
+      },
+      "destination_inodes_preserved_on_resume": true,
+      "episodes": 3,
+      "existing_episode": {
+        "onward_grant_verified": true,
+        "original_inode_preserved": true,
+        "other_episode_bytes_received": 133852,
+        "received_bytes": 0,
+        "reused_bytes": 66567,
+        "unchanged_binding": true
+      },
+      "film_bytes": 82034,
+      "film_replay_bytes": 0,
+      "invalid_last_grant_blocked": true,
+      "monarr": {
+        "embedded_swarm": false,
+        "paired_member": true,
+        "partial_id_preserved": true,
+        "peer_pinned": true,
+        "preview_bytes": 0,
+        "profile_pinned": true,
+        "remaining_bytes": 34771,
+        "replay_bytes": 0,
+        "resumed_bytes": 34771,
+        "revoked_grant_refused": true,
+        "shared_pool": true,
+        "verified_bindings": 4
+      },
+      "original_route_preserved": true,
+      "physical_files_per_pool": 4,
+      "provider": {
+        "cli_checks": 3,
+        "discovery_pin_refused_before_token": 3,
+        "mismatched_mailbox_refused": 3,
+        "mismatched_root_refused": 3,
+        "separate_process": true,
+        "tls_listeners": 3
+      },
+      "rejected_supplements": 2,
+      "resumed_bytes": 34771,
+      "revoked_grant_blocked": true,
+      "season_bytes": 200419,
+      "season_replay_bytes": 0,
+      "tracking": {
+        "bindings_after": 11,
+        "checkpoints": {
+          "invalid_approvals_refused": {
+            "a": 5,
+            "b": 5
+          },
+          "mail_denied": {
+            "a": 10,
+            "b": 10
+          },
+          "movie_replayed": {
+            "a": 7,
+            "b": 7
+          },
+          "original_online": {
+            "a": 1,
+            "b": 1
+          },
+          "original_pins_reopened": {
+            "a": 20,
+            "b": 20
+          },
+          "publisher_and_receiver_offline": {
+            "a": 2,
+            "b": 2
+          },
+          "recipient_restarted": {
+            "a": 16,
+            "b": 16
+          },
+          "replay_and_revocation": {
+            "a": 19,
+            "b": 19
+          },
+          "season_paused": {
+            "a": 9,
+            "b": 9
+          }
+        },
+        "cross_episode_pieces": 2,
+        "distinct_tracker_identities": 2,
+        "episodes": 3,
+        "jobs": {
+          "a": {
+            "announces": 8,
+            "during_reads": 21,
+            "initial_pieces": 13,
+            "periodic": 6,
+            "stopped_acknowledged": true,
+            "wire_bytes": 481618
+          },
+          "b": {
+            "announces": 8,
+            "during_reads": 21,
+            "initial_pieces": 13,
+            "periodic": 6,
+            "stopped_acknowledged": true,
+            "wire_bytes": 498002
+          }
+        },
+        "loopback": true,
+        "original_inodes_preserved": true,
+        "physical_files": 4,
+        "pool_directory_changes": 0,
+        "synthetic": true,
+        "writers": 0
+      },
+      "upstream_offline": true,
+      "writers_after_recovery": 0
+    },
+    "programs": {
+      "monarr": "9e295c7cc350352484caf8582689d9bb66c17f2741157bcfb75e65409f3607de",
+      "monarr-storaged": "d0c1675b9b9c9683134fe5bae3b573fd7ad29e9628a72805522b3ca0e7f02f51",
+      "monarrbt": "43254162a0ceb6db33f4045d359a8f44e245ad84679e4b9b867429ca749c9eeb",
+      "mycelium-renewald": "01ff993fe6393d21a9196b0cf4c80847b4f7604bbaa19c1ff0616367ec3c8a7a",
+      "myceliumd": "b63f7dc4c20f061596dccf286d54ee94f1ce86a9fef6814efd9ecef7db56b2b4",
+      "test_helper": "7121aaaae883a78a9b8b7eca912712620b5199c2be5f30113b029a2b139ca758"
+    }
+  },
+  "command_repeat": {
+    "note": "Direct run of the documented --via-monarr --prebound-episode command on the same host after rebuilding the helper. No executable fingerprints recorded for this repeat.",
+    "exercise": {
+      "auth": {
+        "distinct_pools": 3,
+        "distinct_tls_identities": 4,
+        "loopback": true,
+        "member_profiles": 3,
+        "principal_preserved": true,
+        "production_daemon": true,
+        "real_mailboxes": false,
+        "roles": {
+          "receiver": {
+            "crashes": 0,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "recipient": {
+            "crashes": 1,
+            "launches": 2,
+            "mail_denials": 0,
+            "mail_logins": 2
+          },
+          "relay": {
+            "crashes": 0,
+            "launches": 1,
+            "mail_denials": 1,
+            "mail_logins": 6
+          },
+          "sender": {
+            "crashes": 1,
+            "launches": 1,
+            "mail_denials": 0,
+            "mail_logins": 1
+          }
+        },
+        "signed_grants": 4,
+        "synthetic": true
+      },
+      "destination_inodes_preserved_on_resume": true,
+      "episodes": 3,
+      "existing_episode": {
+        "onward_grant_verified": true,
+        "original_inode_preserved": true,
+        "other_episode_bytes_received": 133852,
+        "received_bytes": 0,
+        "reused_bytes": 66567,
+        "unchanged_binding": true
+      },
+      "film_bytes": 82034,
+      "film_replay_bytes": 0,
+      "invalid_last_grant_blocked": true,
+      "monarr": {
+        "embedded_swarm": false,
+        "paired_member": true,
+        "partial_id_preserved": true,
+        "peer_pinned": true,
+        "preview_bytes": 0,
+        "profile_pinned": true,
+        "remaining_bytes": 34771,
+        "replay_bytes": 0,
+        "resumed_bytes": 34771,
+        "revoked_grant_refused": true,
+        "shared_pool": true,
+        "verified_bindings": 4
+      },
+      "original_route_preserved": true,
+      "physical_files_per_pool": 4,
+      "provider": {
+        "cli_checks": 3,
+        "discovery_pin_refused_before_token": 3,
+        "mismatched_mailbox_refused": 3,
+        "mismatched_root_refused": 3,
+        "separate_process": true,
+        "tls_listeners": 3
+      },
+      "rejected_supplements": 2,
+      "resumed_bytes": 34771,
+      "revoked_grant_blocked": true,
+      "season_bytes": 200419,
+      "season_replay_bytes": 0,
+      "tracking": {
+        "bindings_after": 11,
+        "checkpoints": {
+          "invalid_approvals_refused": {
+            "a": 4,
+            "b": 4
+          },
+          "mail_denied": {
+            "a": 9,
+            "b": 9
+          },
+          "movie_replayed": {
+            "a": 6,
+            "b": 6
+          },
+          "original_online": {
+            "a": 1,
+            "b": 1
+          },
+          "original_pins_reopened": {
+            "a": 21,
+            "b": 21
+          },
+          "publisher_and_receiver_offline": {
+            "a": 2,
+            "b": 2
+          },
+          "recipient_restarted": {
+            "a": 16,
+            "b": 16
+          },
+          "replay_and_revocation": {
+            "a": 20,
+            "b": 20
+          },
+          "season_paused": {
+            "a": 8,
+            "b": 8
+          }
+        },
+        "cross_episode_pieces": 2,
+        "distinct_tracker_identities": 2,
+        "episodes": 3,
+        "jobs": {
+          "a": {
+            "announces": 8,
+            "during_reads": 22,
+            "initial_pieces": 13,
+            "periodic": 6,
+            "stopped_acknowledged": true,
+            "wire_bytes": 498002
+          },
+          "b": {
+            "announces": 8,
+            "during_reads": 22,
+            "initial_pieces": 13,
+            "periodic": 6,
+            "stopped_acknowledged": true,
+            "wire_bytes": 514386
+          }
+        },
+        "loopback": true,
+        "original_inodes_preserved": true,
+        "physical_files": 4,
+        "pool_directory_changes": 0,
+        "synthetic": true,
+        "writers": 0
+      },
+      "upstream_offline": true,
+      "writers_after_recovery": 0
+    }
+  }
+}

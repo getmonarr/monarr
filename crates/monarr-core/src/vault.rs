@@ -348,7 +348,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
     KnownSecretSpec {
         key: "swarm.capmail_token",
         label: "Monarr Mycelium CAPMail Auth Token",
-        description: "Scoped CAPMail mailbox credential used for swarm onboarding, renewal, and voucher delivery.",
+        description: "Scoped CAPMail mailbox credential for peer discovery, pings and catalog announcements.",
         setup_hint: "Provisioned automatically or imported via stdin; kept strictly isolated from MCP and web tokens.",
         verifies_live: false,
     },
@@ -364,6 +364,13 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "Monarr Mycelium Standing Lease",
         description: "Quorum-signed scap1 standing lease authorizing peer handshakes for Monarr Mycelium.",
         setup_hint: "Store the active scap1.<b64url> standing lease issued by independent witnesses.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "swarm.renewal_source",
+        label: "Mycelium witness renewal service",
+        description: "Dedicated HTTPS witness endpoint and token for unattended renewal.",
+        setup_hint: "Import the issuer-provided JSON containing url and token through stdin. Use a separate service credential.",
         verifies_live: false,
     },
     KnownSecretSpec {
@@ -1476,6 +1483,7 @@ mod tests {
             "swarm.billing_token",
             "swarm.voucher_blinding_seed",
             "swarm.standing_lease",
+            "swarm.renewal_source",
             "swarm.epoch_psk",
         ] {
             assert!(

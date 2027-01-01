@@ -500,8 +500,11 @@ impl Detector {
                     return Err(uncertain());
                 }
                 bytes
-                    .chunks_exact(2)
-                    .map(|v| i16::from_le_bytes([v[0], v[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(i16::from_le_bytes)
                     .collect()
             }
         };

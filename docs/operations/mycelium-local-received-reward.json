@@ -1,0 +1,1672 @@
+{
+  "release": "hold",
+  "scope": "One development Mac. Generated episodes in three disposable pools. Separate local services and test helpers with synthetic accounts, a local TLS mail provider, two loopback trackers and practice credit. No user payloads, real spending or external services.",
+  "time_local": "December 31, 2026, UTC-05:00",
+  "reproduction": [
+    "umask 077",
+    "python3 -B scripts/verify_mycelium_rewards.py --received --corrections",
+    "python3 -B scripts/verify_mycelium_services.py",
+    "~/bin/cargo-turn test --offline --locked -p monarr-swarm --bin myceliumd --message-format short -- --test-threads=1",
+    "python3 -B -m unittest discover -s scripts -p 'test*mycelium*.py'",
+    "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --bin myceliumd --tests --no-deps --message-format short -- -D warnings"
+  ],
+  "tests": {
+    "myceliumd": {
+      "passed": 146,
+      "failed": 0,
+      "ignored": 12
+    },
+    "python": {
+      "passed": 63,
+      "failed": 0,
+      "skipped": 1,
+      "reason": "Linux file notification check on macOS"
+    },
+    "clippy": "passed"
+  },
+  "first_run": {
+    "ended_local": "22:52",
+    "method": "Used the prebuilt test suite and the five existing program binaries. Verified executable hashes before and after the rehearsal. Final identity checks compare the grant at acceptance to B's original lease and the renewed wallet to the same member.",
+    "exercise": {
+      "accepted_offer_visible": true,
+      "actor_preserved": true,
+      "altered_acceptances_denied": 6,
+      "altered_commitments_denied": 3,
+      "altered_offer_policy_denied": true,
+      "altered_receipts_denied": 2,
+      "assignment_downgrades_denied": 1,
+      "authenticated_piece_reads": 6,
+      "authenticated_tail_reads": 4,
+      "authority_assignments_verified": 2,
+      "award_checks_matched": 2,
+      "balanced_legs": 2,
+      "batch_allocated_mbp": 1,
+      "batch_nomination_tamper_denied": true,
+      "batch_only": true,
+      "batch_plan_digest_verified": true,
+      "batch_plan_without_key": true,
+      "batch_requested_mbp": 8,
+      "binding_checks_after_restart": 2,
+      "blind_confirmation_denied": true,
+      "bound_capmail_refreshes": 2,
+      "broker_loss_denied": true,
+      "catalog_conflict_denied": true,
+      "changed_authority_limits_denied": true,
+      "changed_endpoint_pins_denied": 2,
+      "changed_epoch_keys_denied": 2,
+      "changed_owner_answers_denied": 6,
+      "changed_owner_imports_denied": 2,
+      "changed_owner_previews_denied": 4,
+      "collected_evidence_matched": true,
+      "collection_denials": 8,
+      "collection_preview_read_only": true,
+      "collection_replayed": true,
+      "concurrent_responses_denied": 2,
+      "conflicting_manifests_denied": 2,
+      "consumed_responses_denied": 2,
+      "corrections": {
+        "additional_issued_mbp": 0,
+        "balanced_legs": 6,
+        "changed_confirmations_denied": 2,
+        "changed_decisions_denied": 2,
+        "changed_orders_denied": 2,
+        "confirmations_recovered": 2,
+        "orders_recovered": 2,
+        "original_redispatch_denied": true,
+        "original_repost_and_ack_denied": true,
+        "premature_restore_denied": true,
+        "replay_added_mbp": 0,
+        "restore": {
+          "confirmed": {
+            "confirmed_count": 2,
+            "excluded_count": 0,
+            "files_with_evidence": 1,
+            "held_mbp": 0,
+            "ordered_count": 2,
+            "returned_mbp": 1,
+            "verified_seconds": 53
+          },
+          "ordered": {
+            "confirmed_count": 1,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 1,
+            "ordered_count": 2,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          }
+        },
+        "restored_mbp": 1,
+        "reverse": {
+          "confirmed": {
+            "confirmed_count": 1,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 1,
+            "ordered_count": 1,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          },
+          "ordered": {
+            "confirmed_count": 0,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 0,
+            "ordered_count": 1,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          }
+        },
+        "revoked_mailbox_checks": 2,
+        "stale_reversal_denied": true,
+        "verified_logins": 6,
+        "wallet_launches": 6
+      },
+      "daemon_proofs": 2,
+      "delayed_receipt_collected": true,
+      "denied_before_post": true,
+      "detached_owner_denied": true,
+      "distinct_witnesses": 2,
+      "edition": {
+        "acknowledged_mbp": 1,
+        "edition_bytes": 68160547,
+        "edition_rate_mbp_per_hour": 167,
+        "files_with_evidence": 1,
+        "full_acknowledged_seconds": 0,
+        "full_coverage_seconds": 0,
+        "required_files": 3,
+        "reserved_mbp": 1
+      },
+      "edition_shares_mbp_per_hour": [
+        0,
+        167,
+        0
+      ],
+      "episode_root_verified": true,
+      "exact_actor_credit_mbp": 1,
+      "expired_witness_trust_denied": 2,
+      "fresh_consent_verified": true,
+      "fresh_wallet_logins": 4,
+      "funding_after_claim": {
+        "available_mbp": 0,
+        "budget_mbp": 1,
+        "committed_mbp": 1,
+        "issued_mbp": 1,
+        "offers": 1,
+        "remaining_mbp": 0
+      },
+      "funding_before_service": {
+        "available_mbp": 0,
+        "budget_mbp": 1,
+        "committed_mbp": 1,
+        "issued_mbp": 0,
+        "offers": 1,
+        "remaining_mbp": 1
+      },
+      "funding_preview_read_only": true,
+      "funding_replayed": true,
+      "governance_mismatches_denied": 2,
+      "handoff": {
+        "auth": {
+          "distinct_pools": 3,
+          "distinct_tls_identities": 4,
+          "loopback": true,
+          "member_profiles": 3,
+          "principal_preserved": true,
+          "production_daemon": true,
+          "real_mailboxes": false,
+          "roles": {
+            "receiver": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            },
+            "recipient": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            },
+            "relay": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            },
+            "sender": {
+              "crashes": 1,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            }
+          },
+          "signed_grants": 4,
+          "synthetic": true
+        },
+        "distinct_publisher_and_helper": true,
+        "helper_to_recipient": {
+          "bytes": 68160547,
+          "physical_files": 3,
+          "replay_bytes": 0,
+          "steps": 33
+        },
+        "mail": {
+          "cli_checks": 3,
+          "discovery_pin_refused_before_token": 3,
+          "mismatched_mailbox_refused": 3,
+          "mismatched_root_refused": 3,
+          "separate_process": true,
+          "tls_listeners": 3
+        },
+        "measured_episode": 2,
+        "original_helper_inodes_preserved": true,
+        "publisher_offline": true,
+        "revoked_offer_refused": true,
+        "same_episode_at_payment": true,
+        "same_member_profile_and_lease_at_acceptance": true,
+        "sender_to_helper": {
+          "bytes": 68160547,
+          "physical_files": 3,
+          "replay_bytes": 0,
+          "steps": 33
+        },
+        "total_episodes": 3,
+        "unchanged_publication_at_both_witnesses": true
+      },
+      "identical_witness_replays": 2,
+      "independent_witnesses": 2,
+      "interrupted_response_replay_denied": true,
+      "invalid_allocation_reserved_mbp": 0,
+      "invalid_allocations_denied": 5,
+      "issuer_key_in_recipient": false,
+      "legacy_add_denied": true,
+      "legacy_seed_directory_changes": 0,
+      "library": {
+        "before_renewal_ms": 2634,
+        "disallowed_transfer_checks": 8,
+        "enrollment_matches_award": true,
+        "imported_before_renewal": true,
+        "link_ms": 843,
+        "monarr_accepted_offer_visible": true,
+        "monarr_offer_expired_before_read": false,
+        "monarr_offline_offers_held": true,
+        "offline_import_held": true,
+        "original_binding_reused": true,
+        "previous_offer_absent_after_renewal": true,
+        "profile_signed_binding": true,
+        "registered_after_restart": true,
+        "repeated_offers_reused": 2,
+        "replays_created": 0,
+        "responder_only": true,
+        "wrong_mode_or_identity_held": 4
+      },
+      "lost_commitment_recovered": true,
+      "mailbox": {
+        "denied": 2,
+        "discovered": 12,
+        "domain_denied": 0,
+        "explicit": [
+          10,
+          0
+        ],
+        "implicit": [
+          10,
+          0
+        ],
+        "revoked": 2,
+        "successful": 20,
+        "unexpected": 0,
+        "wrong_selector": 0
+      },
+      "manifest_imports": 1,
+      "manifest_previews": 2,
+      "manifest_replays": 3,
+      "matched_witness_receipts": 2,
+      "measured_seconds": 53,
+      "member_cli_consent": true,
+      "member_cli_receipt_verified": true,
+      "member_consent_new_transfers": 0,
+      "member_offer_replies_redacted": true,
+      "member_offers_cursor_checked": true,
+      "member_offers_discovered": true,
+      "member_offers_preserved_preview": true,
+      "member_receipt_rechecked": true,
+      "mismatched_job_receipts_denied": 2,
+      "missing_approval_denied": true,
+      "missing_checks_denied": 2,
+      "missing_commitment_denied": true,
+      "missing_consent_denied": true,
+      "missing_manifest_denied": true,
+      "missing_proof_replays_denied": 1,
+      "mixed_episode_challenge_passed": true,
+      "observation_delivery": {
+        "collector_denials": 8,
+        "deliveries": 4,
+        "deliveries_after_trust_rotation": 4,
+        "exact_replay": true,
+        "export_signers_created": 0,
+        "fetched": 2,
+        "loopback": true,
+        "malformed_reports_held": 2,
+        "missing_snapshots_held": 2,
+        "mixed_inbox_denied": true,
+        "offline_evidence_matched": true,
+        "partial_publications": 0,
+        "replay_fetched": 2,
+        "signed_trust_snapshots": 2,
+        "signing_keys_offline": true,
+        "snapshot_changed_while_serving_denied": true,
+        "snapshot_replay_denials": 6,
+        "tampered_snapshots_held": 2,
+        "withdrawn_collector_denied": true,
+        "witness_state_unchanged": true,
+        "wrong_job_snapshots_held": 2
+      },
+      "observation_version": 2,
+      "observer_payload_files": 0,
+      "offline_collector_keys_or_wallets": 0,
+      "old_grant_denied": true,
+      "original_inode_preserved": true,
+      "original_service_lease_verified": true,
+      "pack": {
+        "file_count": 3,
+        "file_index": 1,
+        "first_piece": 1,
+        "total_bytes": 68160547
+      },
+      "paid_file_count": 1,
+      "pool": {
+        "bindings": 10,
+        "broker_objects": 3,
+        "broker_restarted": true,
+        "digest_verified": true,
+        "distinct_tracker_identities": 2,
+        "extra_aliases": 1,
+        "jobs": {
+          "A": {
+            "announces": 202,
+            "cross_episode_reads_during": 2846,
+            "during_reads": 4269,
+            "periodic": 200,
+            "stopped_acknowledged": true,
+            "wire_bytes": 51069616
+          },
+          "B": {
+            "announces": 201,
+            "cross_episode_reads_during": 2846,
+            "during_reads": 4269,
+            "periodic": 199,
+            "stopped_acknowledged": true,
+            "wire_bytes": 51086000
+          }
+        },
+        "library_link_verified": true,
+        "loopback": true,
+        "names": 4,
+        "original_inode_preserved": true,
+        "original_storage_marker_preserved": true,
+        "peer_reads_by_phase": {
+          "acknowledged": {
+            "A": 4182,
+            "B": 4182
+          },
+          "after_onward_transfer": {
+            "A": 1233,
+            "B": 1233
+          },
+          "before_onward_transfer": {
+            "A": 3,
+            "B": 3
+          },
+          "before_renewal": {
+            "A": 2772,
+            "B": 2772
+          },
+          "correction_restore": {
+            "A": 4254,
+            "B": 4254
+          },
+          "correction_reverse": {
+            "A": 4221,
+            "B": 4221
+          },
+          "during_renewal": {
+            "A": 2838,
+            "B": 2838
+          },
+          "fresh_login": {
+            "A": 4149,
+            "B": 4149
+          },
+          "library_linked": {
+            "A": 2832,
+            "B": 2832
+          },
+          "library_preview": {
+            "A": 2808,
+            "B": 2808
+          },
+          "library_renewed": {
+            "A": 4068,
+            "B": 4068
+          },
+          "monarr_restarted": {
+            "A": 4263,
+            "B": 4263
+          },
+          "posted_wallet_offline": {
+            "A": 4167,
+            "B": 4167
+          },
+          "posting_login": {
+            "A": 4161,
+            "B": 4161
+          },
+          "production_wallet_denied": {
+            "A": 4155,
+            "B": 4155
+          },
+          "received_episode_settled": {
+            "A": 4269,
+            "B": 4269
+          },
+          "reconciled": {
+            "A": 4191,
+            "B": 4191
+          },
+          "renewed": {
+            "A": 4074,
+            "B": 4074
+          },
+          "replay_login": {
+            "A": 4173,
+            "B": 4173
+          },
+          "replayed": {
+            "A": 4176,
+            "B": 4176
+          },
+          "wallet_offline": {
+            "A": 4143,
+            "B": 4143
+          }
+        },
+        "peer_reads_while_broker_down": {
+          "A": 3,
+          "B": 3
+        },
+        "physical_files": 3,
+        "pool_directory_changes": 0,
+        "pool_state_by_phase": {
+          "acknowledged": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "after_onward_transfer": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "before_onward_transfer": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "before_renewal": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "correction_restore": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "correction_reverse": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "during_renewal": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "fresh_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_linked": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_preview": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_renewed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "monarr_restarted": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "posted_wallet_offline": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "posting_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "production_wallet_denied": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "received_episode_settled": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "reconciled": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "renewed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "replay_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "replayed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "wallet_offline": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          }
+        },
+        "received_bindings_verified": 3,
+        "received_inodes_preserved": true,
+        "seed_links": 2,
+        "starter_bindings_remaining": 0,
+        "synthetic": true,
+        "verified_member_bindings": 3,
+        "writers": 0
+      },
+      "post_measurement_issuer_approval": true,
+      "pre_denial_commit_held": true,
+      "private_witness_states": 2,
+      "readiness_from_bound_responder": true,
+      "ready_timeouts_without_claim": 2,
+      "reauthenticated": true,
+      "recheck_after_reattach": true,
+      "recheck_after_restart": true,
+      "renewed_wallet_lease": true,
+      "replay_added_mbp": 0,
+      "replay_after_restart": true,
+      "responder_invalid_inputs_denied": 14,
+      "responder_previews": 2,
+      "responder_revocation_closed_idle_peer": true,
+      "review_binds_assignments": true,
+      "review_denials": 11,
+      "review_downgrades_denied": 1,
+      "reviewed_file_roots": 3,
+      "revoked_budgets_denied": 2,
+      "revoked_editions_denied": 2,
+      "revoked_targets_denied": 2,
+      "reward_matches_seed_profile": true,
+      "rewarded_padding_bytes": 0,
+      "samples_per_check": 8,
+      "scheduled_distinct_authorities": 5,
+      "scheduled_elapsed_seconds": 60,
+      "scheduled_epoch_revision": 1,
+      "scheduled_frozen_inputs": true,
+      "scheduled_governance_polls": 1,
+      "scheduled_issuer_grants": 1,
+      "scheduled_profile_preserved": true,
+      "scheduled_renewals": 1,
+      "scheduled_replays": 2,
+      "scheduled_witness_approvals": 3,
+      "scheduled_witnesses": 2,
+      "scoped_consent_replayed": true,
+      "seed_bytes": 68157513,
+      "seed_links": 2,
+      "seed_links_during_measurement": 1,
+      "separate_hosts": false,
+      "separate_issuer_process": true,
+      "separate_settler_process": true,
+      "service_after_ack": {
+        "confirmed_intervals": 1,
+        "first_watch_at": null,
+        "long_service_at": null,
+        "pending_intervals": 0,
+        "qualifying_months": 0,
+        "unscoped_intervals": 0,
+        "verified_seconds": 53
+      },
+      "service_before_ack": {
+        "confirmed_intervals": 0,
+        "first_watch_at": null,
+        "long_service_at": null,
+        "pending_intervals": 1,
+        "qualifying_months": 0,
+        "unscoped_intervals": 0,
+        "verified_seconds": 0
+      },
+      "service_read_only": true,
+      "service_tamper_checks": 4,
+      "signed_review_replayed": true,
+      "signed_seed_bindings": 3,
+      "simultaneous_executions": 4,
+      "single_funding_denied": true,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 1,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 1,
+        "utc_day": 20819
+      },
+      "superseded_preview_denied": true,
+      "supplement_mbp_per_hour": 167,
+      "swapped_bindings_denied": true,
+      "synthetic": true,
+      "tampered_assignments_denied": 2,
+      "tampered_offer_hidden": true,
+      "truncated_checks_denied": 2,
+      "uncapped_service_mbp": 2,
+      "unchanged_catalog_cursor": true,
+      "unknown_claim_denied": true,
+      "verified_before_witnesses": true,
+      "wallet_process_restarts": 4,
+      "wallet_service": {
+        "external_loopback_mailbox": true,
+        "launches": 4,
+        "normal_daemon": true,
+        "posted_mbp": 1,
+        "previous_offer_absent": true,
+        "refused_post_before_credit": true,
+        "replay_added_mbp": 0,
+        "revoked_mailbox_checks": 1,
+        "revoked_offers_refused": true,
+        "same_renewed_identity": true,
+        "stopped_audits": [
+          "before",
+          "preview",
+          "first",
+          "replay",
+          "complete"
+        ],
+        "storage_attached": false,
+        "verified_logins": 4
+      },
+      "witness_connections": 2,
+      "witness_outputs_redacted": true,
+      "witness_previews": 2,
+      "witness_timings": [
+        {
+          "burst_ms": 33,
+          "deadline_ms": 1200,
+          "wake_ms": 6
+        },
+        {
+          "burst_ms": 33,
+          "deadline_ms": 1200,
+          "wake_ms": 5
+        }
+      ],
+      "wrong_first_piece_denied": true,
+      "wrong_ready_digests_denied": 2
+    },
+    "programs": {
+      "monarr": "9e295c7cc350352484caf8582689d9bb66c17f2741157bcfb75e65409f3607de",
+      "monarr-storaged": "d0c1675b9b9c9683134fe5bae3b573fd7ad29e9628a72805522b3ca0e7f02f51",
+      "monarrbt": "43254162a0ceb6db33f4045d359a8f44e245ad84679e4b9b867429ca749c9eeb",
+      "mycelium-renewald": "01ff993fe6393d21a9196b0cf4c80847b4f7604bbaa19c1ff0616367ec3c8a7a",
+      "myceliumd": "b63f7dc4c20f061596dccf286d54ee94f1ce86a9fef6814efd9ecef7db56b2b4",
+      "test_helper": "8de6163afa99103a304987ae5e1e365dbaba6232d68a9c37e12e4e031653e36f"
+    }
+  },
+  "limits": [
+    "The first transfer and later relay are distinct from the period the two observers measured. No credit attaches to C's download. B changed to reward-only access before measurement. Transfer permissions did not renew concurrently with the wallet.",
+    "File inventories are sampled at transfer checkpoints. Filesystem events can coalesce. No universal claim about other paths, writers, or instantaneous duplication during expected creation.",
+    "The same private v1 payload layout is used by two loopback tracker jobs. The signed hybrid publication is a separate description of the same three files.",
+    "Ribbons, public rankings and real reward units are outside this run."
+  ],
+  "prefix_check": {
+    "initial_runs": "The wider rehearsal stopped on an unexpected change to the pool marker. The isolated retry reproduced the marker mismatch. Storage records newly protected identity data when a direct partial is first requested as a season. The prior check required the entire marker to stay fixed.",
+    "resolution": "Retain the inode, pool ID and all payload checks. Match the first season generation to the committed version 3 journal and its sole existing claim. Require no change on preview and replay. No production storage code changed in this fix.",
+    "isolated_rerun": {
+      "held_at_bytes": 16384,
+      "loopback": true,
+      "original_bytes": 32768,
+      "preview_download_bytes": 0,
+      "proposed_bytes": 49189,
+      "receiver_reauthenticated": true,
+      "refused": [
+        "mycelium_receive",
+        "monarr_receive",
+        "monarr_season"
+      ],
+      "shared_pool": true,
+      "synthetic": true,
+      "tracking": {
+        "bindings_after": 8,
+        "checkpoints": {
+          "before": {
+            "a": 1,
+            "b": 1
+          },
+          "direct_refusal": {
+            "a": 2,
+            "b": 2
+          },
+          "monarr_receive": {
+            "a": 7,
+            "b": 7
+          },
+          "monarr_season": {
+            "a": 9,
+            "b": 9
+          },
+          "preview_receive": {
+            "a": 6,
+            "b": 6
+          },
+          "preview_season": {
+            "a": 8,
+            "b": 8
+          },
+          "receiver_offline": {
+            "a": 3,
+            "b": 3
+          },
+          "receiver_restart": {
+            "a": 4,
+            "b": 4
+          },
+          "season_replay": {
+            "a": 10,
+            "b": 10
+          }
+        },
+        "cross_episode_pieces": 1,
+        "distinct_tracker_identities": 2,
+        "episodes": 2,
+        "jobs": {
+          "a": {
+            "announces": 5,
+            "during_reads": 11,
+            "initial_pieces": 4,
+            "periodic": 3,
+            "stopped_acknowledged": true,
+            "wire_bytes": 167725
+          },
+          "b": {
+            "announces": 5,
+            "during_reads": 11,
+            "initial_pieces": 4,
+            "periodic": 3,
+            "stopped_acknowledged": true,
+            "wire_bytes": 184109
+          }
+        },
+        "loopback": true,
+        "original_inodes_preserved": true,
+        "partial_bytes": 16384,
+        "physical_files": 3,
+        "pool_directory_changes": 0,
+        "protected_generation_verified": true,
+        "synthetic": true,
+        "writers": 0
+      },
+      "unchanged_partial": true
+    }
+  },
+  "combined_run": {
+    "ended_local": "23:03",
+    "method": "Ran the six scenarios in sequence with the prebuilt programs and test helper. The combined driver checked the same hashes between scenarios. This report retains the list of completed scenarios and the detailed storage and received-season results.",
+    "command": "python3 -B scripts/verify_mycelium_services.py --bin-dir \"$PWD/target/debug\" --suite \"$PWD/target/debug/deps/myceliumd-6a5d9a7a847ccba9\"",
+    "completed": [
+      "prefix",
+      "direct",
+      "integrated",
+      "same_lease",
+      "rewards",
+      "received"
+    ],
+    "exercise": {
+      "accepted_offer_visible": true,
+      "actor_preserved": true,
+      "altered_acceptances_denied": 6,
+      "altered_commitments_denied": 3,
+      "altered_offer_policy_denied": true,
+      "altered_receipts_denied": 2,
+      "assignment_downgrades_denied": 1,
+      "authenticated_piece_reads": 6,
+      "authenticated_tail_reads": 4,
+      "authority_assignments_verified": 2,
+      "award_checks_matched": 2,
+      "balanced_legs": 2,
+      "batch_allocated_mbp": 1,
+      "batch_nomination_tamper_denied": true,
+      "batch_only": true,
+      "batch_plan_digest_verified": true,
+      "batch_plan_without_key": true,
+      "batch_requested_mbp": 8,
+      "binding_checks_after_restart": 2,
+      "blind_confirmation_denied": true,
+      "bound_capmail_refreshes": 2,
+      "broker_loss_denied": true,
+      "catalog_conflict_denied": true,
+      "changed_authority_limits_denied": true,
+      "changed_endpoint_pins_denied": 2,
+      "changed_epoch_keys_denied": 2,
+      "changed_owner_answers_denied": 6,
+      "changed_owner_imports_denied": 2,
+      "changed_owner_previews_denied": 4,
+      "collected_evidence_matched": true,
+      "collection_denials": 8,
+      "collection_preview_read_only": true,
+      "collection_replayed": true,
+      "concurrent_responses_denied": 2,
+      "conflicting_manifests_denied": 2,
+      "consumed_responses_denied": 2,
+      "corrections": {
+        "additional_issued_mbp": 0,
+        "balanced_legs": 6,
+        "changed_confirmations_denied": 2,
+        "changed_decisions_denied": 2,
+        "changed_orders_denied": 2,
+        "confirmations_recovered": 2,
+        "orders_recovered": 2,
+        "original_redispatch_denied": true,
+        "original_repost_and_ack_denied": true,
+        "premature_restore_denied": true,
+        "replay_added_mbp": 0,
+        "restore": {
+          "confirmed": {
+            "confirmed_count": 2,
+            "excluded_count": 0,
+            "files_with_evidence": 1,
+            "held_mbp": 0,
+            "ordered_count": 2,
+            "returned_mbp": 1,
+            "verified_seconds": 53
+          },
+          "ordered": {
+            "confirmed_count": 1,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 1,
+            "ordered_count": 2,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          }
+        },
+        "restored_mbp": 1,
+        "reverse": {
+          "confirmed": {
+            "confirmed_count": 1,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 1,
+            "ordered_count": 1,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          },
+          "ordered": {
+            "confirmed_count": 0,
+            "excluded_count": 1,
+            "files_with_evidence": 0,
+            "held_mbp": 0,
+            "ordered_count": 1,
+            "returned_mbp": 0,
+            "verified_seconds": 0
+          }
+        },
+        "revoked_mailbox_checks": 2,
+        "stale_reversal_denied": true,
+        "verified_logins": 6,
+        "wallet_launches": 6
+      },
+      "daemon_proofs": 2,
+      "delayed_receipt_collected": true,
+      "denied_before_post": true,
+      "detached_owner_denied": true,
+      "distinct_witnesses": 2,
+      "edition": {
+        "acknowledged_mbp": 1,
+        "edition_bytes": 68160547,
+        "edition_rate_mbp_per_hour": 167,
+        "files_with_evidence": 1,
+        "full_acknowledged_seconds": 0,
+        "full_coverage_seconds": 0,
+        "required_files": 3,
+        "reserved_mbp": 1
+      },
+      "edition_shares_mbp_per_hour": [
+        0,
+        167,
+        0
+      ],
+      "episode_root_verified": true,
+      "exact_actor_credit_mbp": 1,
+      "expired_witness_trust_denied": 2,
+      "fresh_consent_verified": true,
+      "fresh_wallet_logins": 4,
+      "funding_after_claim": {
+        "available_mbp": 0,
+        "budget_mbp": 1,
+        "committed_mbp": 1,
+        "issued_mbp": 1,
+        "offers": 1,
+        "remaining_mbp": 0
+      },
+      "funding_before_service": {
+        "available_mbp": 0,
+        "budget_mbp": 1,
+        "committed_mbp": 1,
+        "issued_mbp": 0,
+        "offers": 1,
+        "remaining_mbp": 1
+      },
+      "funding_preview_read_only": true,
+      "funding_replayed": true,
+      "governance_mismatches_denied": 2,
+      "handoff": {
+        "adjacent_episode_still_allowed": true,
+        "auth": {
+          "distinct_pools": 3,
+          "distinct_tls_identities": 4,
+          "loopback": true,
+          "member_profiles": 3,
+          "principal_preserved": true,
+          "production_daemon": true,
+          "real_mailboxes": false,
+          "roles": {
+            "receiver": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 2
+            },
+            "recipient": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            },
+            "relay": {
+              "crashes": 0,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 1
+            },
+            "sender": {
+              "crashes": 1,
+              "launches": 1,
+              "mail_denials": 0,
+              "mail_logins": 2
+            }
+          },
+          "signed_grants": 4,
+          "synthetic": true
+        },
+        "distinct_publisher_and_helper": true,
+        "helper_to_recipient": {
+          "bytes": 68160547,
+          "physical_files": 3,
+          "replay_bytes": 0,
+          "steps": 33
+        },
+        "mail": {
+          "cli_checks": 3,
+          "discovery_pin_refused_before_token": 3,
+          "mismatched_mailbox_refused": 3,
+          "mismatched_root_refused": 3,
+          "separate_process": true,
+          "tls_listeners": 3
+        },
+        "measured_episode": 2,
+        "original_helper_inodes_preserved": true,
+        "publisher_offline": true,
+        "revocation_error": "peer_refused",
+        "revoked_offer_refused": true,
+        "same_episode_at_payment": true,
+        "same_member_profile_and_lease_at_acceptance": true,
+        "sender_to_helper": {
+          "bytes": 68160547,
+          "physical_files": 3,
+          "replay_bytes": 0,
+          "steps": 33
+        },
+        "total_episodes": 3,
+        "unchanged_publication_at_both_witnesses": true
+      },
+      "identical_witness_replays": 2,
+      "independent_witnesses": 2,
+      "interrupted_response_replay_denied": true,
+      "invalid_allocation_reserved_mbp": 0,
+      "invalid_allocations_denied": 5,
+      "issuer_key_in_recipient": false,
+      "legacy_add_denied": true,
+      "legacy_seed_directory_changes": 0,
+      "library": {
+        "before_renewal_ms": 1827,
+        "disallowed_transfer_checks": 8,
+        "enrollment_matches_award": true,
+        "imported_before_renewal": true,
+        "link_ms": 839,
+        "monarr_accepted_offer_visible": true,
+        "monarr_offer_expired_before_read": false,
+        "monarr_offline_offers_held": true,
+        "offline_import_held": true,
+        "original_binding_reused": true,
+        "previous_offer_absent_after_renewal": true,
+        "profile_signed_binding": true,
+        "registered_after_restart": true,
+        "repeated_offers_reused": 2,
+        "replays_created": 0,
+        "responder_only": true,
+        "wrong_mode_or_identity_held": 4
+      },
+      "lost_commitment_recovered": true,
+      "mailbox": {
+        "denied": 2,
+        "discovered": 12,
+        "domain_denied": 0,
+        "explicit": [
+          10,
+          0
+        ],
+        "implicit": [
+          10,
+          0
+        ],
+        "revoked": 2,
+        "successful": 20,
+        "unexpected": 0,
+        "wrong_selector": 0
+      },
+      "manifest_imports": 1,
+      "manifest_previews": 2,
+      "manifest_replays": 3,
+      "matched_witness_receipts": 2,
+      "measured_seconds": 53,
+      "member_cli_consent": true,
+      "member_cli_receipt_verified": true,
+      "member_consent_new_transfers": 0,
+      "member_offer_replies_redacted": true,
+      "member_offers_cursor_checked": true,
+      "member_offers_discovered": true,
+      "member_offers_preserved_preview": true,
+      "member_receipt_rechecked": true,
+      "mismatched_job_receipts_denied": 2,
+      "missing_approval_denied": true,
+      "missing_checks_denied": 2,
+      "missing_commitment_denied": true,
+      "missing_consent_denied": true,
+      "missing_manifest_denied": true,
+      "missing_proof_replays_denied": 1,
+      "mixed_episode_challenge_passed": true,
+      "observation_delivery": {
+        "collector_denials": 8,
+        "deliveries": 4,
+        "deliveries_after_trust_rotation": 4,
+        "exact_replay": true,
+        "export_signers_created": 0,
+        "fetched": 2,
+        "loopback": true,
+        "malformed_reports_held": 2,
+        "missing_snapshots_held": 2,
+        "mixed_inbox_denied": true,
+        "offline_evidence_matched": true,
+        "partial_publications": 0,
+        "replay_fetched": 2,
+        "signed_trust_snapshots": 2,
+        "signing_keys_offline": true,
+        "snapshot_changed_while_serving_denied": true,
+        "snapshot_replay_denials": 6,
+        "tampered_snapshots_held": 2,
+        "withdrawn_collector_denied": true,
+        "witness_state_unchanged": true,
+        "wrong_job_snapshots_held": 2
+      },
+      "observation_version": 2,
+      "observer_payload_files": 0,
+      "offline_collector_keys_or_wallets": 0,
+      "old_grant_denied": true,
+      "original_inode_preserved": true,
+      "original_service_lease_verified": true,
+      "pack": {
+        "file_count": 3,
+        "file_index": 1,
+        "first_piece": 1,
+        "total_bytes": 68160547
+      },
+      "paid_file_count": 1,
+      "pool": {
+        "bindings": 10,
+        "broker_objects": 3,
+        "broker_restarted": true,
+        "digest_verified": true,
+        "distinct_tracker_identities": 2,
+        "extra_aliases": 1,
+        "jobs": {
+          "A": {
+            "announces": 204,
+            "cross_episode_reads_during": 2788,
+            "during_reads": 4182,
+            "periodic": 202,
+            "stopped_acknowledged": true,
+            "wire_bytes": 50029241
+          },
+          "B": {
+            "announces": 202,
+            "cross_episode_reads_during": 2788,
+            "during_reads": 4182,
+            "periodic": 200,
+            "stopped_acknowledged": true,
+            "wire_bytes": 50045625
+          }
+        },
+        "library_link_verified": true,
+        "loopback": true,
+        "names": 4,
+        "original_inode_preserved": true,
+        "original_storage_marker_preserved": true,
+        "peer_reads_by_phase": {
+          "acknowledged": {
+            "A": 4098,
+            "B": 4098
+          },
+          "after_onward_transfer": {
+            "A": 1266,
+            "B": 1266
+          },
+          "before_onward_transfer": {
+            "A": 3,
+            "B": 3
+          },
+          "before_renewal": {
+            "A": 2751,
+            "B": 2751
+          },
+          "correction_restore": {
+            "A": 4167,
+            "B": 4167
+          },
+          "correction_reverse": {
+            "A": 4134,
+            "B": 4134
+          },
+          "during_renewal": {
+            "A": 2796,
+            "B": 2796
+          },
+          "fresh_login": {
+            "A": 4065,
+            "B": 4065
+          },
+          "library_linked": {
+            "A": 2790,
+            "B": 2790
+          },
+          "library_preview": {
+            "A": 2766,
+            "B": 2766
+          },
+          "library_renewed": {
+            "A": 3987,
+            "B": 3987
+          },
+          "monarr_restarted": {
+            "A": 4176,
+            "B": 4176
+          },
+          "posted_wallet_offline": {
+            "A": 4083,
+            "B": 4083
+          },
+          "posting_login": {
+            "A": 4077,
+            "B": 4077
+          },
+          "production_wallet_denied": {
+            "A": 4071,
+            "B": 4071
+          },
+          "received_episode_settled": {
+            "A": 4182,
+            "B": 4182
+          },
+          "reconciled": {
+            "A": 4107,
+            "B": 4107
+          },
+          "renewed": {
+            "A": 3993,
+            "B": 3993
+          },
+          "replay_login": {
+            "A": 4089,
+            "B": 4089
+          },
+          "replayed": {
+            "A": 4092,
+            "B": 4092
+          },
+          "wallet_offline": {
+            "A": 4059,
+            "B": 4059
+          }
+        },
+        "peer_reads_while_broker_down": {
+          "A": 3,
+          "B": 3
+        },
+        "physical_files": 3,
+        "pool_directory_changes": 0,
+        "pool_state_by_phase": {
+          "acknowledged": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "after_onward_transfer": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "before_onward_transfer": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "before_renewal": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "correction_restore": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "correction_reverse": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "during_renewal": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "fresh_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_linked": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_preview": {
+            "bindings": 9,
+            "names": 3,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "library_renewed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "monarr_restarted": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "posted_wallet_offline": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "posting_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "production_wallet_denied": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "received_episode_settled": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "reconciled": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "renewed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "replay_login": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "replayed": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          },
+          "wallet_offline": {
+            "bindings": 10,
+            "names": 4,
+            "objects": 3,
+            "physical_files": 3,
+            "writers": 0
+          }
+        },
+        "received_bindings_verified": 3,
+        "received_inodes_preserved": true,
+        "seed_links": 2,
+        "starter_bindings_remaining": 0,
+        "synthetic": true,
+        "verified_member_bindings": 3,
+        "writers": 0
+      },
+      "post_measurement_issuer_approval": true,
+      "pre_denial_commit_held": true,
+      "private_witness_states": 2,
+      "readiness_from_bound_responder": true,
+      "ready_timeouts_without_claim": 2,
+      "reauthenticated": true,
+      "recheck_after_reattach": true,
+      "recheck_after_restart": true,
+      "renewed_wallet_lease": true,
+      "replay_added_mbp": 0,
+      "replay_after_restart": true,
+      "responder_invalid_inputs_denied": 14,
+      "responder_previews": 2,
+      "responder_revocation_closed_idle_peer": true,
+      "review_binds_assignments": true,
+      "review_denials": 11,
+      "review_downgrades_denied": 1,
+      "reviewed_file_roots": 3,
+      "revoked_budgets_denied": 2,
+      "revoked_editions_denied": 2,
+      "revoked_targets_denied": 2,
+      "reward_matches_seed_profile": true,
+      "rewarded_padding_bytes": 0,
+      "samples_per_check": 8,
+      "scheduled_distinct_authorities": 5,
+      "scheduled_elapsed_seconds": 60,
+      "scheduled_epoch_revision": 1,
+      "scheduled_frozen_inputs": true,
+      "scheduled_governance_polls": 1,
+      "scheduled_issuer_grants": 1,
+      "scheduled_profile_preserved": true,
+      "scheduled_renewals": 1,
+      "scheduled_replays": 2,
+      "scheduled_witness_approvals": 3,
+      "scheduled_witnesses": 2,
+      "scoped_consent_replayed": true,
+      "seed_bytes": 68157513,
+      "seed_links": 2,
+      "seed_links_during_measurement": 1,
+      "separate_hosts": false,
+      "separate_issuer_process": true,
+      "separate_settler_process": true,
+      "service_after_ack": {
+        "confirmed_intervals": 1,
+        "first_watch_at": null,
+        "long_service_at": null,
+        "pending_intervals": 0,
+        "qualifying_months": 0,
+        "unscoped_intervals": 0,
+        "verified_seconds": 53
+      },
+      "service_before_ack": {
+        "confirmed_intervals": 0,
+        "first_watch_at": null,
+        "long_service_at": null,
+        "pending_intervals": 1,
+        "qualifying_months": 0,
+        "unscoped_intervals": 0,
+        "verified_seconds": 0
+      },
+      "service_read_only": true,
+      "service_tamper_checks": 4,
+      "signed_review_replayed": true,
+      "signed_seed_bindings": 3,
+      "simultaneous_executions": 4,
+      "single_funding_denied": true,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 1,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 1,
+        "utc_day": 20819
+      },
+      "superseded_preview_denied": true,
+      "supplement_mbp_per_hour": 167,
+      "swapped_bindings_denied": true,
+      "synthetic": true,
+      "tampered_assignments_denied": 2,
+      "tampered_offer_hidden": true,
+      "truncated_checks_denied": 2,
+      "uncapped_service_mbp": 2,
+      "unchanged_catalog_cursor": true,
+      "unknown_claim_denied": true,
+      "verified_before_witnesses": true,
+      "wallet_process_restarts": 4,
+      "wallet_service": {
+        "external_loopback_mailbox": true,
+        "launches": 4,
+        "normal_daemon": true,
+        "posted_mbp": 1,
+        "previous_offer_absent": true,
+        "refused_post_before_credit": true,
+        "replay_added_mbp": 0,
+        "revoked_mailbox_checks": 1,
+        "revoked_offers_refused": true,
+        "same_renewed_identity": true,
+        "stopped_audits": [
+          "before",
+          "preview",
+          "first",
+          "replay",
+          "complete"
+        ],
+        "storage_attached": false,
+        "verified_logins": 4
+      },
+      "witness_connections": 2,
+      "witness_outputs_redacted": true,
+      "witness_previews": 2,
+      "witness_timings": [
+        {
+          "burst_ms": 32,
+          "deadline_ms": 1200,
+          "wake_ms": 5
+        },
+        {
+          "burst_ms": 32,
+          "deadline_ms": 1200,
+          "wake_ms": 5
+        }
+      ],
+      "wrong_first_piece_denied": true,
+      "wrong_ready_digests_denied": 2
+    },
+    "prefix": {
+      "held_at_bytes": 16384,
+      "loopback": true,
+      "original_bytes": 32768,
+      "preview_download_bytes": 0,
+      "proposed_bytes": 49189,
+      "receiver_reauthenticated": true,
+      "refused": [
+        "mycelium_receive",
+        "monarr_receive",
+        "monarr_season"
+      ],
+      "shared_pool": true,
+      "synthetic": true,
+      "tracking": {
+        "bindings_after": 8,
+        "checkpoints": {
+          "before": {
+            "a": 1,
+            "b": 1
+          },
+          "direct_refusal": {
+            "a": 2,
+            "b": 2
+          },
+          "monarr_receive": {
+            "a": 7,
+            "b": 7
+          },
+          "monarr_season": {
+            "a": 9,
+            "b": 9
+          },
+          "preview_receive": {
+            "a": 6,
+            "b": 6
+          },
+          "preview_season": {
+            "a": 8,
+            "b": 8
+          },
+          "receiver_offline": {
+            "a": 3,
+            "b": 3
+          },
+          "receiver_restart": {
+            "a": 4,
+            "b": 4
+          },
+          "season_replay": {
+            "a": 10,
+            "b": 10
+          }
+        },
+        "cross_episode_pieces": 1,
+        "distinct_tracker_identities": 2,
+        "episodes": 2,
+        "jobs": {
+          "a": {
+            "announces": 5,
+            "during_reads": 11,
+            "initial_pieces": 4,
+            "periodic": 3,
+            "stopped_acknowledged": true,
+            "wire_bytes": 167725
+          },
+          "b": {
+            "announces": 5,
+            "during_reads": 11,
+            "initial_pieces": 4,
+            "periodic": 3,
+            "stopped_acknowledged": true,
+            "wire_bytes": 184109
+          }
+        },
+        "loopback": true,
+        "original_inodes_preserved": true,
+        "partial_bytes": 16384,
+        "physical_files": 3,
+        "pool_directory_changes": 0,
+        "protected_generation_verified": true,
+        "synthetic": true,
+        "writers": 0
+      },
+      "unchanged_partial": true
+    },
+    "programs": {
+      "monarr": "9e295c7cc350352484caf8582689d9bb66c17f2741157bcfb75e65409f3607de",
+      "monarr-storaged": "d0c1675b9b9c9683134fe5bae3b573fd7ad29e9628a72805522b3ca0e7f02f51",
+      "monarrbt": "43254162a0ceb6db33f4045d359a8f44e245ad84679e4b9b867429ca749c9eeb",
+      "mycelium-renewald": "01ff993fe6393d21a9196b0cf4c80847b4f7604bbaa19c1ff0616367ec3c8a7a",
+      "myceliumd": "b63f7dc4c20f061596dccf286d54ee94f1ce86a9fef6814efd9ecef7db56b2b4",
+      "test_helper": "8de6163afa99103a304987ae5e1e365dbaba6232d68a9c37e12e4e031653e36f"
+    }
+  }
+}

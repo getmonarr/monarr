@@ -989,6 +989,12 @@ fn validate_paths_common(
     if let Some(scope) = monarr_core::movie_owner::current()? {
         check_movie_scope(scope, category, link_root, remote, sources)?;
     }
+    // An external client could write, relocate or detach the chosen files.
+    // Use the managed, read-only seeder for these paths instead.
+    for path in std::iter::once(link_root).chain(sources.iter().flatten().map(PathBuf::as_path)) {
+        monarr_storage::payload::guard_legacy_path(path)
+            .map_err(|_| hold("storage requires a managed binding"))?;
+    }
     if !link_root.is_absolute()
         || !remote.is_absolute()
         || link_root

@@ -1,0 +1,228 @@
+{
+  "release": "hold",
+  "scope": "Two exercises with the same executable hashes on one Mac. Each used generated data, three synthetic members, two renewing member services, temporary accounts, local TLS and two test trackers. The first exercise used a publisher and three separate signing processes. The second used existing dated files.",
+  "commands": {
+    "build": "~/bin/cargo-turn build --offline --locked -p monarr-swarm --bin mycelium-renewald --message-format short",
+    "fixture": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --bin myceliumd --no-run --message-format short",
+    "tests": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bin mycelium-renewald --bin myceliumd --no-fail-fast --message-format short -- --test-threads=2",
+    "exercise": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_daily.py --bin-dir \"$PWD/target/debug\" --suite \"$PWD/target/debug/deps/myceliumd-<build-hash>\" --quorum"
+    ],
+    "supplied": "Repeat exercise without --quorum",
+    "lint": "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --lib --bin myceliumd --bin mycelium-renewald --no-deps --message-format short -- -D warnings",
+    "linux": "bash scripts/build_mycelium_lab.sh",
+    "linux_check": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet"
+  },
+  "checks": {
+    "rust": {
+      "passed": 362,
+      "failed": 0,
+      "ignored": 16
+    },
+    "renewald_included": 25,
+    "python": {
+      "passed": 52,
+      "skipped_linux": 1
+    },
+    "strict_clippy": true,
+    "linux_compile_only": true,
+    "days_in_separate_clock_controlled_test": 4
+  },
+  "notes": [
+    "The publisher and all three witnesses used private local directories under the same test account. The test enrollment helper generated the distinct identities and separate TLS material. No external authority was contacted.",
+    "The publisher received no pre-generated operational key. A third witness was held and then authorized with a later start. The next revision was explicitly approved through policy changes at all authorities. Both trials took place during one UTC day.",
+    "The initial source went offline. The middle member switched once to its approved export role before the timed checks. There was no restart during member recovery. The signer and publisher restart check followed publication.",
+    "Tracker checks and file observations cover only the managed test folders. macOS can coalesce file events. These tests did not request or issue any award."
+  ],
+  "generated": {
+    "automatic_renewals": 4,
+    "bootstrap_role_switches": 1,
+    "destination_inodes_preserved": true,
+    "epoch_day": 20819,
+    "epoch_quorum": {
+      "distinct_signers": 3,
+      "generated_revisions": 2,
+      "incomplete_quorum_held": true,
+      "independent_member_readers": 8,
+      "late_authorization": true,
+      "no_premature_commit": true,
+      "same_decision_after_restart": true,
+      "seconds_to_all_documents": [
+        12.9,
+        13.06
+      ],
+      "shared_daily_directories": 4
+    },
+    "held_without_today": 2,
+    "loopback": true,
+    "mail_logins": {
+      "recipient": 4,
+      "relay": 4
+    },
+    "manual_logins": 0,
+    "observed_key_signatures": 12,
+    "physical_files_per_pool": 3,
+    "real_time": true,
+    "recovery_restarts": 0,
+    "replay_bytes": 0,
+    "resumed_bytes": 34771,
+    "revisions": [
+      1,
+      2
+    ],
+    "same_listener": true,
+    "seconds_to_both_installed": [
+      59.76,
+      59.6
+    ],
+    "separate_hosts": false,
+    "shared_epoch_key": true,
+    "synthetic": true,
+    "tracking": {
+      "bindings_after": 9,
+      "checkpoints": {
+        "completed_on_second_key": {
+          "a": 700,
+          "b": 700
+        },
+        "enrolled": {
+          "a": 1,
+          "b": 1
+        },
+        "missing_today": {
+          "a": 236,
+          "b": 236
+        },
+        "paused_on_first_key": {
+          "a": 467,
+          "b": 467
+        },
+        "publisher_offline": {
+          "a": 3,
+          "b": 3
+        }
+      },
+      "cross_episode_pieces": 2,
+      "distinct_tracker_identities": 2,
+      "episodes": 3,
+      "jobs": {
+        "a": {
+          "announces": 184,
+          "during_reads": 701,
+          "initial_pieces": 13,
+          "periodic": 182,
+          "stopped_acknowledged": true,
+          "wire_bytes": 9485328
+        },
+        "b": {
+          "announces": 184,
+          "during_reads": 701,
+          "initial_pieces": 13,
+          "periodic": 182,
+          "stopped_acknowledged": true,
+          "wire_bytes": 9501712
+        }
+      },
+      "loopback": true,
+      "original_inodes_preserved": true,
+      "physical_files": 3,
+      "pool_directory_changes": 0,
+      "synthetic": true,
+      "writers": 0
+    },
+    "unchanged_member_policies_and_enrollment": true
+  },
+  "supplied": {
+    "automatic_renewals": 4,
+    "bootstrap_role_switches": 1,
+    "destination_inodes_preserved": true,
+    "epoch_day": 20819,
+    "held_without_today": 2,
+    "loopback": true,
+    "mail_logins": {
+      "recipient": 4,
+      "relay": 4
+    },
+    "manual_logins": 0,
+    "observed_key_signatures": 12,
+    "physical_files_per_pool": 3,
+    "real_time": true,
+    "recovery_restarts": 0,
+    "replay_bytes": 0,
+    "resumed_bytes": 34771,
+    "revisions": [
+      1,
+      2
+    ],
+    "same_listener": true,
+    "seconds_to_both_installed": [
+      60.24,
+      58.75
+    ],
+    "separate_hosts": false,
+    "shared_epoch_key": true,
+    "synthetic": true,
+    "tracking": {
+      "bindings_after": 9,
+      "checkpoints": {
+        "completed_on_second_key": {
+          "a": 699,
+          "b": 699
+        },
+        "enrolled": {
+          "a": 1,
+          "b": 1
+        },
+        "missing_today": {
+          "a": 235,
+          "b": 235
+        },
+        "paused_on_first_key": {
+          "a": 470,
+          "b": 470
+        },
+        "publisher_offline": {
+          "a": 3,
+          "b": 3
+        }
+      },
+      "cross_episode_pieces": 2,
+      "distinct_tracker_identities": 2,
+      "episodes": 3,
+      "jobs": {
+        "a": {
+          "announces": 184,
+          "during_reads": 700,
+          "initial_pieces": 13,
+          "periodic": 182,
+          "stopped_acknowledged": true,
+          "wire_bytes": 9468944
+        },
+        "b": {
+          "announces": 184,
+          "during_reads": 700,
+          "initial_pieces": 13,
+          "periodic": 182,
+          "stopped_acknowledged": true,
+          "wire_bytes": 9485328
+        }
+      },
+      "loopback": true,
+      "original_inodes_preserved": true,
+      "physical_files": 3,
+      "pool_directory_changes": 0,
+      "synthetic": true,
+      "writers": 0
+    },
+    "unchanged_policies_and_enrollment": true
+  },
+  "executable_sha256": {
+    "monarr": "b245e09102968440cde72af968b903648f26009d797a4051d4a4b8c5c75a12c6",
+    "monarr-storaged": "a8266cbc1f18accada2e2673d861b628cadb3d706a44be1c7608f324018517ef",
+    "monarrbt": "1c4c5fb5bfe1446e52a1d80fff812b7e340170839757f505b9d063a3a89fb8dc",
+    "mycelium-renewald": "65ab5c18e3f2a146b9efe1ae2d84807d4be59a7546a8a5ad8257622faee3fd73",
+    "myceliumd": "4059787f826c006d9c4f56910dd6410355c539900072b1a8b016a87b2f1c6766",
+    "test_helper": "245ee53646bd8d8f6e13136a62326b32c0c0341a47324ff76edf0b274641a21c"
+  }
+}

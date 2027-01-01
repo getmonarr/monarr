@@ -15,6 +15,10 @@ pub(super) fn prepare(
     {
         return Err(invalid());
     }
+    monarr_storage::payload::guard_legacy_path(paths.seeds_dir())?;
+    for file in &candidate.season_files {
+        monarr_storage::payload::guard_legacy_path(&file.path)?;
+    }
     let temp = tempfile::tempdir_in(paths.seeds_dir())?;
     let dir = ensure_subdir_no_symlink(temp.path(), &format!("Season-{season:02}"))?;
     let mut pack = candidate.clone();
@@ -44,7 +48,7 @@ pub(super) fn prepare(
             .to_ascii_lowercase();
         let name = format!("S{season:02}E{:02}.{ext}", file.episode);
         // Hash and seed this same snapshot even if the library is upgraded mid-scan.
-        pack.season_files[index].path = link_or_copy(dir.clone(), &file.path, Path::new(&name))?;
+        pack.season_files[index].path = link_seed(dir.clone(), &file.path, Path::new(&name))?;
         pack.length_bytes = pack
             .length_bytes
             .checked_add(file.length)
@@ -71,7 +75,7 @@ pub(super) async fn match_pack(
             let err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
             let mut stmt = c
                 .prepare(
-                    "SELECT r.info_hash_v1, f.pieces_root_hex, f.length_bytes, f.rel_path
+                    "SELECT r.info_hash_v1, f.pieces_root_hex, f.length_bytes, f.rel_path, r.info_hash_v2
              FROM catalog_releases r JOIN catalog_release_files f USING(info_hash_v1)
              WHERE r.quarantined_state='active' AND r.media_kind='tv' AND r.season=?1
                AND r.episode IS NULL AND r.file_count=?2 AND r.total_bytes=?3
@@ -85,6 +89,7 @@ pub(super) async fn match_pack(
                         r.get::<_, String>(1)?,
                         r.get::<_, u64>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 })
                 .map_err(err)?;
@@ -105,7 +110,7 @@ pub(super) async fn match_pack(
         }
         let mut remaining = by_root.clone();
         let mut links = Vec::new();
-        for (_, root, len, path) in pack {
+        for (_, root, len, path, _) in pack {
             let Some(src) = remaining.get_mut(&(root.clone(), *len)).and_then(Vec::pop) else {
                 break;
             };
@@ -118,8 +123,9 @@ pub(super) async fn match_pack(
         let hash = &pack[0].0;
         let mut seed_paths = Vec::new();
         let disposition = if policy.auto_cross_seed_enabled {
+            require_legacy_seed(&svc.swarm_db, hash, &pack[0].4).await?;
             for (src, path) in links {
-                seed_paths.push(hardlink_or_copy_into_seeds(
+                seed_paths.push(hardlink_into_seeds(
                     &svc.paths.seeds_dir(),
                     hash,
                     src,

@@ -57,6 +57,15 @@ impl SwarmCoordinator {
         if entry.current_state() != TransferState::Downloading {
             return;
         }
+        if crate::storage_io::is_protected_payload_error(err) {
+            if self.stop_on_local_fault(entry, "protected_payload_stop", format!("error: {err}")) {
+                self.invalidate_entry_disk_state(entry);
+                self.telemetry
+                    .disk_fault_stops
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let kind = classify_disk_fault(err);
         {
             let Ok(mut df) = entry.disk_fault.lock() else {

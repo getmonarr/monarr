@@ -40,13 +40,29 @@ impl MediaManager {
         allowed: Option<&HashSet<MediaKind>>,
         retry_now: bool,
     ) -> Result<usize> {
-        if allowed.is_some_and(HashSet::is_empty) {
+        self.recover_until_shutdown(allowed, retry_now, &CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn recover_until_shutdown(
+        &self,
+        allowed: Option<&HashSet<MediaKind>>,
+        retry_now: bool,
+        shutdown: &CancellationToken,
+    ) -> Result<usize> {
+        if shutdown.is_cancelled() || allowed.is_some_and(HashSet::is_empty) {
             return Ok(0);
         }
         let cutoff = chrono::Utc::now().timestamp_millis();
         let (scoped, inventory) = tokio::join!(
-            self.recover_lane(RecoveryLane::Scoped, allowed, retry_now, cutoff),
-            self.recover_lane(RecoveryLane::Inventory, allowed, retry_now, cutoff),
+            self.recover_lane(RecoveryLane::Scoped, allowed, retry_now, cutoff, shutdown),
+            self.recover_lane(
+                RecoveryLane::Inventory,
+                allowed,
+                retry_now,
+                cutoff,
+                shutdown
+            ),
         );
         Ok(scoped? + inventory?)
     }
@@ -57,11 +73,12 @@ impl MediaManager {
         allowed: Option<&HashSet<MediaKind>>,
         mut retry_now: bool,
         cutoff: i64,
+        shutdown: &CancellationToken,
     ) -> Result<usize> {
         let mut imported = 0;
         let mut page = 0;
         let mut offline = false;
-        loop {
+        while !shutdown.is_cancelled() {
             // Only the first page can bypass backoff. A frozen due cutoff
             // prevents this sweep from following its own retries forever.
             let through = if std::mem::take(&mut retry_now) {
@@ -98,7 +115,7 @@ impl MediaManager {
             let mut active = FuturesUnordered::new();
             let mut candidates = work.into_iter();
             loop {
-                while active.len() < 4 {
+                while active.len() < 4 && !shutdown.is_cancelled() {
                     let Some(candidate) = candidates.next() else {
                         break;
                     };
@@ -107,7 +124,7 @@ impl MediaManager {
                         .map(Vec::as_slice)
                         .unwrap_or_default();
                     active.push(Box::pin(
-                        self.recover_candidate(candidate, rows, offline, allowed),
+                        self.recover_candidate(candidate, rows, offline, allowed, shutdown),
                     ));
                 }
                 let Some(result) = active.next().await else {
@@ -141,6 +158,7 @@ impl MediaManager {
         rows: &[TransferInfo],
         offline: bool,
         allowed: Option<&HashSet<MediaKind>>,
+        shutdown: &CancellationToken,
     ) -> Result<Option<usize>> {
         let mut imported = 0;
         // An ordinary completion holds this lock from its claim check
@@ -149,6 +167,9 @@ impl MediaManager {
         let claimed = {
             let waiting = Instant::now();
             let _completion = self.completion_lock.lock().await;
+            if shutdown.is_cancelled() {
+                return Ok(None);
+            }
             tracing::trace!(
                 wait_ms = waiting.elapsed().as_millis(),
                 "transfer claim lock acquired"

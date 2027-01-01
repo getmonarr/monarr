@@ -961,7 +961,7 @@ async fn gate2_gazelle_ocelot_unit3d_announce_accounting_oracle() {
 
 #[cfg(all(unix, not(feature = "bt-public-discovery")))]
 #[tokio::test]
-async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
+async fn gate3_shared_write_refusal_and_corrupt_resume_isolation() {
     use std::os::unix::fs::MetadataExt;
 
     let dir = tempdir().unwrap();
@@ -1048,20 +1048,20 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
     assert_eq!(std::fs::metadata(&recheck_sibling).unwrap().nlink(), 2);
     assert_eq!(std::fs::read(&recheck_sibling).unwrap(), old_data);
 
-    // Sub-test A2: Real swarm piece write over an nlink==2 hardlinked file triggers CoW
-    // and leaves the sibling inode & original bytes untouched.
+    // A real swarm attempting to overwrite a shared payload must stop.
+    // Both names stay attached to their original inode.
     let mut reg = HashMap::new();
     reg.insert(meta_new.info_hash_v1_hex.clone(), new_data.len() as u64);
     let (tracker_addr, _) = spawn_gazelle_ocelot_unit3d_oracle(reg).await;
-    let (raw_cow, meta_cow) = build_singlefile_private_torrent(
+    let (raw_shared, meta_shared) = build_singlefile_private_torrent(
         &format!("http://{tracker_addr}/announce"),
         "Gate3.Overwrite.bin",
         &new_data,
         16_384,
     );
-    assert_eq!(meta_cow.info_hash_v1_hex, meta_new.info_hash_v1_hex);
+    assert_eq!(meta_shared.info_hash_v1_hex, meta_new.info_hash_v1_hex);
 
-    let seeder_dl = dir.path().join("cow_seeder_dl");
+    let seeder_dl = dir.path().join("shared_seeder_dl");
     std::fs::create_dir_all(&seeder_dl).unwrap();
     std::fs::write(seeder_dl.join("Gate3.Overwrite.bin"), &new_data).unwrap();
     let s_db = Database::open_in_memory().unwrap();
@@ -1069,7 +1069,7 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
         BtNativeConfig {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: seeder_dl.clone(),
-            resume_dir: dir.path().join("cow_seeder_resume"),
+            resume_dir: dir.path().join("shared_seeder_resume"),
             ssrf_mitigation: false,
             announce_dual_stack_ip: false,
             ..Default::default()
@@ -1083,7 +1083,7 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
     let _ = seeder.start_listener(s_cancel.child_token()).await.unwrap();
     seeder
         .add_transfer(default_add_req(
-            TransferSource::TorrentBytes(raw_cow.clone()),
+            TransferSource::TorrentBytes(raw_shared.clone()),
             seeder_dl,
             false,
             None,
@@ -1091,7 +1091,7 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
         .await
         .unwrap();
 
-    let leecher_dl = dir.path().join("cow_leecher_dl");
+    let leecher_dl = dir.path().join("shared_leecher_dl");
     std::fs::create_dir_all(&leecher_dl).unwrap();
     let target_file = leecher_dl.join("Gate3.Overwrite.bin");
     let sibling_file = dir.path().join("crossseed_sibling.bin");
@@ -1102,13 +1102,12 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
     assert_eq!(std::fs::metadata(&sibling_file).unwrap().nlink(), 2);
 
     let l_events = EventBus::default();
-    let mut l_rx = l_events.subscribe();
     let l_db = Database::open_in_memory().unwrap();
     let leecher = NativeBtEngine::new(
         BtNativeConfig {
             listen_addr: "127.0.0.1:0".into(),
             download_dir: leecher_dl.clone(),
-            resume_dir: dir.path().join("cow_leecher_resume"),
+            resume_dir: dir.path().join("shared_leecher_resume"),
             ssrf_mitigation: false,
             announce_dual_stack_ip: false,
             ..Default::default()
@@ -1125,7 +1124,7 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
         .unwrap();
     leecher
         .add_transfer(default_add_req(
-            TransferSource::TorrentBytes(raw_cow),
+            TransferSource::TorrentBytes(raw_shared),
             leecher_dl,
             false,
             None,
@@ -1135,36 +1134,26 @@ async fn gate3_hardlink_cow_and_corrupt_resume_isolation() {
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(MonarrEvent::TransferCompleted { info_hash, .. }) = l_rx.recv().await {
-                if info_hash == meta_cow.info_hash_v1_hex {
-                    return;
-                }
+            let state = leecher
+                .get_transfer(&meta_shared.info_hash_v1_hex)
+                .await
+                .unwrap()
+                .unwrap();
+            if state.state == TransferState::Error {
+                assert!(state.progress < 1.0);
+                return;
             }
+            assert_ne!(state.state, TransferState::Seeding);
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("CoW overwrite transfer did not complete in 15s");
-
-    let sib_after = std::fs::metadata(&sibling_file).unwrap();
-    let target_after = std::fs::metadata(&target_file).unwrap();
-    assert_eq!(sib_after.ino(), sibling_orig_ino, "sibling inode changed");
-    assert_eq!(sib_after.nlink(), 1, "sibling link count should drop to 1");
-    assert_eq!(target_after.nlink(), 1);
-    assert_ne!(
-        target_after.ino(),
-        sibling_orig_ino,
-        "torrent file must occupy a fresh CoW inode"
-    );
-    assert_eq!(
-        std::fs::read(&sibling_file).unwrap(),
-        old_data,
-        "sibling bytes must remain completely untouched"
-    );
-    assert_eq!(
-        std::fs::read(&target_file).unwrap(),
-        new_data,
-        "torrent file must hold new verified bytes"
-    );
+    .expect("shared payload write did not stop in 15s");
+    for path in [&target_file, &sibling_file] {
+        let after = std::fs::metadata(path).unwrap();
+        assert_eq!((after.ino(), after.nlink()), (sibling_orig_ino, 2));
+        assert_eq!(std::fs::read(path).unwrap(), old_data);
+    }
 
     leecher.flush_stopped_announces().await;
     seeder.flush_stopped_announces().await;

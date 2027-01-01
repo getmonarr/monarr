@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "swarm_live_transfer_e2e/episode_shares.rs"]
+mod episode_shares;
+
 use chrono::{Duration, Utc};
 use monarr_bt::swarm_noise::{accept_swarm_noise, connect_swarm_noise, StaticSwarmTrustVerifier};
 use monarr_core::{
@@ -84,7 +88,11 @@ fn mint_lease(
         sealed_epoch_psk_b64: None,
         witness_sigs: Vec::new(),
     };
-    let refs: Vec<&(SwarmSigningKey, SwarmSupernodeCert)> = witnesses[1..3].iter().collect();
+    let threshold = monarr_swarm_crypto::certs::adaptive_witness_quorum(witnesses.len())
+        .unwrap()
+        .threshold;
+    let refs: Vec<&(SwarmSigningKey, SwarmSupernodeCert)> =
+        witnesses[1..=threshold].iter().collect();
     lease.sign_witnesses(&refs).unwrap();
     (lease_id, lease.encode().unwrap())
 }
@@ -157,6 +165,21 @@ fn deterministic_payload(len: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
+    authenticated_transfer(false).await
+}
+
+#[tokio::test]
+#[ignore = "qualification uses a 65 MiB fixture and 24s of observed service"]
+async fn timed_witness_checks_to_single_reservation() {
+    // Keep both boundary checks in the same UTC day and transport epoch.
+    let remaining = 86400 - Utc::now().timestamp().rem_euclid(86400);
+    if remaining < 120 {
+        tokio::time::sleep(StdDuration::from_secs(remaining as u64 + 2)).await;
+    }
+    authenticated_transfer(true).await
+}
+
+async fn authenticated_transfer(timed: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let swarm_id = [0x7Au8; 32];
     let swarm_id_hex = hex::encode(swarm_id);
@@ -164,7 +187,8 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
     let epoch_day = Utc::now().timestamp().div_euclid(86_400) as u64;
     let epoch_psk = [0x33u8; 32];
     let wrong_psk = [0x99u8; 32];
-    let witnesses = make_roster(4);
+    // Distinct roles for sponsor, two observers, issuer and budget authority.
+    let witnesses = make_roster(5);
     let roster: Vec<SwarmSupernodeCert> = witnesses.iter().map(|(_, c)| c.clone()).collect();
 
     // Build a real BEP-52 Hybrid private .torrent (10 pieces x 16 KiB).
@@ -232,7 +256,7 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
     // Seed Node A's isolated seeds/<info_hash_v1>/ directory and stage torrent.
     let a_seed_dir = node_a.paths.seeds_dir().join(&info_hash_v1);
     fs::create_dir_all(&a_seed_dir).unwrap();
-    fs::write(a_seed_dir.join("sample-release.mkv"), &payload).unwrap();
+    fs::rename(&payload_path, a_seed_dir.join("sample-release.mkv")).unwrap();
 
     // Revoke Node D's lease via SwarmTransportIdentity.is_revoked callback on Node A.
     let revoked_lease_str = node_d.lease_id.to_string();
@@ -791,6 +815,250 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
     assert_eq!(pos_outcome.seeder_id, node_a.member_id);
     assert!(!pos_outcome.witness_sig_b64.is_empty());
 
+    // A second kind of observation reuses the actual transport and verified
+    // peer but must remain separate from the request journal and budget.
+    {
+        use monarr_swarm::peer_transport::{RescueProbe, DOMAIN_RESCUE_PROBE};
+        use monarr_swarm::rewards::{Grant, Member, Policy, PolicyTerms};
+        use monarr_swarm_crypto::SigEnvelope;
+        // The small regression fixture is below the funding floor. For the
+        // timed qualification, add a separate eligible file to the same seed.
+        let built = if timed {
+            use std::io::Write;
+            let path = source_dir.join("eligible.mkv");
+            let mut out = fs::File::create(&path).unwrap();
+            let mut block = deterministic_payload(16384);
+            for n in 0..(65 * 64u32) {
+                block[..4].copy_from_slice(&n.to_le_bytes());
+                out.write_all(&block).unwrap();
+            }
+            out.write_all(&[1; 73]).unwrap();
+            drop(out);
+            let eligible =
+                build_swarm_torrent(path.clone(), swarm_id_short, "Monarr-Swarm/1.0".into())
+                    .unwrap();
+            let hash = TorrentMetainfo::from_bytes(&eligible.bytes)
+                .unwrap()
+                .info_hash_v1_hex;
+            let dir = node_a.paths.seeds_dir().join(&hash);
+            fs::create_dir_all(&dir).unwrap();
+            fs::rename(path, dir.join("eligible.mkv")).unwrap();
+            let mut req = AddTransferRequest::from_source(TransferSource::TorrentBytes(
+                eligible.bytes.clone(),
+            ));
+            req.paused = true;
+            backend_a.add_transfer(req).await.unwrap();
+            backend_a
+                .control_transfer(&hash, TransferAction::Recheck, DeletePolicy::TorrentOnly)
+                .await
+                .unwrap();
+            eligible
+        } else {
+            built
+        };
+        let meta = TorrentMetainfo::from_bytes(&built.bytes).unwrap();
+        let t0 = Utc::now().timestamp();
+        let issuer = &witnesses[3].0;
+        let member = Member {
+            swarm_id: swarm_id_hex.clone(),
+            member_id: node_a.member_id.clone(),
+            member_key: node_a.signer.public_key_b64(),
+            issuer_key: issuer.public_key_b64(),
+            lease_id: node_a.lease_id.to_string(),
+            profile_id: SwarmSigningKey::generate().unwrap().public_key_b64(),
+        };
+        let terms = PolicyTerms {
+            swarm_id: swarm_id_hex.clone(),
+            issuer_key: member.issuer_key.clone(),
+            authority_key: witnesses[4].0.public_key_b64(),
+            witness_keys: witnesses[1..3]
+                .iter()
+                .map(|(sk, _)| sk.public_key_b64())
+                .collect(),
+            valid_from: t0 - 5,
+            expires_at: t0 + 300,
+            posting_allowed: timed,
+            require_coverage: false,
+            member_daily_mbp: 5000,
+            subnet_daily_mbp: 10000,
+            swarm_daily_mbp: 20000,
+        };
+        let policy = Policy {
+            signature: issuer.sign_b64(&terms.signing_bytes().unwrap()),
+            terms,
+        };
+        let grant = Grant {
+            reservation_id: "2a".repeat(16),
+            policy_digest: policy.terms.commitment().unwrap(),
+            member_id: member.member_id.clone(),
+            member_key: member.member_key.clone(),
+            swarm_id: swarm_id_hex.clone(),
+            edition_id: "33".repeat(32),
+            generation: meta.info_hash_v2_hex.clone().unwrap(),
+            info_hash_v1: meta.info_hash_v1_hex.clone(),
+            pieces_root: hex::encode(meta.files[0].pieces_root.unwrap()),
+            size_bytes: meta.total_size,
+            piece_bytes: meta.piece_length as u32,
+            pack: None,
+            audio_or_ebook: false,
+            bonus_limit_mbp: None,
+            coverage_v1: None,
+            verified_at_acceptance: 1,
+            subnet_tag: "66".repeat(32),
+            accepted_at: t0,
+            qualified_at: t0,
+            term_end: t0 + 180,
+        };
+        let approval =
+            SigEnvelope::sign(issuer, DOMAIN_RESCUE_PROBE, &swarm_id_hex, grant.clone()).unwrap();
+        let probe = |member, approval| RescueProbe {
+            member,
+            policy: &policy,
+            approval,
+            deadline_ms: 1200,
+        };
+        let second = make_node(
+            &tmp.path().join("closing-observer"),
+            &swarm_id_hex,
+            StandingState::Active,
+            &witnesses,
+        )
+        .await;
+        let backend = second.module.ensure_opened().await.unwrap();
+        let closing = SwarmPeerTransport::new(
+            make_identity(swarm_id, &second, epoch_day, epoch_psk, &roster),
+            second.paths.clone(),
+            &second.cfg,
+            backend.swarm_db().clone(),
+            backend.catalog_db().clone(),
+        )
+        .unwrap();
+        closing
+            .register_peer_pubkey(&node_a.member_id, node_a.signer.public_key_bytes())
+            .await
+            .unwrap();
+        transport_a
+            .register_peer_pubkey(&second.member_id, second.signer.public_key_bytes())
+            .await
+            .unwrap();
+        let mut checks = vec![];
+        for ((observer, _), source) in witnesses[1..3].iter().zip([transport_b.as_ref(), &closing])
+        {
+            if timed && !checks.is_empty() {
+                tokio::time::sleep(StdDuration::from_secs(24)).await;
+            }
+            let check = source
+                .observe_rescue_service(addr_a, &built.bytes, probe(&member, &approval), observer)
+                .await
+                .unwrap();
+            check.verify(&policy.terms, &grant, &member).unwrap();
+            assert_eq!(check.observation.samples.len(), 8);
+            assert_eq!(check.observation.witness_key, observer.public_key_b64());
+            assert!(!serde_json::to_string(&check).unwrap().contains("\"data\""));
+            checks.push(check);
+        }
+        assert_ne!(
+            checks[0].observation.challenge_id,
+            checks[1].observation.challenge_id
+        );
+        if timed {
+            use monarr_swarm::rewards::{
+                allocation::{Review, Trust},
+                Award,
+            };
+            let start = checks[0].observation.at;
+            let end = checks[1].observation.at;
+            assert!(end - start >= 24);
+            let award = Award {
+                id: "41".repeat(16),
+                lease_id: member.lease_id.clone(),
+                profile_id: member.profile_id.clone(),
+                prior_service_seconds: 0,
+                authorized_mbp: monarr_swarm_econ::mint::rescue_supplement_mbp_per_hour(
+                    grant.size_bytes,
+                    grant.audio_or_ebook,
+                    grant.verified_at_acceptance,
+                ) * (end - start)
+                    / 3600,
+                grant: grant.clone(),
+                opening: checks[0].clone(),
+                closing: checks[1].clone(),
+                approved_at: end,
+                valid_until: end + 120,
+                continuously_authorized: true,
+                reviewed_full_edition: true,
+                service_confirmed: true,
+                member_used_mbp: 0,
+                subnet_used_mbp: 0,
+                swarm_used_mbp: 0,
+            };
+            let review = Review {
+                signature: issuer.sign_b64(&award.review_bytes().unwrap()),
+                award,
+            };
+            let trust = Trust {
+                swarm_id: swarm_id_hex.clone(),
+                issuer_key: member.issuer_key.clone(),
+                authority_key: policy.terms.authority_key.clone(),
+                daily_mbp: 100,
+                require_assignments: false,
+                require_bound_review: false,
+                funded_mbp: None,
+                batch_only: false,
+            };
+            let mut budget = rusqlite::Connection::open_in_memory().unwrap();
+            trust.initialize(&mut budget).unwrap();
+            let preview = trust.reserve(&mut budget, &policy, &review, None).unwrap();
+            assert!(preview.claim.is_none() && preview.amount_mbp > 0);
+            let posted = trust
+                .reserve(&mut budget, &policy, &review, Some(&witnesses[4].0))
+                .unwrap();
+            let replay = trust
+                .reserve(&mut budget, &policy, &review, Some(&witnesses[4].0))
+                .unwrap();
+            assert!(!posted.replayed && replay.replayed);
+            assert_eq!(
+                posted.claim.unwrap().signature,
+                replay.claim.unwrap().signature
+            );
+            assert_eq!(
+                budget
+                    .query_row("SELECT COUNT(*) FROM swarm_ledger_tx", [], |r| r
+                        .get::<_, usize>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        checks[0].observation.samples[0].leaf = "00".repeat(32);
+        assert!(checks[0].verify(&policy.terms, &grant, &member).is_err());
+        assert!(transport_b
+            .observe_rescue_service(addr_a, &built.bytes, probe(&member, &approval), issuer)
+            .await
+            .is_err());
+        let mut stale = member.clone();
+        stale.lease_id = Uuid::new_v4().to_string();
+        assert!(transport_b
+            .observe_rescue_service(
+                addr_a,
+                &built.bytes,
+                probe(&stale, &approval),
+                &witnesses[1].0
+            )
+            .await
+            .is_err());
+        let mut changed = approval.clone();
+        changed.payload.edition_id = "42".repeat(32);
+        assert!(transport_b
+            .observe_rescue_service(
+                addr_a,
+                &built.bytes,
+                probe(&member, &changed),
+                &witnesses[2].0
+            )
+            .await
+            .is_err());
+    }
+
     // Settle the escrowed bounty at t0 + 72h using the real swarm_pos_journal row!
     match req_svc
         .evaluate_pos_hold("req-live-pos", t0 + 72 * SECS_PER_HOUR)
@@ -869,6 +1137,13 @@ async fn live_authenticated_swarm_transfer_receipts_pos_and_settlement() {
         )
         .unwrap();
     assert_eq!(pos_outcome_db, "pass");
+    assert_eq!(
+        conn_b
+            .query_row("SELECT COUNT(*) FROM swarm_pos_journal", [], |r| r
+                .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
     assert_eq!(pos_sig_db, pos_outcome.witness_sig_b64);
     drop(conn_a);
     drop(conn_b);
@@ -898,7 +1173,7 @@ async fn drive_download_falls_back_past_zero_piece_peer() {
     let payload = deterministic_payload(PAYLOAD_BYTES);
     fs::write(&payload_path, &payload).unwrap();
     let built = build_swarm_torrent(
-        payload_path,
+        payload_path.clone(),
         &swarm_id_hex[..16],
         "Monarr-Swarm/1.0".to_string(),
     )
@@ -930,7 +1205,7 @@ async fn drive_download_falls_back_past_zero_piece_peer() {
 
     let seeder_dir = seeder.paths.seeds_dir().join(&ih);
     fs::create_dir_all(&seeder_dir).unwrap();
-    fs::write(seeder_dir.join("fallback-release.mkv"), &payload).unwrap();
+    fs::rename(&payload_path, seeder_dir.join("fallback-release.mkv")).unwrap();
 
     let b_empty = empty.module.ensure_opened().await.unwrap();
     let b_seeder = seeder.module.ensure_opened().await.unwrap();
@@ -1236,12 +1511,36 @@ async fn resume_and_recheck_require_finished_files_even_with_every_piece() {
             None,
         )
     };
+    // Older layouts hold several physical fragments for one logical file.
+    // They must stay recoverable rather than being copied into a second file.
+    let legacy = repairs().await.unwrap()["repairs"][0].clone();
+    assert_eq!(legacy["can_rebuild"], false);
+    assert!(command(legacy["generation"].clone(), true).await.is_err());
+    assert!(command(legacy["generation"].clone(), false).await.is_err());
+    for (index, data) in bytes.chunks(meta.piece_length as usize).enumerate() {
+        let piece = parts.join(format!("{index}.part"));
+        assert_eq!(fs::read(&piece).unwrap(), data);
+        fs::remove_file(piece).unwrap();
+    }
+
+    // Simulate interruption after downloading the final range into the new
+    // per-file slot. Publication must reuse this exact inode.
+    let incoming = parts.join(format!(
+        "{}-{}.incoming",
+        hex::encode(meta.files[0].pieces_root.unwrap()),
+        bytes.len()
+    ));
+    fs::write(&incoming, &bytes).unwrap();
+    let owner = incoming.with_extension("owner");
+    fs::hard_link(&incoming, &owner).unwrap();
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&incoming).unwrap());
     let first = repairs().await.unwrap()["repairs"][0].clone();
     assert_eq!(first["can_rebuild"], true);
     let preview = command(first["generation"].clone(), true).await.unwrap();
     assert_eq!(preview["file_count"], 1);
     assert_eq!(preview["destination"], json!(seed_dir));
-    assert_eq!(preview["required_bytes"], PAYLOAD_BYTES);
+    assert_eq!(preview["required_bytes"], 0);
     assert_eq!(repairs().await.unwrap()["repairs"][0], first);
     let conflict = command(first["generation"].clone(), false).await.unwrap();
     let outcome = || async {
@@ -1262,7 +1561,7 @@ async fn resume_and_recheck_require_finished_files_even_with_every_piece() {
     assert_eq!(failed["repair_status"], "failed");
     assert!(failed["message"].as_str().unwrap().contains("different"));
     assert_eq!(fs::read(&dest).unwrap(), [&bytes[..], &[0]].concat());
-    assert!(parts.join("0.part").exists());
+    assert_eq!(fs::read(&incoming).unwrap(), bytes);
     fs::remove_file(&dest).unwrap();
     fs::write(parts.join("unrelated"), b"keep").unwrap();
     let request = failed["generation"].clone();
@@ -1276,6 +1575,12 @@ async fn resume_and_recheck_require_finished_files_even_with_every_piece() {
         TransferState::Paused
     );
     assert_eq!(fs::read(&dest).unwrap(), bytes);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::ino(&fs::metadata(&dest).unwrap()),
+        inode
+    );
+    assert!(!incoming.exists() && !owner.exists());
     assert_eq!(fs::read(parts.join("unrelated")).unwrap(), b"keep");
     let retry = command(request, false).await.unwrap();
     assert_eq!(retry["operation_id"], started["operation_id"]);

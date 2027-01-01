@@ -8,7 +8,7 @@ use bytes::Bytes;
 use monarr_core::{MonarrError, Result, TransferContentLayout, TransferFilePriority};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
@@ -18,6 +18,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+mod incumbent;
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_OPEN_FILES: usize = 64;
@@ -174,6 +176,7 @@ pub fn classify_disk_fault(err: &MonarrError) -> DiskFaultKind {
 pub fn probe_storage_writable(save_root: &Path, need_bytes: u64) -> Result<()> {
     static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    monarr_storage::payload::guard_legacy_path(save_root)?;
     let meta = std::fs::symlink_metadata(save_root)?;
     if !meta.is_dir() {
         return Err(MonarrError::Io(std::io::Error::new(
@@ -347,6 +350,7 @@ pub struct V2PieceSlot {
 pub struct PieceMap {
     pub save_root: PathBuf,
     canonical_save_root: Arc<OnceLock<PathBuf>>,
+    incumbent: Arc<incumbent::Incumbent>,
     pub files: Vec<MappedFile>,
     pub total_size: u64,
     pub piece_length: u64,
@@ -378,7 +382,12 @@ impl PieceMap {
         shared_pieces_v1: Option<Arc<[[u8; 20]]>>,
     ) -> Self {
         let mut cursor = 0u64;
-        let resolved = meta.resolved_file_paths_with_layout(save_path, layout);
+        // An unresolved magnet's display name is a hint, never a file claim.
+        let resolved = if meta.files.is_empty() && meta.total_piece_count() == 0 {
+            Vec::new()
+        } else {
+            meta.resolved_file_paths_with_layout(save_path, layout)
+        };
         let files: Vec<MappedFile> = resolved
             .into_iter()
             .enumerate()
@@ -448,6 +457,7 @@ impl PieceMap {
         Self {
             save_root: save_path.to_path_buf(),
             canonical_save_root,
+            incumbent: Arc::new(incumbent::Incumbent::new(meta.info_hash_v1)),
             files,
             total_size: meta.total_size,
             piece_length,
@@ -741,6 +751,7 @@ impl PieceMap {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
+    generation: u64,
     info_hash: [u8; 20],
     piece: u32,
     begin: u32,
@@ -1325,13 +1336,12 @@ impl Drop for ReadJob {
 #[derive(Debug)]
 struct FilePoolInner {
     max_open: usize,
-    handles: LruMap<PathBuf, (Arc<File>, bool)>,
+    handles: LruMap<PathBuf, (Arc<File>, bool, u64)>,
 }
 
 #[derive(Debug)]
 struct FileHandlePool {
     inner: Mutex<FilePoolInner>,
-    cow_lock: Mutex<()>,
     counters: Option<Arc<BtTelemetryCounters>>,
 }
 
@@ -1347,7 +1357,11 @@ fn open_file_nofollow(path: &Path, need_write: bool) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    if need_write {
+        require_exclusive(&file)?;
+    }
+    Ok(file)
 }
 
 fn open_existing_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
@@ -1360,98 +1374,125 @@ fn open_existing_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        opts.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
     }
-    opts.open(path)
+    let file = opts.open(path)?;
+    if write {
+        require_exclusive(&file)?;
+    }
+    Ok(file)
 }
 
-#[cfg(unix)]
-fn file_is_hardlinked(file: &File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    file.metadata().is_ok_and(|m| m.is_file() && m.nlink() > 1)
-}
+/// A shared payload is intentionally read-only. Report a distinct permanent
+/// error so a writable directory probe never retries this torrent automatically.
+#[derive(Debug)]
+struct ProtectedPayload(&'static str);
 
-#[cfg(not(unix))]
-fn file_is_hardlinked(_file: &File) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn path_is_hardlinked(path: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(meta.is_file() && meta.nlink() > 1),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+impl std::fmt::Display for ProtectedPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
 
-#[cfg(not(unix))]
-fn path_is_hardlinked(_path: &Path) -> std::io::Result<bool> {
-    Ok(false)
+impl std::error::Error for ProtectedPayload {}
+
+pub(crate) fn is_protected_payload_error(error: &MonarrError) -> bool {
+    matches!(error, MonarrError::Io(e) if e.get_ref().is_some_and(|inner| inner.is::<ProtectedPayload>()))
 }
 
-/// Break a shared hardlink (`nlink > 1`) via copy-on-write so in-place torrent piece
-/// writes never mutate sibling cross-seed or `*arr` media library files.
-#[cfg(unix)]
-fn break_hardlink_cow(path: &Path) -> std::io::Result<bool> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    static COW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn boundary_hold() -> MonarrError {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        ProtectedPayload(
+            "Selection requires a boundary copy. Keep the existing seed or select whole pieces.",
+        ),
+    )
+    .into()
+}
 
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+// A skipped range may already be available through a legacy partfile or
+// the ordinary file. Reuse it only if byte-exact. Bound the scratch buffer.
+fn check_skipped_range(
+    map: &PieceMap,
+    piece: u32,
+    slice: &FileSlice,
+    expected: &[u8],
+    partfile: Option<&(Arc<PartfileStore>, String)>,
+) -> Result<()> {
+    let legacy = match partfile {
+        Some((store, hash)) => store
+            .slice_reader(hash, piece, slice.file_idx, 0, expected.len())
+            .map_err(|_| boundary_hold())?,
+        None => None,
     };
-    if !meta.is_file() || meta.nlink() <= 1 {
-        return Ok(false);
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".monarr-cow-{}-{seq}.tmp", std::process::id()));
-
-    let copy_res: std::io::Result<()> = match reflink_copy::reflink(path, &tmp) {
-        Ok(()) => {
-            if let Ok(f) = open_existing_nofollow(&tmp, false) {
-                f.sync_data()?;
-            }
-            Ok(())
-        }
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            let mut src = open_existing_nofollow(path, false)?;
-            let mut dst = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(meta.mode() & 0o777)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(&tmp)?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_data()?;
-            drop(dst);
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
-            Ok(())
-        }
+    let (file, mut offset) = if let Some(slot) = legacy {
+        slot
+    } else {
+        ensure_no_symlink_escape_with_canon(
+            &map.save_root,
+            map.canonical_save_root(),
+            &slice.path,
+        )?;
+        let file = open_existing_nofollow(&slice.path, false).map_err(|_| boundary_hold())?;
+        (Arc::new(file), slice.file_offset)
     };
-
-    if let Err(e) = copy_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    let mut buffer = vec![0; expected.len().min(64 * 1024)];
+    for chunk in expected.chunks(64 * 1024) {
+        let data = &mut buffer[..chunk.len()];
+        read_exact_at_file(&file, offset, data).map_err(|_| boundary_hold())?;
+        if data != chunk {
+            return Err(boundary_hold());
+        }
+        offset = offset
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(boundary_hold)?;
     }
-
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    let _ = crate::resume::sync_dir(parent);
-    Ok(true)
+    Ok(())
 }
 
-#[cfg(not(unix))]
-fn break_hardlink_cow(_path: &Path) -> std::io::Result<bool> {
-    Ok(false)
+fn check_links(count: u64) -> std::io::Result<()> {
+    if count != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ProtectedPayload(
+                "Shared payload is read-only. Verify the existing seed before resuming.",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn require_exclusive(file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        check_links(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        check_links(winapi_util::file::information(file)?.number_of_links())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        check_links(0)
+    }
+}
+
+pub(crate) fn check_piece_destination(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let check = std::fs::symlink_metadata(path).and_then(|m| {
+        use std::os::unix::fs::MetadataExt;
+        check_links(m.nlink())
+    });
+    #[cfg(not(unix))]
+    let check = open_existing_nofollow(path, false).and_then(|f| require_exclusive(&f));
+    match check {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 impl FileHandlePool {
@@ -1461,7 +1502,6 @@ impl FileHandlePool {
                 max_open: max_open.max(4),
                 handles: LruMap::new(),
             }),
-            cow_lock: Mutex::new(()),
             counters,
         }
     }
@@ -1473,7 +1513,7 @@ impl FileHandlePool {
             .unwrap_or(DEFAULT_OPEN_FILES)
     }
 
-    fn insert_handle(&self, path: &Path, arc_file: Arc<File>, writable: bool) {
+    fn insert_handle(&self, path: &Path, arc_file: Arc<File>, writable: bool, generation: u64) {
         if let Ok(mut g) = self.inner.lock() {
             if !g.handles.contains_key(path) {
                 while g.handles.len() >= g.max_open {
@@ -1482,83 +1522,61 @@ impl FileHandlePool {
                     }
                 }
             }
-            g.handles.insert(path.to_path_buf(), (arc_file, writable));
+            g.handles
+                .insert(path.to_path_buf(), (arc_file, writable, generation));
         }
     }
 
     fn get_or_open_with_canon(
         &self,
-        save_root: &Path,
+        map: &PieceMap,
         canon_save_root: Option<&Path>,
-        path: &Path,
+        slice: &FileSlice,
         need_write: bool,
     ) -> Result<Arc<File>> {
+        let path = slice.path.as_path();
+        // A writable cached descriptor must obey subsequent pool enrollment too.
+        if need_write {
+            monarr_storage::payload::guard_legacy_path(path)?;
+        }
         #[cfg(any(test, feature = "bt-chaos-hooks"))]
         crate::chaos_hooks::check_fault(crate::chaos_hooks::StorageFaultOp::Open, path)?;
 
         if let Ok(mut g) = self.inner.lock() {
-            let mut evict_hardlinked = false;
-            let mut hit: Option<Arc<File>> = None;
-            if let Some((file, writable)) = g.handles.get_mut(path) {
-                if !need_write || *writable {
-                    if need_write && file_is_hardlinked(file) {
-                        evict_hardlinked = true;
-                    } else {
-                        hit = Some(Arc::clone(file));
+            if let Some((file, writable, generation)) = g.handles.get_mut(path) {
+                if *generation == map.incumbent.generation && (!need_write || *writable) {
+                    if need_write {
+                        require_exclusive(file)?;
                     }
+                    if let Some(ref c) = self.counters {
+                        c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(Arc::clone(file));
                 }
-            }
-            if evict_hardlinked {
-                g.handles.remove(path);
-            } else if let Some(cloned) = hit {
-                if let Some(ref c) = self.counters {
-                    c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
-                }
-                return Ok(cloned);
             }
         }
 
         if let Some(ref c) = self.counters {
             c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
         }
-        ensure_no_symlink_escape_with_canon(save_root, canon_save_root, path)?;
+        ensure_no_symlink_escape_with_canon(&map.save_root, canon_save_root, path)?;
         if need_write {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
         }
 
-        if need_write && path_is_hardlinked(path)? {
-            let _cow_guard = self
-                .cow_lock
-                .lock()
-                .map_err(|_| MonarrError::Internal("file pool cow lock poisoned".into()))?;
-            ensure_no_symlink_escape_with_canon(save_root, canon_save_root, path)?;
-            let broke = break_hardlink_cow(path)?;
-            if broke {
-                if let Ok(mut g) = self.inner.lock() {
-                    g.handles.remove(path);
-                }
-            } else if let Ok(mut g) = self.inner.lock() {
-                let mut hit: Option<Arc<File>> = None;
-                if let Some((file, writable)) = g.handles.get_mut(path) {
-                    if *writable && !file_is_hardlinked(file) {
-                        hit = Some(Arc::clone(file));
-                    }
-                }
-                if let Some(cloned) = hit {
-                    return Ok(cloned);
-                }
-            }
-            let opened = open_file_nofollow(path, true)?;
-            let arc_file = Arc::new(opened);
-            self.insert_handle(path, Arc::clone(&arc_file), true);
-            return Ok(arc_file);
-        }
-
         let opened = open_file_nofollow(path, need_write)?;
+        if !need_write {
+            map.remember_handle(slice.file_idx, &opened);
+        }
         let arc_file = Arc::new(opened);
-        self.insert_handle(path, Arc::clone(&arc_file), need_write);
+        self.insert_handle(
+            path,
+            Arc::clone(&arc_file),
+            need_write,
+            map.incumbent.generation,
+        );
         Ok(arc_file)
     }
 
@@ -1589,6 +1607,7 @@ fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Resu
 }
 
 fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    require_exclusive(file)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -1785,6 +1804,7 @@ pub fn fallocate_file(file: &File, len: u64, mode: PreallocationMode) -> std::io
     }
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
+        require_exclusive(file)?;
         if matches!(mode, PreallocationMode::Auto) && is_cow_or_virtual_fs(file) {
             return Ok(false);
         }
@@ -2208,6 +2228,9 @@ fn ensure_no_symlink_escape_with_canon(
         }
     }
 
+    // This guard is also shared by preallocation, rename, delete, move and
+    // piece writes. Only the storage owner may operate inside a pool.
+    monarr_storage::payload::guard_legacy_path(target)?;
     Ok(())
 }
 
@@ -2454,6 +2477,7 @@ pub struct DiskIoEngine {
     write_workers: Arc<DynamicWorkerGate>,
     io_metrics: Arc<DiskIoMetrics>,
     preallocation_mode: Arc<AtomicU8>,
+    pub(crate) shared_paths: Arc<crate::path_claims::SharedPaths>,
 }
 
 impl Default for DiskIoEngine {
@@ -2545,6 +2569,7 @@ impl DiskIoEngine {
             write_workers: Arc::new(DynamicWorkerGate::new(WRITE_WORKERS, dials)),
             io_metrics: Arc::new(DiskIoMetrics::default()),
             preallocation_mode: Arc::new(AtomicU8::new(PreallocationMode::Sparse.to_u8())),
+            shared_paths: Arc::default(),
         }
     }
 
@@ -2622,10 +2647,12 @@ impl DiskIoEngine {
         file_priorities: Vec<TransferFilePriority>,
         mode: PreallocationMode,
     ) -> Result<()> {
+        let shared = Arc::clone(&self.shared_paths);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             for f in &map.files {
                 if f.is_padding
+                    || shared.contains(&f.path)
                     || file_priorities.get(f.file_idx).copied()
                         == Some(TransferFilePriority::DoNotDownload)
                 {
@@ -2638,6 +2665,12 @@ impl DiskIoEngine {
                 )?;
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
+                }
+                // Complete read-only cross seeds require no allocation or write handle.
+                if std::fs::symlink_metadata(&f.path)
+                    .is_ok_and(|m| m.is_file() && m.len() == f.length)
+                {
+                    continue;
                 }
                 let handle = open_file_nofollow(&f.path, true)?;
                 if f.length > 0 && !matches!(mode, PreallocationMode::Sparse) {
@@ -2762,6 +2795,7 @@ impl DiskIoEngine {
         }
 
         let request = CacheKey {
+            generation: map.incumbent.generation,
             info_hash,
             piece,
             begin,
@@ -2871,8 +2905,19 @@ impl DiskIoEngine {
                         )));
                     }
                 }
-                let file =
-                    pool.get_or_open_with_canon(&map.save_root, canon_root, &slice.path, false)?;
+                let file = match pool.get_or_open_with_canon(&map, canon_root, &slice, false) {
+                    Ok(file) => file,
+                    Err(err) if incumbent::enrolled(&err) => {
+                        map.read_incumbent_window(
+                            key,
+                            file_priorities.as_deref(),
+                            partfile.as_ref(),
+                            &mut out,
+                        )?;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
@@ -3086,6 +3131,7 @@ impl DiskIoEngine {
         let pool = Arc::clone(&self.pool);
         let cache = Arc::clone(&self.cache);
         let io_metrics = Arc::clone(&self.io_metrics);
+        let shared = Arc::clone(&self.shared_paths);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             let write_started = Instant::now();
@@ -3120,11 +3166,40 @@ impl DiskIoEngine {
                             ),
                         });
                     }
+                    // Preflight every range before changing even the first file.
+                    if !is_padding {
+                        let skipped = file_priorities
+                            .as_ref()
+                            .and_then(|p| p.get(slice.file_idx))
+                            == Some(&TransferFilePriority::DoNotDownload);
+                        if skipped {
+                            check_skipped_range(
+                                &map,
+                                piece,
+                                slice,
+                                &data[check_pos..check_pos + slice.len],
+                                partfile.as_ref(),
+                            )?;
+                        } else {
+                            if let Some((store, hash)) = &partfile {
+                                if store.contains_file(hash, slice.file_idx)
+                                    .map_err(|_| boundary_hold())?
+                                {
+                                    return Err(boundary_hold());
+                                }
+                            }
+                            if shared.contains(&slice.path) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    ProtectedPayload("Another torrent shares this path. Verify the existing seed before resuming."),
+                                ).into());
+                            }
+                            check_piece_destination(&slice.path)?;
+                        }
+                    }
                     check_pos += slice.len;
                 }
 
-                // Borrow the verified bytes until the single durable index update.
-                let mut skipped_slices = Vec::new();
                 let mut pos = 0usize;
                 for slice in slices {
                     let is_padding = map
@@ -3139,15 +3214,11 @@ impl DiskIoEngine {
                         .as_ref()
                         .and_then(|p| p.get(slice.file_idx).copied())
                         == Some(TransferFilePriority::DoNotDownload);
-                    if skipped {
-                        if partfile.is_some() {
-                            skipped_slices.push((piece, slice.file_idx, &data[pos..pos + slice.len]));
-                        }
-                    } else {
+                    if !skipped {
                         let file = pool.get_or_open_with_canon(
-                            &map.save_root,
+                            &map,
                             canon_root.as_deref(),
-                            &slice.path,
+                            &slice,
                             true,
                         )?;
                         #[cfg(any(test, feature = "bt-chaos-hooks"))]
@@ -3156,15 +3227,9 @@ impl DiskIoEngine {
                             &slice.path,
                         )?;
                         write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
+                        map.remember_handle(slice.file_idx, &file);
                     }
                     pos += slice.len;
-                }
-                if let Some((pf_store, pf_hash)) = &partfile {
-                    match skipped_slices.as_slice() {
-                        [] => {}
-                        &[(idx, file, bytes)] => pf_store.write_slice(pf_hash, idx, file, bytes)?,
-                        batch => pf_store.write_slices_batch(pf_hash, batch)?,
-                    }
                 }
                 // Invalidate any stale cached blocks for this `(info_hash, piece)` after writing.
                 cache.invalidate_piece(&info_hash, piece);
@@ -3181,9 +3246,8 @@ impl DiskIoEngine {
         .map_err(|e| MonarrError::Internal(format!("disk write join error: {e}")))?
     }
 
-    /// Materialize boundary slices from `PartfileStore` into newly re-enabled files (`enabled_file_ids`),
-    /// preallocating/opening them safely and returning any pieces in `have` whose on-disk data cannot
-    /// be recovered or verified so callers can clear them from `PiecePicker`.
+    /// Recheck re-enabled files in place. A legacy partfile backing the old
+    /// selection has to remain readable, so hold that change before mutation.
     #[allow(clippy::too_many_arguments)]
     pub async fn materialize_reenabled_files(
         &self,
@@ -3213,36 +3277,20 @@ impl DiskIoEngine {
             .collect();
         let pool = Arc::clone(&self.pool);
         let cache = Arc::clone(&self.cache);
-        let io_metrics = Arc::clone(&self.io_metrics);
-        let mode = self.preallocation_mode();
-
         tokio::task::spawn_blocking(move || -> Result<Vec<u32>> {
             const VERIFY_MAX_OPEN_FILES: usize = 64;
             let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             pool.evict_paths(&enabled_paths);
 
-            let mut file_handles: HashMap<usize, File> = HashMap::with_capacity(enabled_set.len());
             for &fid in &enabled_set {
-                let mf = &map.files[fid];
                 ensure_no_symlink_escape_with_canon(
                     &map.save_root,
                     canon_root.as_deref(),
-                    &mf.path,
+                    &map.files[fid].path,
                 )?;
-                if let Some(parent) = mf.path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                if partfile.contains_file(&info_hash_hex, fid)? {
+                    return Err(boundary_hold());
                 }
-                if path_is_hardlinked(&mf.path)? {
-                    let _ = break_hardlink_cow(&mf.path)?;
-                }
-                let handle = open_file_nofollow(&mf.path, true)?;
-                if mf.length > 0 && !matches!(mode, PreallocationMode::Sparse) {
-                    let current_len = handle.metadata().map(|m| m.len()).unwrap_or(0);
-                    if current_len < mf.length {
-                        let _ = fallocate_file(&handle, mf.length, mode)?;
-                    }
-                }
-                file_handles.insert(fid, handle);
             }
 
             let mut candidate_pieces = BTreeSet::new();
@@ -3278,67 +3326,25 @@ impl DiskIoEngine {
                 Vec::new()
             };
             let mut verify_buf = vec![0u8; 64 * 1024];
-            let mut touched_files: HashSet<usize> = HashSet::new();
             let mut invalidated_pieces = Vec::new();
-
             for p in candidate_pieces {
-                let Some(piece_sz) = map.piece_size(p) else {
-                    continue;
-                };
-                let slices = map.map_piece_slice(p, 0, piece_sz)?;
-                let mut overlaps_enabled = false;
-                let mut any_missing_from_partfile = false;
-                for slice in &slices {
-                    if !enabled_set.contains(&slice.file_idx) {
-                        continue;
-                    }
-                    overlaps_enabled = true;
-                    if let Some(buf) =
-                        partfile.read_slice(&info_hash_hex, p, slice.file_idx, 0, slice.len)?
-                    {
-                        let handle = file_handles.get(&slice.file_idx).ok_or_else(|| {
-                            MonarrError::Storage(format!(
-                                "missing opened handle for re-enabled file {}",
-                                slice.file_idx
-                            ))
-                        })?;
-                        let write_started = Instant::now();
-                        write_all_at_file(handle, slice.file_offset, &buf)?;
-                        io_metrics.record_write(write_started.elapsed());
-                        touched_files.insert(slice.file_idx);
-                        cache.invalidate_piece(&info_hash, p);
-                    } else {
-                        any_missing_from_partfile = true;
-                    }
-                }
-                if overlaps_enabled && any_missing_from_partfile {
-                    let verified = verify_piece_with_partfile_sync(
-                        &map,
-                        canon_root.as_deref(),
-                        p,
-                        Some(&verify_priorities),
-                        Some(&pf_pair),
-                        None,
-                        &mut open_files,
-                        VERIFY_MAX_OPEN_FILES,
-                        &mut v2_piece_buf,
-                        &mut verify_buf,
-                    )?;
-                    if !verified {
-                        invalidated_pieces.push(p);
-                        cache.invalidate_piece(&info_hash, p);
-                    }
+                cache.invalidate_piece(&info_hash, p);
+                if !verify_piece_with_partfile_sync(
+                    &map,
+                    canon_root.as_deref(),
+                    p,
+                    Some(&verify_priorities),
+                    Some(&pf_pair),
+                    None,
+                    &mut open_files,
+                    VERIFY_MAX_OPEN_FILES,
+                    &mut v2_piece_buf,
+                    &mut verify_buf,
+                    None,
+                )? {
+                    invalidated_pieces.push(p);
                 }
             }
-
-            for fid in touched_files {
-                if let Some(handle) = file_handles.get(&fid) {
-                    let started = Instant::now();
-                    handle.sync_data()?;
-                    io_metrics.record_fsync(started.elapsed());
-                }
-            }
-            drop(file_handles);
             pool.evict_paths(&enabled_paths);
             Ok(invalidated_pieces)
         })
@@ -3380,52 +3386,74 @@ impl DiskIoEngine {
         cancel: &CancellationToken,
         progress: Option<&Arc<AtomicU64>>,
     ) -> Result<Bitfield> {
-        const RECHECK_MAX_OPEN_FILES: usize = 64;
         let cancel_token = cancel.clone();
         let progress_counter = progress.cloned();
         tokio::task::spawn_blocking(move || -> Result<Bitfield> {
-            let mut bf = Bitfield::new(map.piece_count);
-            if map.piece_count == 0 || map.total_size == 0 {
-                return Ok(bf);
-            }
-            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
-            let chunk_len = if map.is_pure_v2 {
-                0
-            } else {
-                map.piece_length.min(RECHECK_CHUNK_BYTES as u64) as usize
-            };
-            let mut buf = vec![0u8; chunk_len];
-            let mut v2_piece_buf: Vec<u8> = if map.is_pure_v2 {
-                Vec::with_capacity(map.piece_length.min(16 * 1024 * 1024) as usize)
-            } else {
-                Vec::new()
-            };
-            let mut open_files: LruMap<PathBuf, Option<File>> = LruMap::new();
-            for idx in 0..map.piece_count {
-                let piece_idx = idx as u32;
-                if verify_piece_with_partfile_sync(
-                    &map,
-                    canon_root.as_deref(),
-                    piece_idx,
-                    file_priorities.as_deref(),
-                    partfile.as_ref(),
-                    Some(&cancel_token),
-                    &mut open_files,
-                    RECHECK_MAX_OPEN_FILES,
-                    &mut v2_piece_buf,
-                    &mut buf,
-                )? {
-                    bf.set(piece_idx);
-                }
-                if let Some(ref p) = progress_counter {
-                    p.store((idx + 1) as u64, Ordering::Relaxed);
-                }
-            }
-            Ok(bf)
+            verify_bitfield_sync(
+                &map,
+                file_priorities.as_deref(),
+                partfile.as_ref(),
+                Some(&cancel_token),
+                progress_counter.as_deref(),
+                None,
+            )
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("verify_bitfield join error: {e}")))?
     }
+}
+
+pub(crate) fn verify_bitfield_sync(
+    map: &PieceMap,
+    file_priorities: Option<&[TransferFilePriority]>,
+    partfile: Option<&(Arc<PartfileStore>, String)>,
+    cancel: Option<&CancellationToken>,
+    progress_counter: Option<&AtomicU64>,
+    claimed: Option<&Bitfield>,
+) -> Result<Bitfield> {
+    const RECHECK_MAX_OPEN_FILES: usize = 64;
+    let mut bf = Bitfield::new(map.piece_count);
+    if map.piece_count == 0 || map.total_size == 0 {
+        return Ok(bf);
+    }
+    let canon_root = map.canonical_save_root().map(Path::to_path_buf);
+    let chunk_len = if map.is_pure_v2 {
+        0
+    } else {
+        map.piece_length.min(RECHECK_CHUNK_BYTES as u64) as usize
+    };
+    let mut buf = vec![0u8; chunk_len];
+    let mut v2_piece_buf: Vec<u8> = if map.is_pure_v2 {
+        Vec::with_capacity(map.piece_length.min(16 * 1024 * 1024) as usize)
+    } else {
+        Vec::new()
+    };
+    let mut open_files: LruMap<PathBuf, Option<File>> = LruMap::new();
+    for idx in 0..map.piece_count {
+        let piece_idx = idx as u32;
+        if claimed.is_some_and(|bits| !bits.has(piece_idx)) {
+            continue;
+        }
+        if verify_piece_with_partfile_sync(
+            map,
+            canon_root.as_deref(),
+            piece_idx,
+            file_priorities,
+            partfile,
+            cancel,
+            &mut open_files,
+            RECHECK_MAX_OPEN_FILES,
+            &mut v2_piece_buf,
+            &mut buf,
+            None,
+        )? {
+            bf.set(piece_idx);
+        }
+        if let Some(p) = progress_counter {
+            p.store((idx + 1) as u64, Ordering::Relaxed);
+        }
+    }
+    Ok(bf)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3440,6 +3468,7 @@ fn verify_piece_with_partfile_sync(
     max_open_files: usize,
     v2_piece_buf: &mut Vec<u8>,
     buf: &mut [u8],
+    mut capture: Option<incumbent::Window<'_>>,
 ) -> Result<bool> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(MonarrError::Transfer {
@@ -3496,17 +3525,12 @@ fn verify_piece_with_partfile_sync(
                 }
             }
             if !open_files.contains_key(&slice.path) {
-                if ensure_no_symlink_escape_with_canon(&map.save_root, canon_root, &slice.path)
-                    .is_err()
-                {
-                    return Ok(false);
-                }
                 if open_files.len() >= max_open_files {
                     let _ = open_files.pop_lru();
                 }
                 open_files.insert(
                     slice.path.clone(),
-                    open_existing_nofollow(&slice.path, false).ok(),
+                    map.open_for_recheck(canon_root, &slice).ok(),
                 );
             }
             let Some(Some(f)) = open_files.get_mut(&slice.path) else {
@@ -3528,10 +3552,17 @@ fn verify_piece_with_partfile_sync(
         } else {
             compute_piece_merkle_root(&v2_piece_buf[..piece_sz], map.piece_length as usize)
         };
+        if let Some(window) = &mut capture {
+            window.collect(0, v2_piece_buf);
+        }
         return Ok(got_v2 == expected_v2);
     }
 
-    let Some(expected) = map.expected_hash(piece_idx) else {
+    let Some(expected) = map
+        .expected_hash(piece_idx)
+        .copied()
+        .or_else(|| capture.as_ref().and_then(|window| window.cold_hash))
+    else {
         return Ok(false);
     };
     let mut hasher = Sha1::new();
@@ -3556,6 +3587,9 @@ fn verify_piece_with_partfile_sync(
             }
             continue;
         }
+        let piece_offset = (map.files[slice.file_idx].start_offset + slice.file_offset)
+            .saturating_sub(piece_idx as u64 * map.piece_length)
+            as usize;
         let skipped = file_priorities.and_then(|p| p.get(slice.file_idx).copied())
             == Some(TransferFilePriority::DoNotDownload);
         if skipped {
@@ -3565,7 +3599,16 @@ fn verify_piece_with_partfile_sync(
                 {
                     // A short read must not feed a partial slice into the normal-file fallback.
                     let mut candidate = hasher.clone();
-                    if hash_file_slice(&mut candidate, &file, offset, slice.len, buf, cancel)? {
+                    if hash_file_slice(
+                        &mut candidate,
+                        &file,
+                        offset,
+                        slice.len,
+                        buf,
+                        cancel,
+                        piece_offset,
+                        capture.as_mut(),
+                    )? {
                         hasher = candidate;
                         continue;
                     }
@@ -3576,28 +3619,34 @@ fn verify_piece_with_partfile_sync(
             }
         }
         if !open_files.contains_key(&slice.path) {
-            if ensure_no_symlink_escape_with_canon(&map.save_root, canon_root, &slice.path).is_err()
-            {
-                return Ok(false);
-            }
             if open_files.len() >= max_open_files {
                 let _ = open_files.pop_lru();
             }
             open_files.insert(
                 slice.path.clone(),
-                open_existing_nofollow(&slice.path, false).ok(),
+                map.open_for_recheck(canon_root, &slice).ok(),
             );
         }
         let Some(Some(f)) = open_files.get_mut(&slice.path) else {
             return Ok(false);
         };
-        if !hash_file_slice(&mut hasher, f, slice.file_offset, slice.len, buf, cancel)? {
+        if !hash_file_slice(
+            &mut hasher,
+            f,
+            slice.file_offset,
+            slice.len,
+            buf,
+            cancel,
+            piece_offset,
+            capture.as_mut(),
+        )? {
             return Ok(false);
         }
     }
-    Ok(hasher.finalize().as_slice() == expected)
+    Ok(hasher.finalize().as_slice() == expected.as_slice())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hash_file_slice(
     hasher: &mut Sha1,
     file: &File,
@@ -3605,6 +3654,8 @@ fn hash_file_slice(
     len: usize,
     buf: &mut [u8],
     cancel: Option<&CancellationToken>,
+    piece_offset: usize,
+    mut capture: Option<&mut incumbent::Window<'_>>,
 ) -> Result<bool> {
     let mut done = 0;
     while done < len {
@@ -3619,6 +3670,9 @@ fn hash_file_slice(
             return Ok(false);
         }
         hasher.update(&buf[..chunk]);
+        if let Some(window) = &mut capture {
+            window.collect(piece_offset + done, &buf[..chunk]);
+        }
         done += chunk;
     }
     Ok(true)
@@ -3632,6 +3686,10 @@ mod tests {
     use tempfile::tempdir;
 
     fn make_multifile_metainfo(file1: &[u8], file2: &[u8], piece_len: usize) -> TorrentMetainfo {
+        TorrentMetainfo::from_bytes(&multifile_bytes(file1, file2, piece_len)).unwrap()
+    }
+
+    fn multifile_bytes(file1: &[u8], file2: &[u8], piece_len: usize) -> Vec<u8> {
         let mut combined = Vec::with_capacity(file1.len() + file2.len());
         combined.extend_from_slice(file1);
         combined.extend_from_slice(file2);
@@ -3679,7 +3737,7 @@ mod tests {
             BencodeValue::Bytes(b"https://tracker.test/announce".to_vec()),
         );
         root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-        TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap()
+        BencodeValue::Dict(root).encode()
     }
 
     #[test]
@@ -3741,6 +3799,76 @@ mod tests {
             std::fs::read(dir.path().join("Test.Release/extras/sub.srt")).unwrap(),
             file2
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn incumbent_seed_reopens_verified_pieces_after_pool_enrollment() {
+        let dir = tempdir().unwrap();
+        let a = vec![b'a'; 20_000];
+        let b = vec![b'b'; 15_000];
+        let meta = make_multifile_metainfo(&a, &b, 16_384);
+        let hash = meta.info_hash_v1;
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        for (f, data) in map.files.iter().zip([&a, &b]) {
+            std::fs::create_dir_all(f.path.parent().unwrap()).unwrap();
+            std::fs::write(&f.path, data).unwrap();
+        }
+        let disk = DiskIoEngine::new(64 * 1024);
+        let paths: Vec<_> = map.files.iter().map(|f| f.path.clone()).collect();
+        assert!(disk
+            .verify_bitfield(Arc::clone(&map))
+            .await
+            .unwrap()
+            .is_complete());
+        let read = |map| disk.read_block(hash, map, 1, 3590, 100);
+        let before = read(Arc::clone(&map)).await.unwrap();
+        assert_eq!(&before[..26], &[b'a'; 26]);
+        assert_eq!(&before[26..], &[b'b'; 74]);
+        std::fs::write(dir.path().join(".monarr-storage-pool"), [b'a'; 64]).unwrap();
+        std::fs::hard_link(&paths[0], dir.path().join("library.mkv")).unwrap();
+        // A separate map cannot inherit either the warm block or the old descriptor.
+        let fresh = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        assert!(read(Arc::clone(&fresh)).await.is_err());
+        assert!(disk.read_block(hash, fresh, 0, 0, 20).await.is_err());
+        disk.invalidate_torrent(&hash, &paths);
+        assert_eq!(read(Arc::clone(&map)).await.unwrap(), before);
+        assert!(disk
+            .verify_bitfield(Arc::clone(&map))
+            .await
+            .unwrap()
+            .is_complete());
+        assert!(disk
+            .write_verified_piece(hash, Arc::clone(&map), 2, b[12_768..].to_vec())
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b);
+        disk.invalidate_torrent(&hash, &paths);
+        let resume = tempdir().unwrap();
+        let path = resume.path().join("meta.torrent");
+        map.remember_metainfo(path.clone());
+        let compact = Arc::new(map.without_pieces_v1());
+        std::fs::write(&path, multifile_bytes(&b, &a, 16_384)).unwrap();
+        assert!(read(Arc::clone(&compact)).await.is_err());
+        std::fs::write(&path, multifile_bytes(&a, &b, 16_384)).unwrap();
+        assert_eq!(read(compact).await.unwrap(), before);
+        disk.invalidate_torrent(&hash, &paths);
+        let moved = dir.path().join("previous");
+        std::fs::rename(&paths[1], &moved).unwrap();
+        assert!(read(Arc::clone(&map)).await.is_err());
+        std::fs::write(&paths[1], vec![b'x'; b.len()]).unwrap();
+        assert!(read(Arc::clone(&map)).await.is_err());
+        std::fs::remove_file(&paths[1]).unwrap();
+        std::fs::rename(moved, &paths[1]).unwrap();
+        assert_eq!(read(Arc::clone(&map)).await.unwrap(), before);
+        disk.invalidate_torrent(&hash, &paths);
+        // Change a byte *outside* the request while restoring metadata.
+        use std::os::unix::fs::FileExt;
+        let f = OpenOptions::new().write(true).open(&paths[1]).unwrap();
+        let mtime = f.metadata().unwrap().modified().unwrap();
+        f.write_all_at(b"x", 2048).unwrap();
+        f.set_modified(mtime).unwrap();
+        assert!(read(map).await.is_err());
     }
 
     #[tokio::test]
@@ -4455,7 +4583,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn hardlink_cow_protects_sibling_inode_and_bytes_on_write() {
+    async fn hardlink_writes_refused_preserving_cross_seeds() {
         use std::os::unix::fs::MetadataExt;
 
         let dir = tempdir().unwrap();
@@ -4485,71 +4613,77 @@ mod tests {
         assert_eq!(std::fs::metadata(&torrent_file).unwrap().nlink(), 2);
         assert_eq!(std::fs::metadata(&library_link).unwrap().nlink(), 2);
 
-        // Case 1 (hot cached writable FD in FileHandlePool): writing a different verified piece
-        // to the same path MUST detect nlink > 1, break the hardlink via CoW, and leave sibling untouched.
         let meta_updated = make_multifile_metainfo(&updated_file1, &file2, piece_len);
         let map_updated = Arc::new(PieceMap::from_metainfo(&meta_updated, dir.path()));
-        disk.write_verified_piece(
-            meta_updated.info_hash_v1,
-            Arc::clone(&map_updated),
-            0,
-            updated_file1.clone(),
-        )
-        .await
-        .unwrap();
-
-        let after_lib_meta = std::fs::metadata(&library_link).unwrap();
-        let after_tor_meta = std::fs::metadata(&torrent_file).unwrap();
-        assert_eq!(
-            after_lib_meta.ino(),
-            orig_ino,
-            "sibling inode must not change"
-        );
-        assert_eq!(after_lib_meta.nlink(), 1, "sibling link count drops to 1");
-        assert_eq!(after_tor_meta.nlink(), 1, "torrent file is now unshared");
-        assert_ne!(
-            after_tor_meta.ino(),
-            orig_ino,
-            "torrent file must occupy a fresh CoW inode"
-        );
-        assert_eq!(
-            std::fs::read(&library_link).unwrap(),
-            original_file1,
-            "sibling cross-seed/library bytes must remain untouched"
-        );
-        assert_eq!(
-            std::fs::read(&torrent_file).unwrap(),
-            updated_file1,
-            "torrent path must hold the new verified bytes"
-        );
-
-        // Case 2 (cold FileHandlePool): re-link and write via a fresh DiskIoEngine.
-        let library_link2 = dir.path().join("library_disc1_cold.mkv");
-        std::fs::hard_link(&torrent_file, &library_link2).unwrap();
-        let cold_orig_ino = std::fs::metadata(&library_link2).unwrap().ino();
-        assert_eq!(std::fs::metadata(&torrent_file).unwrap().nlink(), 2);
-
         let cold_disk = DiskIoEngine::new(64 * 1024);
-        cold_disk
-            .write_verified_piece(
-                meta_orig.info_hash_v1,
-                Arc::clone(&map_orig),
-                0,
-                original_file1.clone(),
-            )
-            .await
-            .unwrap();
-
+        for io in [&disk, &cold_disk] {
+            let error = io
+                .write_verified_piece(
+                    meta_updated.info_hash_v1,
+                    map_updated.clone(),
+                    0,
+                    updated_file1.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert!(is_protected_payload_error(&error), "{error}");
+            assert_eq!(classify_disk_fault(&error), DiskFaultKind::Denied);
+            let block = io
+                .read_block(
+                    meta_orig.info_hash_v1,
+                    map_orig.clone(),
+                    0,
+                    0,
+                    piece_len as u32,
+                )
+                .await
+                .unwrap();
+            assert_eq!(block.as_ref(), original_file1.as_slice());
+            for path in [&torrent_file, &library_link] {
+                let stat = std::fs::metadata(path).unwrap();
+                assert_eq!((stat.ino(), stat.nlink()), (orig_ino, 2));
+                assert_eq!(std::fs::read(path).unwrap(), original_file1);
+            }
+        }
+        let fd = OpenOptions::new().write(true).open(&torrent_file).unwrap();
         assert_eq!(
-            std::fs::metadata(&library_link2).unwrap().ino(),
-            cold_orig_ino
+            write_all_at_file(&fd, 0, &updated_file1)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
         );
-        assert_eq!(std::fs::read(&library_link2).unwrap(), updated_file1);
+        assert!(open_file_nofollow(&torrent_file, true).is_err());
         assert_eq!(std::fs::read(&torrent_file).unwrap(), original_file1);
-        assert_ne!(
-            std::fs::metadata(&torrent_file).unwrap().ino(),
-            cold_orig_ino
+        assert_eq!(
+            std::fs::read_dir(torrent_file.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_late_slice_blocks_earlier_writes_and_allocation() {
+        let dir = tempdir().unwrap();
+        let data = vec![15; 16_384];
+        let meta = make_multifile_metainfo(&data[..8192], &data[8192..], 16_384);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let first = &map.files[0].path;
+        let last = &map.files[1].path;
+        std::fs::create_dir_all(last.parent().unwrap()).unwrap();
+        std::fs::write(first, b"first").unwrap();
+        std::fs::write(last, b"last").unwrap();
+        std::fs::hard_link(last, dir.path().join("sibling")).unwrap();
+        let disk = DiskIoEngine::new(0);
+        let error = disk
+            .write_verified_piece(meta.info_hash_v1, map.clone(), 0, data)
+            .await
+            .unwrap_err();
+        assert!(is_protected_payload_error(&error));
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert!(disk.preallocate_files(map.clone()).await.is_err());
+        assert_eq!(std::fs::read(last).unwrap(), b"last");
     }
 
     #[cfg(unix)]
@@ -4584,6 +4718,7 @@ mod tests {
             ih[0] = (i & 0x0F) as u8;
             cache.insert(
                 CacheKey {
+                    generation: 1,
                     info_hash: ih,
                     piece: i,
                     begin: 0,
@@ -4601,6 +4736,7 @@ mod tests {
             ih[0] = (i & 0x0F) as u8;
             cache.insert(
                 CacheKey {
+                    generation: 1,
                     info_hash: ih,
                     piece: i,
                     begin: 0,
@@ -4765,6 +4901,7 @@ mod tests {
         let map = PieceMap {
             save_root: PathBuf::from("/dl"),
             canonical_save_root: Arc::new(OnceLock::new()),
+            incumbent: Arc::new(incumbent::Incumbent::new([0; 20])),
             files,
             total_size: cursor,
             piece_length: 16_384,
@@ -5053,7 +5190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipped_slices_share_a_durable_piece_commit_and_support_partial_uploads() {
+    async fn new_spill_is_denied_and_legacy_skipped_slices_stay_seedable() {
         let dir = tempdir().unwrap();
         let bytes: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
         // Piece 1 includes the tail of a skipped file, one wanted file, and
@@ -5075,6 +5212,29 @@ mod tests {
         ];
         let resume = dir.path().join("resume");
         let store = Arc::new(PartfileStore::new(resume.clone()));
+        let refusal = disk
+            .write_verified_piece_with_partfile(
+                meta.info_hash_v1,
+                map.clone(),
+                1,
+                bytes[16_384..].to_vec(),
+                None,
+                None,
+                Some(priorities.clone()),
+                Some((store.clone(), meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap_err();
+        assert!(is_protected_payload_error(&refusal));
+        assert!(map.files.iter().all(|f| !f.path.exists()));
+        assert!(!resume.exists());
+        // Emulate an intact partfile created before the upgrade.
+        store
+            .write_slices_batch(
+                &meta.info_hash_v1_hex,
+                &[(1, 0, &bytes[16_384..20_480]), (1, 2, &bytes[24_576..])],
+            )
+            .unwrap();
         disk.write_verified_piece_with_partfile(
             meta.info_hash_v1,
             map.clone(),
@@ -5134,6 +5294,8 @@ mod tests {
         p0.extend_from_slice(&file1);
         p0.extend_from_slice(&file2[..6_384]);
 
+        pf.write_slice(&meta.info_hash_v1_hex, 0, 1, &file2[..6_384])
+            .unwrap();
         disk.write_verified_piece_with_partfile(
             meta.info_hash_v1,
             Arc::clone(&map),
@@ -5187,6 +5349,7 @@ mod tests {
 
         // When partfile returns None (e.g. file2 already held valid bytes on disk before being skipped),
         // read_block_with_partfile falls back cleanly to reading slice.path.
+        pf.delete_torrent(&meta.info_hash_v1_hex);
         std::fs::write(&f2_path, &file2).unwrap();
         let pf_empty = Arc::new(PartfileStore::new(dir.path().join("resume_empty")));
         let fresh_disk = DiskIoEngine::new(256 * 1024);
@@ -5206,7 +5369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn materialize_reenabled_files_restores_partfile_and_invalidates_unrecoverable_holes() {
+    async fn reenable_verifies_existing_files_and_invalidates_unrecoverable_holes() {
         let dir = tempdir().unwrap();
         let file1 = vec![0x31u8; 10_000];
         let file2 = vec![0x7Au8; 22_768];
@@ -5224,6 +5387,9 @@ mod tests {
         p0.extend_from_slice(&file1);
         p0.extend_from_slice(&file2[..6_384]);
 
+        let f2_path = map.files[1].path.clone();
+        std::fs::create_dir_all(f2_path.parent().unwrap()).unwrap();
+        std::fs::write(&f2_path, &file2[..6_384]).unwrap();
         disk.write_verified_piece_with_partfile(
             meta.info_hash_v1,
             Arc::clone(&map),
@@ -5237,18 +5403,10 @@ mod tests {
         .await
         .unwrap();
 
-        // Preallocate zero-filled file2 and populate stale block cache before re-enabling.
-        let f2_path = dir.path().join("Test.Release/extras/sub.srt");
-        std::fs::create_dir_all(f2_path.parent().unwrap()).unwrap();
-        std::fs::write(&f2_path, vec![0u8; file2.len()]).unwrap();
-        let _ = disk
-            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
-            .await
-            .unwrap();
-
+        assert!(!pf.has_slice(&meta.info_hash_v1_hex, 0, 1));
         let normal_prios = vec![TransferFilePriority::Normal, TransferFilePriority::Normal];
 
-        // 1. Piece 0 is recovered from PartfileStore; stale cache is invalidated; 0 pieces invalidated.
+        // Piece 0 remains available from its original file.
         let mut have_p0 = Bitfield::new(2);
         have_p0.set(0);
         let inv0 = disk

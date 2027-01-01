@@ -10,12 +10,11 @@
 //!     (`%2e`, double-encoding, `\\`, `@`, control/whitespace, non-ASCII) with
 //!     `decision = "blocked_exclusive_source"`.
 //!   - Block executable/script/archive extensions and failed `monarr-probe` integrity.
-//! - Step B (O(1) BEP-52 `pieces_root` dedup -> zero-download CoW cross-seed):
+//! - Step B (O(1) BEP-52 `pieces_root` dedup -> zero-download cross-seed):
 //!   - Computes SHA-256 `pieces_root` via `monarr_metainfo::merkle`.
 //!   - Matches active (non-quarantined, non-tombstoned) `catalog_release_files` rows.
 //!   - Hardlinks into `swarm-data/seeds/` with `O_NOFOLLOW` symlink/traversal refusal;
-//!     any mutable write calls [`break_hardlink_cow_nofollow`] first so external library
-//!     inodes remain bit-for-bit intact.
+//!     a shared inode is immutable and cross-device publication is held.
 //! - Step C (fresh BEP-52 Hybrid auto-publish + blast-radius brake):
 //!   - Rolling 1h cap hard-clamped to `<= 10` auto-publishes per 3600s.
 //!   - Circuit-breaker persisted in `swarm_member_state.auto_ingest_paused_reason` —
@@ -718,6 +717,7 @@ pub async fn preview_ingest_batch_with_db(
     now: DateTime<Utc>,
     candidates: &[IngestCandidate],
 ) -> Result<Vec<IngestPreviewItem>> {
+    require_legacy_profile(swarm_db).await?;
     let persisted_pause = query_circuit_breaker_reason(swarm_db, member_id).await?;
     let active_flag_reason = query_active_auto_publish_flag_reason(swarm_db).await?;
     let pause_reason = policy
@@ -813,7 +813,7 @@ fn preview_one(
             catalog_item_id: cand.catalog_item_id.clone(),
             disposition: IngestDisposition::CrossSeed,
             decision: IngestDisposition::CrossSeed.as_str().to_string(),
-            reason: "exact active BEP-52 pieces_root match; zero-download CoW cross-seed".into(),
+            reason: "exact active BEP-52 pieces_root match for hard-linked cross-seeding".into(),
             matched_info_hash: Some(info_hash),
         };
     }
@@ -868,7 +868,7 @@ fn open_file_nofollow_rw(path: &Path, write: bool) -> Result<File> {
     OpenOptions::new()
         .read(true)
         .write(write)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)
         .map_err(|e| {
             MonarrError::Policy(format!(
@@ -906,55 +906,27 @@ fn sync_dir_best_effort(dir: &Path) {
 #[cfg(not(unix))]
 fn sync_dir_best_effort(_dir: &Path) {}
 
-/// Detach the seed from any hardlinked library inode, with no path re-resolution
-/// between the copy, the atomic replacement and the subsequent write.
+/// Refuse to detach a hardlinked seed. Replacing it, even by a private
+/// temporary copy, would split one payload across two physical files.
 #[cfg(unix)]
-fn detached_seed_at(dir: &File, name: &std::ffi::OsStr) -> Result<(File, bool)> {
-    use crate::backend::open_seed_at;
-    use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+fn private_seed_at(dir: &File, name: &std::ffi::OsStr) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
-
-    let mut source = open_seed_at(dir, name, false)?;
-    let meta = source.metadata()?;
-    if meta.nlink() == 1 {
-        let file = open_seed_at(dir, name, true)?;
-        let writable = file.metadata()?;
-        if writable.nlink() != 1 || writable.dev() != meta.dev() || writable.ino() != meta.ino() {
-            return Err(MonarrError::Policy(
-                "seed changed while opening for write".into(),
-            ));
-        }
-        return Ok((file, false));
+    let file = crate::backend::open_seed_at(dir, name, true)?;
+    file.try_lock()
+        .map_err(|_| MonarrError::Policy("seed is in use".into()))?;
+    if file.metadata()?.nlink() != 1 {
+        return Err(MonarrError::Policy(
+            "shared seed is read-only; repair requires the storage owner".into(),
+        ));
     }
-    let tmp = format!(".monarr-cow-{}.tmp", Uuid::new_v4());
-    let mut dst = File::from(
-        openat(
-            dir,
-            tmp.as_str(),
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(std::io::Error::from)?,
-    );
-    let mut copy = || -> std::io::Result<()> {
-        if std::io::copy(&mut source, &mut dst)? != meta.len() {
-            return Err(std::io::Error::other("seed length changed while copying"));
-        }
-        dst.sync_data()?;
-        renameat(dir, tmp.as_str(), dir, name)?;
-        Ok(())
-    };
-    if let Err(e) = copy() {
-        let _ = unlinkat(dir, tmp.as_str(), AtFlags::empty());
-        return Err(e.into());
-    }
-    let _ = dir.sync_all();
-    Ok((dst, true))
+    Ok(file)
 }
 
-/// Ensure a seed has private storage before any piece is changed.
+/// Compatibility probe for callers of the old copy-on-write API. A private
+/// seed needs no detachment. Shared files are always held for review.
 #[cfg(unix)]
 pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
+    monarr_storage::payload::guard_legacy_path(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -963,8 +935,8 @@ pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
         .file_name()
         .ok_or_else(|| MonarrError::Policy("seed path requires filename".into()))?;
     let (dir, name) = crate::backend::seed_parent(parent, Path::new(leaf))?;
-    match detached_seed_at(&dir, name) {
-        Ok((_, broke)) => Ok(broke),
+    match private_seed_at(&dir, name) {
+        Ok(_) => Ok(false),
         Err(MonarrError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -972,15 +944,10 @@ pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
 
 #[cfg(not(unix))]
 pub fn break_hardlink_cow_nofollow(path: &Path) -> Result<bool> {
-    let mut source = open_file_nofollow_rw(path, false)?;
-    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-    let mut dst = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-    std::io::copy(&mut source, &mut dst)?;
-    dst.sync_data()?;
-    drop(dst);
-    drop(source);
-    fs::rename(tmp, path)?;
-    Ok(true)
+    monarr_storage::payload::guard_legacy_path(path)?;
+    Err(MonarrError::Policy(
+        "cannot prove exclusive seed ownership on this platform".into(),
+    ))
 }
 
 pub(crate) fn validate_safe_seed_rel_path(rel_path: &Path) -> Result<()> {
@@ -1042,19 +1009,20 @@ pub(crate) fn verify_seed_ancestors_no_symlink(
     Ok(cur)
 }
 
-/// Safely rewrite bytes inside `seeds_dir/rel_path` after calling
-/// [`break_hardlink_cow_nofollow`] so a corrupt-piece rewrite on a cross-seed copy
-/// mutates `0` bytes on any original hardlinked library inode.
+/// Rewrite only an exclusively held, single-link seed. No copy is created.
+/// The compatibility return value is always false on success.
 pub fn rewrite_seed_piece_cow(
     seeds_dir: &Path,
     rel_path: &Path,
     offset: u64,
     data: &[u8],
 ) -> Result<bool> {
+    validate_safe_seed_rel_path(rel_path)?;
+    monarr_storage::payload::guard_legacy_path(seeds_dir.join(rel_path))?;
     #[cfg(unix)]
     let (mut f, broke) = {
         let (dir, name) = crate::backend::seed_parent(seeds_dir, rel_path)?;
-        detached_seed_at(&dir, name)?
+        (private_seed_at(&dir, name)?, false)
     };
     #[cfg(not(unix))]
     let (mut f, broke) = {
@@ -1251,7 +1219,7 @@ fn ensure_subdir_no_symlink(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn hardlink_or_copy_into_seeds(
+fn hardlink_into_seeds(
     seeds_dir: &Path,
     info_hash_v1: &str,
     src_path: &Path,
@@ -1263,13 +1231,25 @@ fn hardlink_or_copy_into_seeds(
             "invalid info_hash_v1 for seed folder".into(),
         ));
     }
+    validate_safe_seed_rel_path(rel_dest)?;
+    monarr_storage::payload::guard_legacy_path(src_path)?;
+    monarr_storage::payload::guard_legacy_path(seeds_dir.join(&hash_low).join(rel_dest))?;
     let release_dir = ensure_subdir_no_symlink(seeds_dir, &hash_low)?;
-    link_or_copy(release_dir, src_path, rel_dest)
+    link_seed(release_dir, src_path, rel_dest)
 }
 
-fn link_or_copy(release_dir: PathBuf, src_path: &Path, rel_dest: &Path) -> Result<PathBuf> {
+fn link_seed(release_dir: PathBuf, src_path: &Path, rel_dest: &Path) -> Result<PathBuf> {
     validate_safe_seed_rel_path(rel_dest)?;
-    let _src_fd = open_file_nofollow_rw(src_path, false)?;
+    monarr_storage::payload::guard_legacy_path(src_path)?;
+    monarr_storage::payload::guard_legacy_path(release_dir.join(rel_dest))?;
+    let source = open_file_nofollow_rw(src_path, false)?;
+    source
+        .try_lock_shared()
+        .map_err(|_| MonarrError::Policy("seed is being repaired".into()))?;
+    let src = source.metadata()?;
+    if !src.is_file() {
+        return Err(MonarrError::Policy("expected regular seed file".into()));
+    }
     let mut cur = release_dir;
     let comps: Vec<_> = rel_dest.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
@@ -1291,46 +1271,33 @@ fn link_or_copy(release_dir: PathBuf, src_path: &Path, rel_dest: &Path) -> Resul
         }
     }
 
-    if let Ok(existing) = fs::symlink_metadata(&cur) {
-        if existing.file_type().is_symlink() || !existing.is_file() {
-            return Err(MonarrError::Policy(format!(
-                "refusing existing symlink or non-regular seed destination '{}'",
-                cur.display()
-            )));
-        }
-        return Ok(cur);
-    }
-
+    // Never open a destination for writing. The only valid retry is an
+    // existing name for this exact input inode, even if other bytes match.
     match fs::hard_link(src_path, &cur) {
         Ok(()) => {
             if let Some(parent) = cur.parent() {
                 sync_dir_best_effort(parent);
             }
-            Ok(cur)
         }
-        Err(_) => {
-            // Fallback copy with O_NOFOLLOW + create_new when cross-device hardlink is unavailable.
-            let mut src = open_file_nofollow_rw(src_path, false)?;
-            #[cfg(unix)]
-            let mut dst = {
-                use std::os::unix::fs::OpenOptionsExt;
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                    .open(&cur)?
-            };
-            #[cfg(not(unix))]
-            let mut dst = OpenOptions::new().create_new(true).write(true).open(&cur)?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_data()?;
-            if let Some(parent) = cur.parent() {
-                sync_dir_best_effort(parent);
-            }
-            Ok(cur)
+        #[cfg(unix)]
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(MonarrError::Storage(format!(
+                "A hard link on the same filesystem is required for Mycelium seeding: {e}"
+            )))
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dest = fs::symlink_metadata(&cur)?;
+        if !dest.is_file() || dest.dev() != src.dev() || dest.ino() != src.ino() {
+            return Err(MonarrError::Policy(
+                "seed destination is a different file".into(),
+            ));
+        }
+    }
+    Ok(cur)
 }
 
 pub(crate) fn persist_swarm_torrent_0600(
@@ -1373,6 +1340,55 @@ pub(crate) fn persist_swarm_torrent_0600(
     })?;
     sync_dir_best_effort(torrents_dir);
     Ok(dest)
+}
+
+/// A different torrent can name the same file. Check the profile before
+/// creating even the temporary season directory or publishing a fresh hash.
+pub(crate) async fn require_legacy_profile(db: &SwarmDb) -> Result<()> {
+    db.call_conn(|conn| check_legacy_profile(conn)).await
+}
+
+fn check_legacy_profile(conn: &rusqlite::Connection) -> Result<()> {
+    let managed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM swarm_broker_profile)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    if managed {
+        return Err(MonarrError::Policy(
+            "Managed Mycelium profile requires the storage owner".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The module serializes this check and legacy staging with broker admission.
+/// A damaged or empty broker receipt still reserves the release for its owner.
+/// Removing the staged job leaves that reservation and the broker payload intact.
+pub(crate) async fn require_legacy_seed(db: &SwarmDb, v1: &str, v2: &str) -> Result<()> {
+    let hashes = [v1.to_ascii_lowercase(), v2.to_ascii_lowercase()];
+    db.call_conn(move |conn| {
+        check_legacy_profile(conn)?;
+        let managed: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM swarm_broker_seed_reservations
+                               WHERE info_hash_v1=?1 OR info_hash_v2=?2)
+                     OR EXISTS(SELECT 1 FROM swarm_staged_torrents
+                               WHERE (info_hash_v1=?1 OR info_hash_v2=?2) AND broker_seed IS NOT NULL)",
+                hashes,
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if managed {
+            return Err(MonarrError::Policy(
+                "Managed Mycelium seed requires the storage owner".into(),
+            ));
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn lookup_active_release_by_pieces_root(
@@ -1765,7 +1781,6 @@ impl SwarmIngestService {
         member_id: String,
     ) -> Result<Self> {
         let short = validate_swarm_id_short(&swarm_id_short)?;
-        paths.ensure_dirs_0700()?;
         let bt_cfg = strict_swarm_bt_config(&paths, cfg);
         Ok(Self {
             paths,
@@ -1821,6 +1836,8 @@ impl SwarmIngestService {
         next_log_seq: u64,
         now: DateTime<Utc>,
     ) -> Result<IngestOutcome> {
+        require_legacy_profile(&self.swarm_db).await?;
+        self.paths.ensure_dirs_0700()?;
         // Step A: hard immutable guardrails (always enforced even if policy is permissive).
         if let Some((disp, reason)) = check_step_a_guardrails(candidate, true) {
             record_ingest_decision(
@@ -1940,7 +1957,7 @@ impl SwarmIngestService {
             }
         }
 
-        // Step B: O(1) BEP-52 pieces_root dedup -> zero-download CoW cross-seed.
+        // Step B: use the BEP-52 pieces_root index to find a hard-link candidate.
         if release_files.len() == 1 {
             let (pieces_root_hex, actual_len) =
                 compute_file_pieces_root_hex(&release_files[0], candidate.piece_length)?;
@@ -1967,17 +1984,27 @@ impl SwarmIngestService {
                 }
                 // The remote release can use a different filename than the library.
                 let lookup = matched_hash.clone();
-                let fname:String=self.catalog_db.call_conn(move |c|c.query_row(
-                    "SELECT f.rel_path FROM catalog_release_files f JOIN catalog_releases r USING(info_hash_v1)
-                     WHERE f.info_hash_v1=?1 AND r.quarantined_state='active' AND r.file_count=1",
-                    [lookup], |r|r.get(0)).map_err(|e|MonarrError::Database(e.to_string()))).await?;
-                let seed_dest = hardlink_or_copy_into_seeds(
+                let (fname, v2): (String, String) = self
+                    .catalog_db
+                    .call_conn(move |c| {
+                        c.query_row(
+                            "SELECT f.rel_path, r.info_hash_v2 FROM catalog_release_files f
+                             JOIN catalog_releases r USING(info_hash_v1)
+                             WHERE f.info_hash_v1=?1 AND r.quarantined_state='active' AND r.file_count=1",
+                            [lookup],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                require_legacy_seed(&self.swarm_db, &matched_hash, &v2).await?;
+                let seed_dest = hardlink_into_seeds(
                     &self.paths.seeds_dir(),
                     &matched_hash,
                     &release_files[0],
                     Path::new(&fname),
                 )?;
-                let reason = format!("zero-download CoW cross-seed matched {matched_hash}");
+                let reason = format!("hard-linked cross-seed matched {matched_hash}");
                 record_ingest_decision(
                     &self.swarm_db,
                     candidate,
@@ -2127,6 +2154,7 @@ impl SwarmIngestService {
             next_log_seq,
             now,
         )?;
+        require_legacy_seed(&self.swarm_db, &payload.info_hash_v1, &payload.info_hash_v2).await?;
         let manifest = ReleaseManifest::sign(signing_key, &self.swarm_id_hex, payload)?;
         let info_hash_v1 = manifest.payload().info_hash_v1.clone();
         let primary_root = manifest
@@ -2151,7 +2179,7 @@ impl SwarmIngestService {
         let (seed_paths, torrent_path) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut seed_paths = Vec::with_capacity(files_for_seed.len());
             if let Some(fname) = single_rel {
-                seed_paths.push(hardlink_or_copy_into_seeds(
+                seed_paths.push(hardlink_into_seeds(
                     &seeds_dir,
                     &ih_seed,
                     &lib_path,
@@ -2162,7 +2190,7 @@ impl SwarmIngestService {
                     let rel = f
                         .strip_prefix(&lib_path)
                         .map_err(|e| MonarrError::Storage(e.to_string()))?;
-                    seed_paths.push(hardlink_or_copy_into_seeds(&seeds_dir, &ih_seed, f, rel)?);
+                    seed_paths.push(hardlink_into_seeds(&seeds_dir, &ih_seed, f, rel)?);
                 }
             }
             let torrent_path =
@@ -2225,6 +2253,59 @@ mod tests {
     use crate::db::{CatalogFileInput, CatalogReleaseInput};
     use monarr_metainfo::metainfo::TorrentVersion;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_ingest_never_substitutes_a_copy_for_a_link() {
+        use std::os::unix::fs::MetadataExt;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().to_path_buf();
+        let seed = dir.join("seed");
+        let name = Path::new("alias");
+        fs::write(&seed, b"private").unwrap();
+        assert!(!rewrite_seed_piece_cow(&dir, Path::new("seed"), 1, b"R").unwrap());
+        assert_eq!(fs::read(&seed).unwrap(), b"pRivate");
+        let alias = link_seed(dir.clone(), &seed, name).unwrap();
+        assert_eq!(link_seed(dir.clone(), &seed, name).unwrap(), alias);
+        assert!(rewrite_seed_piece_cow(&dir, name, 1, b"X").is_err());
+        assert_eq!(
+            fs::metadata(&alias).unwrap().ino(),
+            fs::metadata(&seed).unwrap().ino()
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::write(dir.join("incumbent"), b"keep me").unwrap();
+        assert!(link_seed(dir.clone(), &seed, Path::new("incumbent")).is_err());
+        assert_eq!(fs::read(dir.join("incumbent")).unwrap(), b"keep me");
+        // A filesystem can reject the link even if it is writable.
+        #[cfg(target_os = "linux")]
+        if let Ok(other) = tempfile::tempdir_in("/dev/shm") {
+            if other.path().metadata().unwrap().dev() != dir.metadata().unwrap().dev() {
+                assert!(link_seed(other.path().to_owned(), &seed, name).is_err());
+                assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn enrolled_seed_cannot_be_staged_or_rewritten_by_legacy_ingest() {
+        let pool = TempDir::new().unwrap();
+        let other = TempDir::new().unwrap();
+        let seed = pool.path().join("episode.mkv");
+        fs::write(&seed, b"still serving").unwrap();
+        fs::hard_link(&seed, pool.path().join("alias")).unwrap();
+        fs::write(pool.path().join(".monarr-storage-pool"), b"reserved").unwrap();
+        assert!(break_hardlink_cow_nofollow(&seed).is_err());
+        assert!(rewrite_seed_piece_cow(pool.path(), Path::new("alias"), 0, b"X").is_err());
+        assert!(hardlink_into_seeds(
+            other.path(),
+            &"a".repeat(40),
+            &seed,
+            Path::new("mirror.mkv")
+        )
+        .is_err());
+        assert_eq!(fs::read(seed).unwrap(), b"still serving");
+        assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+    }
 
     fn test_swarm_id_hex() -> String {
         hex::encode([0x42u8; 32])
@@ -2493,23 +2574,14 @@ mod tests {
         assert_eq!(fs::read_dir(svc.paths().seeds_dir()).unwrap().count(), 0);
     }
 
-    #[tokio::test]
-    async fn exact_pieces_root_cross_seeds_zero_download_and_cow_protects_library_inode() {
-        let tmp = TempDir::new().unwrap();
-        let svc = make_service(&tmp);
-        let lib_dir = tmp.path().join("library");
-        fs::create_dir_all(&lib_dir).unwrap();
-        let src_file = lib_dir.join("Movie.2026.mkv");
-        let original_bytes = vec![0x5Au8; 40_000];
-        fs::write(&src_file, &original_bytes).unwrap();
-        let original_sha = sha256_file_hex(&src_file);
-
-        let (root_hex, len) = compute_file_pieces_root_hex(&src_file, Some(16_384)).unwrap();
+    async fn cross_seed_match(svc: &SwarmIngestService, src_file: &Path) -> (String, String, u64) {
+        let (root_hex, len) = compute_file_pieces_root_hex(src_file, Some(16_384)).unwrap();
         let match_hash = hex::encode([0xAAu8; 20]);
+        let v2 = hex::encode([0xBBu8; 32]);
         svc.catalog_db
             .upsert_release(CatalogReleaseInput {
                 info_hash_v1: match_hash.clone(),
-                info_hash_v2: hex::encode([0xBBu8; 32]),
+                info_hash_v2: v2.clone(),
                 raw_info_sha256: hex::encode([0xCCu8; 32]),
                 log_seq: 1,
                 title: "Movie 2026".into(),
@@ -2546,6 +2618,121 @@ mod tests {
             })
             .await
             .unwrap();
+        (match_hash, v2, len)
+    }
+
+    #[tokio::test]
+    async fn reserved_broker_profile_blocks_unrelated_ingest_before_creating_seed_paths() {
+        let tmp = TempDir::new().unwrap();
+        let svc = make_service(&tmp);
+        svc.swarm_db.reserve_broker_profile().await.unwrap();
+        // A broker profile can be reserved before any torrent is staged.
+        fs::remove_dir(svc.paths().seeds_dir()).unwrap();
+        let src = tmp.path().join("unrelated.mkv");
+        fs::write(&src, vec![0x5a; 40_000]).unwrap();
+        let cand = base_candidate("unrelated", src, 40_000);
+        let key = SwarmSigningKey::generate().unwrap();
+        let policy = permissive_policy();
+        assert!(
+            require_legacy_seed(&svc.swarm_db, &"11".repeat(20), &"22".repeat(32))
+                .await
+                .is_err()
+        );
+        assert!(preview_ingest_batch_with_db(
+            &policy,
+            &svc.swarm_db,
+            &svc.catalog_db,
+            &svc.member_id,
+            Utc::now(),
+            std::slice::from_ref(&cand)
+        )
+        .await
+        .is_err());
+        let result = svc
+            .ingest_candidate(&policy, &cand, &key, 1, Utc::now())
+            .await;
+        assert!(matches!(result, Err(MonarrError::Policy(s)) if s.contains("storage owner")));
+        assert!(!svc.paths().seeds_dir().exists());
+        assert_eq!(fs::read_dir(svc.paths().torrents_dir()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn broker_seed_on_either_hash_blocks_legacy_cross_seed_before_linking() {
+        for by_v1 in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let svc = make_service(&tmp);
+            let src = tmp.path().join("Movie.2026.mkv");
+            fs::write(&src, vec![0x5a; 40_000]).unwrap();
+            let (v1, v2, len) = cross_seed_match(&svc, &src).await;
+            // Neither an empty receipt nor a damaged one permits legacy writes.
+            let fields = if by_v1 {
+                (v1, "11".repeat(32), "")
+            } else {
+                ("22".repeat(20), v2, "malformed")
+            };
+            svc.swarm_db
+                .call_conn(move |c| {
+                    c.execute(
+                        "INSERT INTO swarm_staged_torrents
+                         (info_hash_v1,info_hash_v2,total_bytes,added_at,state,broker_seed)
+                         VALUES(?1,?2,?3,unixepoch(),'seeding',?4)",
+                        params![fields.0, fields.1, len, fields.2],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await
+                .unwrap();
+            let cand = base_candidate("broker", src, len);
+            let key = SwarmSigningKey::generate().unwrap();
+            for removed in [false, true] {
+                if removed {
+                    let deleted = svc
+                        .swarm_db
+                        .call_conn(|c| {
+                            c.execute(
+                                "DELETE FROM swarm_staged_torrents WHERE broker_seed IS NOT NULL",
+                                [],
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(deleted, 1);
+                }
+                let result = svc
+                    .ingest_candidate(&permissive_policy(), &cand, &key, 2, Utc::now())
+                    .await;
+                assert!(
+                    matches!(result, Err(MonarrError::Policy(s)) if s.contains("storage owner"))
+                );
+            }
+            assert_eq!(fs::read_dir(svc.paths().seeds_dir()).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(svc.paths().torrents_dir()).unwrap().count(), 0);
+            let queued = svc
+                .swarm_db
+                .call_conn(|c| {
+                    c.query_row("SELECT COUNT(*) FROM swarm_ingest_queue", [], |r| {
+                        r.get::<_, u64>(0)
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(queued, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_pieces_root_cross_seeds_zero_download_preserving_library_inode() {
+        let tmp = TempDir::new().unwrap();
+        let svc = make_service(&tmp);
+        let lib_dir = tmp.path().join("library");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let src_file = lib_dir.join("Movie.2026.mkv");
+        let original_bytes = vec![0x5Au8; 40_000];
+        fs::write(&src_file, &original_bytes).unwrap();
+        let original_sha = sha256_file_hex(&src_file);
+        let (match_hash, _, len) = cross_seed_match(&svc, &src_file).await;
 
         let policy = permissive_policy();
         let key = SwarmSigningKey::generate().unwrap();
@@ -2562,18 +2749,23 @@ mod tests {
         assert_eq!(outcome.seed_paths.len(), 1);
         assert!(outcome.torrent_path.is_none());
 
-        // Simulate corrupt-piece rewrite on the cross-seed copy via CoW break.
+        // Shared seed repair must leave both names and the single inode intact.
         let seeds_dir = svc.paths().seeds_dir();
-        let rel = outcome.seed_paths[0].strip_prefix(&seeds_dir).unwrap();
-        let broke = rewrite_seed_piece_cow(&seeds_dir, rel, 0, &[0xFFu8; 4096]).unwrap();
-        #[cfg(unix)]
-        assert!(broke, "hardlinked seed must break CoW before rewrite");
-        #[cfg(not(unix))]
-        let _ = broke;
-
-        // Original hardlinked library file MUST remain byte-exact.
+        let seed = &outcome.seed_paths[0];
+        let rel = seed.strip_prefix(&seeds_dir).unwrap();
+        assert!(break_hardlink_cow_nofollow(seed).is_err());
+        assert!(rewrite_seed_piece_cow(&seeds_dir, rel, 0, &[0xFFu8; 4096]).is_err());
         assert_eq!(sha256_file_hex(&src_file), original_sha);
-        assert_ne!(sha256_file_hex(&outcome.seed_paths[0]), original_sha);
+        assert_eq!(sha256_file_hex(seed), original_sha);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(seed).unwrap().ino(),
+                fs::metadata(&src_file).unwrap().ino()
+            );
+            assert_eq!(fs::metadata(seed).unwrap().nlink(), 2);
+        }
 
         // Traversal and symlink rejection on Wall 4 boundary.
         assert!(rewrite_seed_piece_cow(&seeds_dir, Path::new("../escape.mkv"), 0, b"bad").is_err());

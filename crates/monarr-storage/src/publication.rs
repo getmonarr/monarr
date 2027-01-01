@@ -474,6 +474,8 @@ impl PreparedFile {
         source_roots: &[PathBuf],
         dest_roots: &[PathBuf],
     ) -> Result<(Self, Option<StagedDigest>)> {
+        payload::guard_legacy_path(source)?;
+        payload::guard_legacy_path(destination)?;
         let original = StorageEngine::catalog_source_identity(source, source_roots)?;
         if !expected.same_revision(&original) || source == destination {
             return Err(conflict(source));
@@ -556,6 +558,9 @@ impl PreparedFile {
     }
 
     pub fn validate(&self, source_roots: &[PathBuf], dest_roots: &[PathBuf]) -> Result<()> {
+        payload::guard_legacy_path(&self.source)?;
+        payload::guard_legacy_path(&self.destination)?;
+        payload::guard_legacy_path(&self.temporary)?;
         validated(&self.source, source_roots, "source")?;
         validated(&self.destination, dest_roots, "dest")?;
         if parent_identity(&self.source)? != self.source_parent
@@ -647,6 +652,7 @@ impl PreparedFile {
     }
 
     fn unlink_dest_staged(&self, path: &Path, dest_roots: &[PathBuf]) -> Result<bool> {
+        payload::guard_legacy_path(path)?;
         if (path != self.temporary && path != self.destination)
             || path == self.source
             || self.temporary == self.destination
@@ -820,6 +826,8 @@ impl PreparedFile {
     }
 
     fn install_temporary_to_destination(&self, dest_roots: &[PathBuf]) -> Result<()> {
+        payload::guard_legacy_path(&self.temporary)?;
+        payload::guard_legacy_path(&self.destination)?;
         #[cfg(unix)]
         {
             use rustix::fs::{linkat, unlinkat, AtFlags};

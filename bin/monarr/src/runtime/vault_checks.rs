@@ -447,6 +447,7 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
         | "swarm.billing_token"
         | "swarm.capmail_token"
         | "swarm.voucher_blinding_seed"
+        | "swarm.renewal_source"
         | "swarm.standing_lease"
         | "swarm.epoch_psk" => d(
             "Monarr Mycelium",
@@ -458,6 +459,7 @@ pub(super) fn vault_descriptor<'a>(key: &str, custom_label: &'a str) -> VaultDes
                 "swarm.node_ed25519_pkcs8" => "Ed25519 signing key",
                 "swarm.billing_token" => "Scoped billing mailbox token",
                 "swarm.capmail_token" => "CAPMail mailbox token",
+                "swarm.renewal_source" => "Witness renewal service",
                 "swarm.standing_lease" => "Standing lease (scap1)",
                 "swarm.epoch_psk" => "Operational epoch PSK",
                 _ => "Local voucher blinding seed",

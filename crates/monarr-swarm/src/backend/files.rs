@@ -66,7 +66,7 @@ impl<'a> Coverage<'a> {
             Some(bytes)
                 if bytes.len() as u64 == total.div_ceil(8)
                     && bytes.iter().map(|v| u64::from(v.count_ones())).sum::<u64>() == have
-                    && (total % 8 == 0 || bytes[bytes.len() - 1] << (total % 8) == 0) =>
+                    && (total.is_multiple_of(8) || bytes[bytes.len() - 1] << (total % 8) == 0) =>
             {
                 Self::Bits(bytes)
             }

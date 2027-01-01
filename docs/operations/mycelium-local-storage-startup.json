@@ -1,0 +1,103 @@
+{
+  "release": "hold",
+  "scope": "Local debug builds on one Mac. Generated data, temporary profiles and two loopback trackers. No live provider, production seeds or real rewards.",
+  "commands": [
+    "~/bin/cargo-turn build --offline --locked --no-default-features -p monarr-bt -p monarr-storage -p monarr-swarm -p monarr --bin monarrbt --bin monarr-storaged --bin myceliumd --bin monarr --message-format short",
+    "umask 077",
+    "python3 -B scripts/verify_mycelium_storage_startup.py --bin-dir \"$PWD/target/debug\"",
+    "~/bin/cargo-turn test --offline --locked -p monarr-bt --bin monarrbt --test standalone --message-format short --no-fail-fast -- --test-threads=1",
+    "~/bin/cargo-turn clippy --offline --locked -p monarr-bt --bin monarrbt --test standalone --no-deps --message-format short -- -D warnings",
+    "~/bin/cargo-turn test --offline --locked -p monarr-storage --lib --bin monarr-storaged --test storage_owner --message-format short --no-fail-fast -- --test-threads=1",
+    "~/bin/cargo-turn clippy --offline --locked -p monarr-storage --lib --bin monarr-storaged --test storage_owner --no-deps --message-format short -- -D warnings",
+    "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet"
+  ],
+  "delayed_storage": {
+    "bindings": 4,
+    "cold_launch": {
+      "launch_to_health_us": 14984,
+      "launch_to_observed_log_us": 14669,
+      "main_to_listen_us": 3110,
+      "parse_us": 268,
+      "store_open_us": 2333
+    },
+    "first_launch": {
+      "launch_to_health_us": 6368661,
+      "launch_to_observed_log_us": 6368393,
+      "main_to_listen_us": 25693,
+      "parse_us": 682,
+      "store_open_us": 24197
+    },
+    "fresh_tracker_identities": 2,
+    "health_to_both_peer_reads_seconds": 2.602,
+    "import_replayed": true,
+    "jobs": {
+      "a": {
+        "announces": 4,
+        "periodic": 2,
+        "stopped_acknowledged": true,
+        "wire_bytes": 81962
+      },
+      "b": {
+        "announces": 4,
+        "periodic": 2,
+        "stopped_acknowledged": true,
+        "wire_bytes": 98346
+      }
+    },
+    "loopback": true,
+    "names": 2,
+    "outage_seconds": 70.084,
+    "periodic_while_offline": {
+      "a": 70,
+      "b": 70
+    },
+    "physical_files": 1,
+    "pinned_launch": {
+      "launch_to_health_us": 26174,
+      "launch_to_observed_log_us": 25756,
+      "main_to_listen_us": 5049,
+      "parse_us": 405,
+      "store_open_us": 2938
+    },
+    "pool_changes": 0,
+    "post_recovery_reads": {
+      "a": 5,
+      "b": 5
+    },
+    "premature_announces": 0,
+    "processes": 4,
+    "restart_grants_after_unseed": 0,
+    "separate_hosts": false,
+    "synthetic": true,
+    "verified_profile_binding": true,
+    "verified_reads_while_offline": {
+      "a": 275,
+      "b": 275
+    },
+    "waiting_seconds": 70.082,
+    "writers": 0
+  },
+  "tests": {
+    "monarrbt": {
+      "passed": 25,
+      "failed": 0,
+      "ignored": 0
+    },
+    "storage": {
+      "passed": 82,
+      "failed": 0,
+      "ignored": 0
+    },
+    "strict_clippy": "passed for listed targets with --no-deps",
+    "python": {
+      "passed": 39,
+      "skipped": 1
+    },
+    "linux": "five binaries checked, not executed"
+  },
+  "limits": [
+    "MonarrBT restart disconnects peers. Only opted-in jobs with valid policy and verified original files resume.",
+    "File identity checks, contents and directory events cover the monitored paths. They cannot exclude every external write, snapshot or coalesced change.",
+    "An artificial delay before launching storage exercises ordering. It does not reproduce or diagnose the earlier slow help invocation or measure cold host startup."
+  ]
+}

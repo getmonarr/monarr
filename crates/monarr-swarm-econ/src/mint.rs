@@ -555,6 +555,149 @@ pub fn size_factor(size_bytes: u64) -> f64 {
     gib.powf(0.65).clamp(0.15, 12.0)
 }
 
+/// Hourly rescue supplement for one whole, reviewed edition. The supply
+/// count is frozen at acceptance. This excludes ordinary earnings and is
+/// independent of upload volume, publisher, rank and legacy multipliers.
+pub fn rescue_supplement_mbp_per_hour(
+    size_bytes: u64,
+    is_audio_or_ebook: bool,
+    verified_at_acceptance: u32,
+) -> i64 {
+    let floor = if is_audio_or_ebook {
+        MIN_AUDIO_EBOOK_SIZE_BYTES
+    } else {
+        MIN_MINT_SIZE_BYTES
+    };
+    if size_bytes < floor {
+        return 0;
+    }
+    let extra_units = 5u32.saturating_sub(verified_at_acceptance.max(1));
+    (250.0 * f64::from(extra_units) * size_factor(size_bytes)).round() as i64
+}
+
+/// Split one reviewed edition's hourly supplement by real bytes, in input order.
+/// Supply each canonical episode ID once, excluding padding and aliases. Invalid
+/// coverage returns `None`. A valid edition can have a zero rate.
+pub fn rescue_edition_shares_mbp_per_hour(
+    files: &[(&str, u64)],
+    audio_or_ebook: bool,
+    verified_at_acceptance: u32,
+) -> Option<Vec<i64>> {
+    let mut ids = BTreeSet::new();
+    let mut total = 0u64;
+    for &(id, bytes) in files {
+        if id.is_empty() || id.trim() != id || bytes == 0 || !ids.insert(id) {
+            return None;
+        }
+        total = total.checked_add(bytes)?;
+    }
+    if total == 0 || total > 2 * 1024 * GIB {
+        return None;
+    }
+    let rate = rescue_supplement_mbp_per_hour(total, audio_or_ebook, verified_at_acceptance);
+    if rate == 0 {
+        return Some(vec![0; files.len()]);
+    }
+
+    let rate = u128::try_from(rate).ok()?;
+    let total = u128::from(total);
+    let mut remaining = rate;
+    let mut shares = Vec::with_capacity(files.len());
+    let mut remainders = Vec::with_capacity(files.len());
+    for (index, &(id, bytes)) in files.iter().enumerate() {
+        let weighted = rate * u128::from(bytes);
+        let whole = weighted / total;
+        shares.push(i64::try_from(whole).ok()?);
+        remaining -= whole;
+        remainders.push((std::cmp::Reverse(weighted % total), id, index));
+    }
+    // Largest remainder first. The canonical ID breaks ties consistently
+    // across alternate pack layouts, regardless of their file ordering.
+    remainders.sort_unstable();
+    for (_, _, index) in remainders
+        .into_iter()
+        .take(usize::try_from(remaining).ok()?)
+    {
+        shares[index] += 1;
+    }
+    Some(shares)
+}
+
+#[test]
+fn rescue_edition_shares_preserve_one_season_rate_under_reordering() {
+    let mut files = [
+        "e01", "e02", "e03", "e04", "e05", "e06", "e07", "e08", "e09", "e10",
+    ]
+    .map(|id| (id, GIB));
+    let shares = rescue_edition_shares_mbp_per_hour(&files, false, 4).unwrap();
+    assert_eq!(shares, [112, 112, 112, 112, 112, 112, 112, 111, 111, 111]);
+    assert_eq!(shares.iter().sum::<i64>() * 24, 26_808);
+    for holders in 0..=5 {
+        let mut expected = rescue_edition_shares_mbp_per_hour(&files, false, holders).unwrap();
+        assert_eq!(
+            expected.iter().sum::<i64>(),
+            rescue_supplement_mbp_per_hour(10 * GIB, false, holders)
+        );
+        files.rotate_left(3);
+        expected.rotate_left(3);
+        assert_eq!(
+            rescue_edition_shares_mbp_per_hour(&files, false, holders),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn rescue_edition_shares_use_largest_remainder_and_edition_limits() {
+    let split = |files: &[(&str, u64)], audio, holders| {
+        rescue_edition_shares_mbp_per_hour(files, audio, holders).unwrap()
+    };
+    // At 250 mBP/h, the 0.75 remainder beats 0.25 despite the ID order.
+    let uneven = [("a", GIB / 8), ("c", 3 * GIB / 8), ("b", GIB / 2)];
+    assert_eq!(split(&uneven, false, 4), [31, 94, 125]);
+    assert_eq!(split(&uneven, false, 5), [0, 0, 0]);
+    assert_eq!(
+        split(&[("a", 25 * MIB), ("b", 25 * MIB)], false, 4),
+        [19, 19]
+    );
+    let small = [("a", 4 * MIB), ("b", MIB)];
+    assert_eq!(split(&small, false, 1), [0, 0]);
+    assert_eq!(split(&small, true, 1), [120, 30]);
+    assert_eq!(
+        split(&[("a", 1536 * GIB), ("b", 512 * GIB)], false, 0),
+        [9000, 3000]
+    );
+}
+
+#[test]
+fn rescue_edition_shares_reject_invalid_coverage_even_when_unpaid() {
+    for invalid in [
+        &[][..],
+        &[("", GIB)],
+        &[(" ", GIB)],
+        &[("a", 0)],
+        &[("a", GIB), ("a", 2 * GIB)],
+        &[("a", 2 * 1024 * GIB), ("b", 1)],
+        &[("a", u64::MAX), ("b", 1)],
+    ] {
+        assert_eq!(rescue_edition_shares_mbp_per_hour(invalid, false, 5), None);
+    }
+}
+
+#[test]
+fn rescue_supplement_uses_the_locked_tier_and_rounds_once_per_edition() {
+    for (h, expected) in [4467, 4467, 3350, 2233, 1117, 0, 0].into_iter().enumerate() {
+        assert_eq!(
+            rescue_supplement_mbp_per_hour(10 * GIB, false, h as u32),
+            expected
+        );
+    }
+    assert_eq!(rescue_supplement_mbp_per_hour(49 * MIB, false, 1), 0);
+    assert_eq!(rescue_supplement_mbp_per_hour(5 * MIB, true, 1), 150);
+    assert_eq!(rescue_supplement_mbp_per_hour(4 * MIB, true, 1), 0);
+    assert_eq!(rescue_supplement_mbp_per_hour(u64::MAX, false, 0), 12_000);
+}
+
 /// Demand-gated scarcity factor using `/24`/`/48`-collapsed `n_t` and cross-subtree `c_t`.
 pub fn scarcity_factor(input: &MintInput) -> f64 {
     let n_t = collapsed_seeder_count(&input.seeder_subnets).max(1);

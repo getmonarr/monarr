@@ -1,0 +1,139 @@
+{
+  "release": "hold",
+  "scope": "Four separate debug programs, generated content and two loopback trackers on one Mac. The build also produced the renewal daemon, which did not participate in this exercise. No live membership, external tracker, real money or user payload.",
+  "commands": [
+    "~/bin/cargo-turn build --offline --locked --no-default-features -p monarr-swarm --bin myceliumd --bin mycelium-renewald -p monarr-storage --bin monarr-storaged -p monarr-bt --bin monarrbt -p monarr --bin monarr --message-format short",
+    "umask 077",
+    "python3 -B scripts/verify_mycelium_storage_startup.py --bin-dir \"$PWD/target/debug\""
+  ],
+  "programs": {
+    "myceliumd": "5da64b275b45c228d42b5aa0575ecc1f1b59c10a3e98d8ea5bb6f4a242fba931",
+    "monarrbt": "bfdbd9dfde186f7c3e87d84be7df44fb597f8402582bf6426c62f76bd489fec5",
+    "monarr": "5df3488ba9f5dc4c6eafef201fb2a73ff07e6986450f58274dc465cedf6d26dc",
+    "mycelium-renewald": "56f3171185b14eab67a6cf3fcadaf13ed910b7ae8029beac1afdb2e8ec03c924",
+    "monarr-storaged": "4dcaf36061573f4805ecdfc43d6cbf8766de0f10ac8d1c8a579273bd40d428b8"
+  },
+  "recovery": {
+    "bindings": 4,
+    "cold_launch": {
+      "launch_to_health_us": 25386,
+      "launch_to_observed_log_us": 24576,
+      "main_to_listen_us": 13175,
+      "parse_us": 2565,
+      "store_open_us": 7401
+    },
+    "first_launch": {
+      "launch_to_health_us": 68007,
+      "launch_to_observed_log_us": 67483,
+      "main_to_listen_us": 55116,
+      "parse_us": 254,
+      "store_open_us": 53888
+    },
+    "fresh_tracker_identities": 2,
+    "health_to_both_peer_reads_seconds": 2.632,
+    "import_replayed": true,
+    "jobs": {
+      "a": {
+        "announces": 4,
+        "periodic": 2,
+        "stopped_acknowledged": true,
+        "wire_bytes": 81962
+      },
+      "b": {
+        "announces": 4,
+        "periodic": 2,
+        "stopped_acknowledged": true,
+        "wire_bytes": 98346
+      }
+    },
+    "loopback": true,
+    "names": 2,
+    "outage_seconds": 70.154,
+    "periodic_while_offline": {
+      "a": 70,
+      "b": 70
+    },
+    "physical_files": 1,
+    "pinned_launch": {
+      "launch_to_health_us": 17163,
+      "launch_to_observed_log_us": 16476,
+      "main_to_listen_us": 7317,
+      "parse_us": 205,
+      "store_open_us": 5230
+    },
+    "pool_changes": 0,
+    "post_recovery_reads": {
+      "a": 5,
+      "b": 5
+    },
+    "premature_announces": 0,
+    "processes": 4,
+    "restart_grants_after_unseed": 0,
+    "separate_hosts": false,
+    "synthetic": true,
+    "verified_profile_binding": true,
+    "verified_reads_while_offline": {
+      "a": 271,
+      "b": 271
+    },
+    "waiting_seconds": 70.057,
+    "writers": 0
+  },
+  "method": "The local run used private temporary hard links to the executable files from the build. Their SHA-256 digests matched before and after the exercise. The programs were launched with --help first. Results measure process recovery on a warmed Mac, excluding a cold machine boot.",
+  "limits": [
+    "Two local trackers share one Mac. Traffic and permission decisions need independent external confirmation.",
+    "No extra file was observed in the managed test pool. The inventory and event monitor cannot prove that every possible brief write or external filesystem operation is impossible.",
+    "The broker must control every payload write. A compatible version 3 broker is required once a season registers protected identities."
+  ],
+  "tests": {
+    "serial": {
+      "storage_and_bt": {
+        "passed": 443,
+        "failed": 0,
+        "ignored": 0
+      },
+      "mycelium_service": {
+        "passed": 8,
+        "failed": 0,
+        "ignored": 0
+      },
+      "groups": [
+        "322 native engine",
+        "7 standalone unit",
+        "21 standalone process",
+        "66 storage unit",
+        "27 storage owner",
+        "8 Mycelium service"
+      ]
+    },
+    "extra_bt_public_discovery": {
+      "passed": 12,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 338,
+      "additional_unique_counted": false
+    },
+    "strict_clippy": "passed for listed targets",
+    "linux": "Cross-build and full-feature check passed for the x86_64 Linux lab target. No Linux runtime here."
+  },
+  "test_commands": [
+    "~/bin/cargo-turn test --offline --locked -p monarr-storage -p monarr-bt --lib --bin monarrbt --test standalone --test storage_owner --no-fail-fast --message-format short -- --test-threads=1",
+    "~/bin/cargo-turn test --offline --locked -p monarr-swarm --test myceliumd --message-format short -- --test-threads=1",
+    "~/bin/cargo-turn test --offline --locked -p monarr-bt --lib --features bt-public-discovery --message-format short -- tests::shared_paths path_claims:: --test-threads=2",
+    "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-bt -p monarr-storage -p monarr-swarm --lib --bin monarrbt --bin myceliumd --test storage_owner --test standalone --test myceliumd --message-format short -- -D warnings",
+    "bash scripts/build_mycelium_lab.sh",
+    "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet"
+  ],
+  "earlier_attempts": [
+    "The parallel test runs hit process startup deadlines. One Mycelium build started before the macOS normalization dependency changed. A fresh build succeeded. The first Mycelium process test timed out waiting for status. Its serial rerun passed.",
+    "Immediate in-process broker replacement could race the old database worker and hit WouldBlock. The test now waits for the old owner's journal lock to become available. No production lock or timeout was removed.",
+    "The serial storage and BT run built its executables with --no-run and ran the two service binaries with --help before testing. Original cold-launch times remain a release issue."
+  ],
+  "coverage": [
+    "Thirty blocked seed commands cancelled by unseed before the slow local verification completed. A sibling tracker remained in service. No withdrawn grant came back on restart.",
+    "Thirty-two simultaneous local readers and two stalled raw replies tested in separate cases. The peer and command limits apply to parsed requests.",
+    "A paused writer and a simulated uncommitted partial write protected an entire known shorter file against a second longer writer. Same-sized different bytes remained eligible.",
+    "An ordered season preview caused no payload creation or marker change. The first block left one writer claim and two protected identities. After restart the reverse order was held. The original order finished with two inodes and zero bytes transferred on replay.",
+    "An older journal missing season protection records held writes but maintained verified reads for two existing seed bindings."
+  ]
+}

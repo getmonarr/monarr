@@ -17,6 +17,7 @@ axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+clap.workspace = true
 hex.workspace = true
 monarr-bt = { workspace = true, default-features = false }
 monarr-capmail.workspace = true
@@ -30,16 +31,19 @@ monarr-storage.workspace = true
 monarr-swarm-crypto.workspace = true
 monarr-swarm-econ.workspace = true
 rand.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true

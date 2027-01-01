@@ -1697,6 +1697,37 @@ mod tests {
     }
 
     #[test]
+    fn season_pack_with_episodes_four_and_nine_present_searches_for_eight_and_maps_all_ten() {
+        let now = Utc::now();
+        let episodes: Vec<_> = (1..=10)
+            .map(|e| (e, format!("Episode {e}"), Some(now - Duration::days(30))))
+            .collect();
+        let mut nodes = SonarrDomain::build_season_nodes("survey", 1, &episodes, true);
+        for node in &mut nodes {
+            if matches!(node.id.as_str(), "survey:s01e04" | "survey:s01e09") {
+                node.status = NodeStatus::Available;
+            }
+        }
+        let episode_id = |n| format!("survey:s01e{n:02}");
+        assert_eq!(
+            SonarrDomain::group_missing_episodes_for_hunt(&nodes, now),
+            vec![TvHuntTarget::SeasonPack {
+                season_number: 1,
+                season_node_id: Some("survey:s01".into()),
+                episode_node_ids: [1, 2, 3, 5, 6, 7, 8, 10].map(episode_id).to_vec(),
+            }]
+        );
+
+        // Search gaps must never turn into a partial file selection. The
+        // storage and torrent checks still decide which bytes can be reused.
+        let pack = parse_episode_title("Winter.Survey.S01.1080p.WEB-DL-GRP");
+        assert_eq!(
+            SonarrDomain::resolve_file_to_episodes(&pack, &nodes, &[], false),
+            (1..=10).map(episode_id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn season_pack_resolution_maps_multiple_episodes() {
         let now = Utc::now();
         let nodes = SonarrDomain::build_season_nodes(
@@ -2077,7 +2108,7 @@ mod tests {
             &item.id, 4, &episodes, true,
         ));
         let selected = nodes.iter().find(|n| n.id == "diplomat:s04e05").unwrap();
-        let packs = [3, 4].map(|season| ReleaseCandidate {
+        let [wrong_season, full_season] = [3, 4].map(|season| ReleaseCandidate {
             id: format!("pack-{season}"),
             size_bytes: 16_000_000_000,
             ..btn_candidate(
@@ -2085,11 +2116,22 @@ mod tests {
                 415239,
             )
         });
+        // A much more heavily seeded single ranks behind an equally
+        // approved full season with the same quality, formats and protocol.
+        let single = ReleaseCandidate {
+            id: "single".into(),
+            size_bytes: 2_000_000_000,
+            seeders: Some(1000),
+            ..btn_candidate(
+                "The.Diplomat.US.S04E05.1080p.NF.WEB-DL.DDP5.1.H.264-NTb",
+                415239,
+            )
+        };
         let rows = SonarrDomain::evaluate_sonarr_candidates(
             &item,
             &nodes,
             Some(selected),
-            &packs,
+            &[single, wrong_season, full_season],
             &ArrQualityProfile::preset(&item.quality_profile, item.kind),
             &[],
             &DelayProfile::default(),
@@ -2102,6 +2144,10 @@ mod tests {
             &HashMap::new(),
             true,
         );
+        let single = rows.iter().find(|r| r.candidate.id == "single").unwrap();
+        assert!(single.decision.approved, "{:?}", single.decision.rejections);
+        assert_eq!(single.target_node_ids, std::slice::from_ref(&selected.id));
+        assert_eq!(rows[0].candidate.id, "pack-4");
         let matching = rows.iter().find(|r| r.candidate.id == "pack-4").unwrap();
         assert!(matching.title_matched);
         assert!(

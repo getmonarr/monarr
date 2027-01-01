@@ -1,6 +1,8 @@
 //! Replicated signed `ReleaseManifest` catalog, Merkle-diff delta sync,
 //! local `<5ms` FTS5 + B-tree search engine, and verified `.torrent` cache.
 
+mod rescue;
+
 use crate::backend::{
     strict_swarm_bt_config, validate_swarm_metainfo, SwarmConfig, SwarmPaths,
     SWARM_INFO_SOURCE_PREFIX, SWARM_MANIFEST_SCHEME,
@@ -1693,7 +1695,7 @@ mod tests {
     use std::time::Instant;
     use tempfile::tempdir;
 
-    fn make_manifest(
+    pub(super) fn make_manifest(
         seq: u64,
         meta: &TorrentMetainfo,
         raw_sha: &str,
@@ -1946,6 +1948,51 @@ mod tests {
 
         // Verify zero `-shm` file created!
         assert!(!dir.path().join("swarm_catalog.db-shm").exists());
+    }
+
+    #[tokio::test]
+    async fn season_search_prioritizes_packs_before_limit_but_keeps_episode_fallback() {
+        let dir = tempdir().unwrap();
+        let engine = SwarmCatalogEngine::open(&dir.path().join("catalog.db")).unwrap();
+        engine.ensure_search_indexes().await.unwrap();
+        engine.bulk_seed_synthetic(4).await.unwrap();
+        engine
+            .call(|conn| {
+                conn.execute_batch(
+                    "UPDATE catalog_releases SET tvdb_id=1234, media_kind='tv',
+                        title='River Season', clean_title='River Season', category=5040,
+                        season=CASE WHEN log_seq=4 THEN 2 ELSE 1 END,
+                        episode=CASE WHEN log_seq IN (1,3) THEN NULL ELSE 5 END,
+                        quarantined_state=CASE WHEN log_seq=3 THEN 'soft_quarantined' ELSE 'active' END",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // An older pack, a newer single and a quarantined pack compete
+        // for one slot. Test both a TVDB lookup and a text search.
+        for fts in [None, Some("River".into())] {
+            let mut query = CatalogQuery {
+                tvdb_id: Some(1234),
+                season: Some(1),
+                prefer_season_pack: true,
+                fts,
+                limit: 1,
+                ..Default::default()
+            };
+            let first = engine.search(query.clone()).await.unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!((first[0].log_seq, first[0].episode), (1, None));
+            query.offset = 1;
+            assert_eq!(engine.search(query.clone()).await.unwrap()[0].log_seq, 2);
+            query.offset = 0;
+            query.episode = Some(5);
+            assert_eq!(engine.search(query.clone()).await.unwrap()[0].log_seq, 2);
+            query.episode = None;
+            query.season = Some(2);
+            assert_eq!(engine.search(query).await.unwrap()[0].log_seq, 4);
+        }
     }
 
     #[tokio::test]

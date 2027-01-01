@@ -6,11 +6,19 @@
 //! and `PUBLIC_DISCOVERY_COMPILED` is asserted `false` at compile time.
 
 pub(crate) mod assembly;
+mod broker;
+pub use broker::{ApprovedSeed, ApprovedSeedFile};
+mod layout;
+mod membership;
+mod observation;
+pub use observation::{RescueProbe, DOMAIN_RESCUE_PROBE};
+mod partial;
+mod pos_proof;
 
 use crate::backend::{
     open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo, SwarmConfig, SwarmPaths,
 };
-use crate::db::{ensure_dir_0700, set_permissions_mode, SwarmCatalogDb, SwarmDb};
+use crate::db::{ensure_dir_0700, SwarmCatalogDb, SwarmDb};
 use crate::pos::{SwapReceiptRecord, SwapReceiptVerifier, POS_WAKE_BUDGET_MS};
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
 use chrono::Utc;
@@ -38,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,8 +77,14 @@ const MAX_CONCURRENT_PEERS: usize = 64;
 const MAX_POS_CHALLENGE_PIECES: usize = 16;
 /// Maximum in-flight `PosWake` challenges tracked per connection.
 const MAX_PENDING_POS_PER_CONN: usize = 8;
-/// Maximum single-file size eligible for in-memory BEP-52 Merkle proof assembly (`64 MiB`).
-const MAX_POS_PROOF_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The file may be paused, replaced or rechecked between the two frames.
+/// A fresh transfer of the same hash must receive its own wake request.
+struct PendingProbe {
+    hash: String,
+    generation: String,
+    started: Instant,
+}
 
 const FRAME_TAG_JSON: u8 = 0x01;
 const FRAME_TAG_PIECE_DATA: u8 = 0x02;
@@ -475,6 +489,8 @@ pub struct PosChallengeOutcome {
 
 #[derive(Clone)]
 struct DynamicTrustVerifier {
+    epoch: Option<(u64, u32)>,
+    lease_start: Option<chrono::DateTime<Utc>>,
     active_supernodes: Vec<SwarmSupernodeCert>,
     member_pubkeys: Arc<StdRwLock<BTreeMap<String, [u8; 32]>>>,
     revoked_ids: Arc<StdRwLock<BTreeSet<String>>>,
@@ -487,6 +503,8 @@ impl DynamicTrustVerifier {
         is_revoked: Option<RevocationCheckFn>,
     ) -> Self {
         Self {
+            epoch: None,
+            lease_start: None,
             active_supernodes,
             member_pubkeys: Arc::new(StdRwLock::new(BTreeMap::new())),
             revoked_ids: Arc::new(StdRwLock::new(BTreeSet::new())),
@@ -500,14 +518,26 @@ impl DynamicTrustVerifier {
         }
     }
 
-    fn replace_revoked(&self, revoked: BTreeSet<String>) {
-        if let Ok(mut set) = self.revoked_ids.write() {
-            *set = revoked;
-        }
+    fn merge_revoked(&self, revoked: BTreeSet<String>) -> Result<()> {
+        // Concurrent snapshots of the append-only log may finish out of
+        // order. A slower read must never undo a newer revocation.
+        self.revoked_ids
+            .write()
+            .map_err(|_| MonarrError::Policy("revocation registry unavailable".into()))?
+            .extend(revoked);
+        Ok(())
     }
 }
 
 impl SwarmTrustVerifier for DynamicTrustVerifier {
+    fn required_operational_epoch(&self) -> Option<(u64, u32)> {
+        self.epoch
+    }
+
+    fn required_lease_start(&self) -> Option<chrono::DateTime<Utc>> {
+        self.lease_start
+    }
+
     fn active_supernodes(&self) -> &[SwarmSupernodeCert] {
         &self.active_supernodes
     }
@@ -530,23 +560,24 @@ impl SwarmTrustVerifier for DynamicTrustVerifier {
                 return PeerRevocationState::Revoked;
             }
         }
-        if let Ok(set) = self.revoked_ids.read() {
-            if set.contains(&member_norm) || set.contains(&lease_norm) {
-                return PeerRevocationState::Revoked;
+        match self.revoked_ids.read() {
+            Ok(set) if !set.contains(&member_norm) && !set.contains(&lease_norm) => {
+                PeerRevocationState::NotRevoked
             }
+            _ => PeerRevocationState::Revoked,
         }
-        PeerRevocationState::NotRevoked
     }
 }
 
 /// Live TCP peer transport strictly layered over `monarr_bt::swarm_noise`.
 pub struct SwarmPeerTransport {
-    identity: SwarmTransportIdentity,
+    broker: Option<broker::Sources>,
+    member_id: String,
+    membership: StdRwLock<membership::Membership>,
     paths: SwarmPaths,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     bt_cfg: monarr_bt::config::BtNativeConfig,
-    trust: DynamicTrustVerifier,
     peer_addrs: Arc<Mutex<Vec<SocketAddr>>>,
     peer_endpoints: Arc<Mutex<Vec<String>>>,
     listener: Arc<Mutex<Option<TcpListener>>>,
@@ -621,12 +652,13 @@ impl SwarmPeerTransport {
             identity.local_signer.public_key_bytes(),
         );
         Ok(Self {
-            identity,
+            broker: None,
+            member_id: identity.member_id.clone(),
+            membership: StdRwLock::new(membership::Membership::new(identity, trust)),
             paths,
             swarm_db,
             catalog_db,
             bt_cfg,
-            trust,
             peer_addrs: Arc::new(Mutex::new(Vec::new())),
             peer_endpoints: Arc::new(Mutex::new(Vec::new())),
             listener: Arc::new(Mutex::new(None)),
@@ -649,7 +681,7 @@ impl SwarmPeerTransport {
     }
 
     pub fn member_id(&self) -> &str {
-        &self.identity.member_id
+        &self.member_id
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -670,7 +702,13 @@ impl SwarmPeerTransport {
     pub async fn register_peer_pubkey(&self, member_id: &str, pubkey: [u8; 32]) -> Result<()> {
         validate_ed25519_pubkey(&pubkey)
             .map_err(|_| MonarrError::Policy("invalid peer Ed25519 public key".into()))?;
-        self.trust.bind_member(member_id, pubkey);
+        let credentials = self.current_credentials()?;
+        if member_id.trim().eq_ignore_ascii_case(&self.member_id)
+            && pubkey != credentials.identity.local_signer.public_key_bytes()
+        {
+            return Err(MonarrError::Policy("local peer key mismatch".into()));
+        }
+        credentials.trust.bind_member(member_id, pubkey);
         Ok(())
     }
 
@@ -755,11 +793,13 @@ impl SwarmPeerTransport {
         Ok(local)
     }
 
-    /// Reload revoked member/lease/supernode targets from `swarm_revocation_deltas`.
+    /// Reload revocations and retire live credentials if a checkpoint superseded them.
     pub async fn refresh_revocations(&self) -> Result<()> {
+        let snapshot = self.current_credentials()?;
         let revoked: BTreeSet<String> = self
             .swarm_db
-            .call_conn(|conn| {
+            .call_conn(move |conn| {
+                snapshot.check_governance(conn)?;
                 let mut stmt = conn
                     .prepare("SELECT target_id FROM swarm_revocation_deltas")
                     .map_err(db_err)?;
@@ -773,8 +813,7 @@ impl SwarmPeerTransport {
                 Ok(out)
             })
             .await?;
-        self.trust.replace_revoked(revoked);
-        Ok(())
+        self.current_credentials()?.trust.merge_revoked(revoked)
     }
 
     /// Run the `CancellationToken`-bounded inbound `SwarmNoise` accept loop.
@@ -822,33 +861,63 @@ impl SwarmPeerTransport {
             debug!(error = %e, "revocation refresh failed; dropping inbound peer");
             return;
         }
-        let noise_cfg = self.identity.to_noise_config();
-        let mut stream =
-            match accept_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await {
-                Ok(s) => s,
-                Err(e) => {
-                    // Silent drop with 0 bytes echoed on unauthenticated/revoked/wrong-PSK probes.
-                    debug!(peer = %peer_addr, error = %e, "SwarmNoise inbound rejected");
-                    return;
-                }
-            };
+        let Ok(credentials) = self.for_handshake() else {
+            return;
+        };
+        let noise_cfg = credentials.identity.to_noise_config();
+        let mut stream = match accept_swarm_noise(
+            tcp,
+            false,
+            &noise_cfg,
+            &credentials.trust,
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                // Silent drop with 0 bytes echoed on unauthenticated/revoked/wrong-PSK probes.
+                debug!(peer = %peer_addr, error = %e, "SwarmNoise inbound rejected");
+                return;
+            }
+        };
         let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
-        let mut pending_pos: BTreeMap<String, (String, Instant)> = BTreeMap::new();
+        if self.check_after_io(&credentials, &peer_info).await.is_err() {
+            return;
+        }
+        let mut pending_pos: BTreeMap<String, PendingProbe> = BTreeMap::new();
 
         loop {
             let frame = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
+                _ = credentials.retired.cancelled() => break,
                 res = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, Some(&cancel)) => match res {
                     Ok(f) => f,
                     Err(_) => break,
                 }
             };
+            if self.refresh_revocations().await.is_err()
+                || credentials.check_peer(&peer_info).is_err()
+            {
+                break;
+            }
             let reply = self
-                .dispatch_inbound_frame(frame, &peer_info, peer_addr, &mut pending_pos)
+                .dispatch_inbound_frame(
+                    frame,
+                    &peer_info,
+                    peer_addr,
+                    &mut pending_pos,
+                    &credentials,
+                )
                 .await;
             if let Some(resp) = reply {
+                if self.recheck_after_io(&credentials).await.is_err()
+                    || credentials.check_peer(&peer_info).is_err()
+                {
+                    break;
+                }
                 if write_transport_frame_bounded(
                     &mut stream,
                     &resp,
@@ -869,8 +938,26 @@ impl SwarmPeerTransport {
         frame: TransportFrame,
         peer_info: &monarr_bt::swarm_noise::VerifiedSwarmPeer,
         peer_addr: SocketAddr,
-        pending_pos: &mut BTreeMap<String, (String, Instant)>,
+        pending_pos: &mut BTreeMap<String, PendingProbe>,
+        credentials: &Arc<membership::Credentials>,
     ) -> Option<TransportFrame> {
+        // Proof responses include actual file blocks. Apply the same download permission.
+        if matches!(
+            &frame,
+            TransportFrame::RequestPiece { .. }
+                | TransportFrame::PosWake { .. }
+                | TransportFrame::PosChallenge { .. }
+        ) && !peer_info.standing.can_serve_download_to_peer()
+        {
+            return Some(TransportFrame::Error {
+                code: peer_info
+                    .standing
+                    .reason_code()
+                    .unwrap_or("SEED_ONLY")
+                    .into(),
+                message: "peer standing forbids downloading pieces".into(),
+            });
+        }
         match frame {
             TransportFrame::RequestBitfield { info_hash_v1 } => {
                 match self.build_bitfield(&info_hash_v1).await {
@@ -902,44 +989,20 @@ impl SwarmPeerTransport {
             TransportFrame::RequestPiece {
                 info_hash_v1,
                 piece_index,
-            } => {
-                if !peer_info.standing.can_serve_download_to_peer() {
-                    return Some(TransportFrame::Error {
-                        code: peer_info
-                            .standing
-                            .reason_code()
-                            .unwrap_or("SEED_ONLY")
-                            .into(),
-                        message: "peer standing forbids downloading pieces".into(),
-                    });
-                }
-                if self.refresh_revocations().await.is_err()
-                    || self.trust.check_revocation(
-                        &peer_info.member_id,
-                        &peer_info.lease_id,
-                        peer_info.revocation_delta_seq,
-                    ) != PeerRevocationState::NotRevoked
-                {
-                    return Some(TransportFrame::Error {
-                        code: "REVOKED".into(),
-                        message: "peer lease revoked".into(),
-                    });
-                }
-                match self.serve_piece(&info_hash_v1, piece_index).await {
-                    Ok(data) => Some(TransportFrame::PieceData {
-                        info_hash_v1: info_hash_v1.to_ascii_lowercase(),
-                        piece_index,
-                        data,
-                    }),
-                    Err(e) => Some(TransportFrame::Error {
-                        code: "PIECE_REFUSED".into(),
-                        message: e.to_string(),
-                    }),
-                }
-            }
+            } => match self.serve_piece(&info_hash_v1, piece_index).await {
+                Ok(data) => Some(TransportFrame::PieceData {
+                    info_hash_v1: info_hash_v1.to_ascii_lowercase(),
+                    piece_index,
+                    data,
+                }),
+                Err(e) => Some(TransportFrame::Error {
+                    code: "PIECE_REFUSED".into(),
+                    message: e.to_string(),
+                }),
+            },
             TransportFrame::SwapReceiptNotice { receipt_json } => {
                 match self
-                    .record_swap_receipt(&receipt_json, peer_info, peer_addr)
+                    .record_swap_receipt(&receipt_json, peer_info, peer_addr, credentials)
                     .await
                 {
                     Ok(credited_bytes) => Some(TransportFrame::SwapReceiptAck {
@@ -959,13 +1022,13 @@ impl SwarmPeerTransport {
                 info_hash_v1,
                 witness_id: _,
             } => match self.handle_pos_wake(&challenge_id, &info_hash_v1).await {
-                Ok((norm_hash, wake_ms, started)) => {
+                Ok((wake, wake_ms)) => {
                     if pending_pos.len() >= MAX_PENDING_POS_PER_CONN {
                         if let Some(oldest) = pending_pos.keys().next().cloned() {
                             pending_pos.remove(&oldest);
                         }
                     }
-                    pending_pos.insert(challenge_id.clone(), (norm_hash, started));
+                    pending_pos.insert(challenge_id.clone(), wake);
                     Some(TransportFrame::PosReady {
                         challenge_id,
                         wake_ms,
@@ -984,14 +1047,14 @@ impl SwarmPeerTransport {
                 witness_id: _,
                 deadline_ms: _,
             } => {
-                let Some((woken_hash, wake_started)) = pending_pos.remove(&challenge_id) else {
+                let Some(wake) = pending_pos.remove(&challenge_id) else {
                     return Some(TransportFrame::Error {
                         code: "POS_PHASE_ORDER".into(),
                         message: "PosWake required before PosChallenge".into(),
                     });
                 };
                 match validate_info_hash_v1(&info_hash_v1) {
-                    Ok(h) if h == woken_hash => {}
+                    Ok(h) if h == wake.hash => {}
                     _ => {
                         return Some(TransportFrame::Error {
                             code: "POS_HASH_MISMATCH".into(),
@@ -1002,10 +1065,10 @@ impl SwarmPeerTransport {
                 match self
                     .handle_pos_challenge(
                         &challenge_id,
-                        &woken_hash,
+                        &wake,
                         &piece_indices,
                         &nonce_hex,
-                        wake_started,
+                        &credentials.identity,
                     )
                     .await
                 {
@@ -1033,7 +1096,7 @@ impl SwarmPeerTransport {
         Ok((ih, meta))
     }
 
-    async fn transfer_state(&self, info_hash_v1: &str) -> Result<(String, String)> {
+    async fn transfer_state(&self, info_hash_v1: &str) -> Result<(String, String, Option<String>)> {
         let ih = info_hash_v1.to_string();
         self.swarm_db
             .call_conn(move |conn| {
@@ -1047,11 +1110,11 @@ impl SwarmPeerTransport {
                 if cryo {
                     return Err(MonarrError::Policy("Cryo-Freeze active".into()));
                 }
-                let state: Option<(String, String)> = conn
+                let state: Option<(String, String, Option<String>)> = conn
                     .query_row(
-                        "SELECT state,generation FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                        "SELECT state,generation,broker_seed FROM swarm_staged_torrents WHERE info_hash_v1=?1",
                         [ih],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
                     )
                     .optional()
                     .map_err(db_err)?;
@@ -1060,13 +1123,26 @@ impl SwarmPeerTransport {
             .await
     }
 
-    async fn transfer_gate(&self, hash: &str) -> Result<String> {
-        self.transfer_state(hash).await.map(|(state, _)| state)
+    async fn transfer_gate(&self, hash: &str) -> Result<(String, String, Option<String>)> {
+        let (state, generation, managed) = self.transfer_state(hash).await?;
+        if !matches!(state.as_str(), "seeding" | "downloading") || generation.is_empty() {
+            return Err(MonarrError::Policy("transfer is not serving".into()));
+        }
+        Ok((state, generation, managed))
+    }
+
+    async fn check_serving_generation(&self, hash: &str, expected: &str) -> Result<()> {
+        if self.transfer_gate(hash).await?.1 != expected {
+            return Err(MonarrError::Policy(
+                "transfer changed during request".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn is_current_download(&self, hash: &str, generation: &str) -> Result<bool> {
-        let (state, current) = self.transfer_state(hash).await?;
-        Ok(current == generation && state == "downloading")
+        let (state, current, managed) = self.transfer_state(hash).await?;
+        Ok(managed.is_none() && current == generation && state == "downloading")
     }
 
     async fn serve_metainfo(&self, info_hash_v1: &str, raw_info_sha256: &str) -> Result<Vec<u8>> {
@@ -1135,12 +1211,13 @@ impl SwarmPeerTransport {
                 "no authenticated peers registered for metainfo fetch".into(),
             ));
         }
-        self.refresh_revocations().await?;
-        let noise_cfg = self.identity.to_noise_config();
         let mut last_err = None;
         for addr in peers {
+            self.refresh_revocations().await?;
+            let credentials = self.for_handshake()?;
+            let noise_cfg = credentials.identity.to_noise_config();
             let tcp = match tokio::time::timeout(
-                self.identity.handshake_timeout,
+                credentials.identity.handshake_timeout,
                 TcpStream::connect(addr),
             )
             .await
@@ -1156,13 +1233,17 @@ impl SwarmPeerTransport {
                 }
             };
             let mut stream =
-                match connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await {
+                match connect_swarm_noise(tcp, false, &noise_cfg, &credentials.trust, Utc::now())
+                    .await
+                {
                     Ok(s) => s,
                     Err(e) => {
                         last_err = Some(e);
                         continue;
                     }
                 };
+            self.check_after_io(&credentials, stream.peer_info())
+                .await?;
             let _guard = self.track_peer();
             if let Err(e) = write_transport_frame_bounded(
                 &mut stream,
@@ -1191,6 +1272,8 @@ impl SwarmPeerTransport {
                     continue;
                 }
             };
+            self.check_after_io(&credentials, stream.peer_info())
+                .await?;
             match frame {
                 TransportFrame::MetainfoData {
                     info_hash_v1: resp_ih,
@@ -1236,10 +1319,18 @@ impl SwarmPeerTransport {
     }
 
     async fn build_bitfield(&self, info_hash_v1: &str) -> Result<(u32, String)> {
-        let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
-        let state = self.transfer_gate(&ih).await?;
-        if state == "paused" {
-            return Err(MonarrError::Policy("transfer is paused".into()));
+        let ih = validate_info_hash_v1(info_hash_v1)?;
+        let (state, generation, managed) = self.transfer_gate(&ih).await?;
+        let (_, meta) = self.load_metainfo(&ih).await?;
+        if let Some(binding) = managed {
+            self.check_managed(&binding, &meta, &generation).await?;
+            self.check_serving_generation(&ih, &generation).await?;
+            let total = u32::try_from(meta.pieces_v1.len())
+                .map_err(|_| transport_err("invalid piece count"))?;
+            return Ok((
+                total,
+                B64_STD.encode(Bitfield::full(total as usize).as_bytes()),
+            ));
         }
         // Fast path for verified seeding torrents: avoid re-hashing hundreds of MiB per handshake.
         if state == "seeding" {
@@ -1279,6 +1370,7 @@ impl SwarmPeerTransport {
                 .await
                 .unwrap_or(false);
                 if sizes_ok {
+                    self.check_serving_generation(&ih, &generation).await?;
                     let total = u32::try_from(meta.pieces_v1.len()).unwrap_or(0);
                     return Ok((
                         total,
@@ -1288,38 +1380,50 @@ impl SwarmPeerTransport {
             }
         }
         let seeds = self.paths.seeds_dir();
+        let scan_hash = ih.clone();
         let (bits, total) =
-            tokio::task::spawn_blocking(move || compute_local_bitfield(&seeds, &ih, &meta))
+            tokio::task::spawn_blocking(move || compute_local_bitfield(&seeds, &scan_hash, &meta))
                 .await
                 .map_err(|_| transport_err("bitfield scan aborted"))??;
+        self.check_serving_generation(&ih, &generation).await?;
         Ok((total, B64_STD.encode(bits)))
     }
 
     async fn serve_piece(&self, info_hash_v1: &str, piece_index: u32) -> Result<Vec<u8>> {
-        let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
-        let state = self.transfer_gate(&ih).await?;
-        if state == "paused" {
-            return Err(MonarrError::Policy("transfer is paused".into()));
-        }
-        let seeds = self.paths.seeds_dir();
-        let ih_read = ih.clone();
-        let data = tokio::task::spawn_blocking(move || {
-            read_piece_nofollow(&seeds, &ih_read, &meta, piece_index)
-        })
-        .await
-        .map_err(|_| transport_err("piece read aborted"))??;
+        let ih = validate_info_hash_v1(info_hash_v1)?;
+        let (_, generation, managed) = self.transfer_gate(&ih).await?;
+        let (_, meta) = self.load_metainfo(&ih).await?;
+        let data = if let Some(binding) = managed {
+            self.managed_piece(&binding, &meta, &generation, piece_index)
+                .await?
+        } else {
+            let seeds = self.paths.seeds_dir();
+            let ih_read = ih.clone();
+            tokio::task::spawn_blocking(move || {
+                read_piece_nofollow(&seeds, &ih_read, &meta, piece_index)
+            })
+            .await
+            .map_err(|_| transport_err("piece read aborted"))??
+        };
         let len_i64 = i64::try_from(data.len()).unwrap_or(0);
-        let _ = self
-            .swarm_db
+        // A pause, cryo freeze or replacement while the read was in flight
+        // invalidates both the response and its accounting.
+        self.swarm_db
             .call_conn(move |conn| {
-                conn.execute(
-                    "UPDATE swarm_staged_torrents SET uploaded_bytes = uploaded_bytes + ?2 WHERE info_hash_v1 = ?1",
-                    params![ih, len_i64],
-                )
-                .map_err(db_err)?;
+                let updated = conn
+                    .execute(
+                        "UPDATE swarm_staged_torrents SET uploaded_bytes = uploaded_bytes + ?2
+                     WHERE info_hash_v1=?1 AND generation=?3 AND state IN ('seeding','downloading')
+                     AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
+                        params![ih, len_i64, generation],
+                    )
+                    .map_err(db_err)?;
+                if updated != 1 {
+                    return Err(MonarrError::Policy("transfer changed during read".into()));
+                }
                 Ok(())
             })
-            .await;
+            .await?;
         Ok(data)
     }
 
@@ -1328,11 +1432,13 @@ impl SwarmPeerTransport {
         receipt_json: &str,
         peer_info: &monarr_bt::swarm_noise::VerifiedSwarmPeer,
         peer_addr: SocketAddr,
+        credentials: &Arc<membership::Credentials>,
     ) -> Result<u64> {
+        let identity = &credentials.identity;
         let receipt: SwapReceiptRecord = serde_json::from_str(receipt_json)
             .map_err(|_| MonarrError::Policy("invalid SwapReceipt JSON".into()))?;
-        let my_swarm = self.identity.swarm_id_hex();
-        let my_id = self.identity.member_id.trim().to_ascii_lowercase();
+        let my_swarm = identity.swarm_id_hex();
+        let my_id = identity.member_id.trim().to_ascii_lowercase();
         let peer_id = peer_info.member_id.trim().to_ascii_lowercase();
         if receipt.swarm_id_hex != my_swarm {
             return Err(MonarrError::Policy("SwapReceipt swarm_id mismatch".into()));
@@ -1385,7 +1491,15 @@ impl SwarmPeerTransport {
             })
             .await?;
         let (info_hash_v1, total_bytes_i64) = match staged_meta {
-            Some(pair) => pair,
+            Some((hash,_)) => {
+                // A staged job's progress includes BEP-47 alignment bytes.
+                // Match the catalog's real-byte denominator for upload credit.
+                let (_,meta)=self.load_metainfo(&hash).await?;
+                if meta.info_hash_v2_hex.as_deref()!=Some(&info_hash_v2_hex){
+                    return Err(MonarrError::Policy("SwapReceipt release changed".into()));
+                }
+                (hash,i64::try_from(layout::payload_size(&meta)?).map_err(|_|transport_err("invalid content size"))?)
+            },
             None => self
                 .catalog_db
                 .call_conn(move |conn| {
@@ -1407,12 +1521,17 @@ impl SwarmPeerTransport {
             ));
         }
         let cap_bytes = SwapReceiptVerifier::credit_cap_bytes(total_bytes);
+        let credentials = Arc::clone(credentials);
+        let peer = peer_info.clone();
 
         self.swarm_db
             .call_conn(move |conn| {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_err)?;
+                // Governance might have advanced during the catalog lookup.
+                credentials.check_governance(&tx)?;
+                credentials.check_peer(&peer)?;
                 let prev_session: Option<(i64, i64)> = tx
                     .query_row(
                         "SELECT cumulative_bytes, credited_bytes FROM swarm_swap_receipts \
@@ -1485,93 +1604,81 @@ impl SwarmPeerTransport {
         &self,
         challenge_id: &str,
         info_hash_v1: &str,
-    ) -> Result<(String, u64, Instant)> {
+    ) -> Result<(PendingProbe, u64)> {
         if challenge_id.trim().is_empty() || challenge_id.len() > 128 {
             return Err(MonarrError::Policy("invalid PoS challenge_id".into()));
         }
         let started = Instant::now();
-        let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
-        let state = self.transfer_gate(&ih).await?;
-        if state == "paused" {
-            return Err(MonarrError::Policy("transfer is paused".into()));
+        let ih = validate_info_hash_v1(info_hash_v1)?;
+        let (_, generation, managed) = self.transfer_gate(&ih).await?;
+        let (_, meta) = self.load_metainfo(&ih).await?;
+        if let Some(binding) = managed {
+            self.check_managed(&binding, &meta, &generation).await?;
+        } else {
+            let seeds = self.paths.seeds_dir();
+            let ih_check = ih.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let first = meta
+                    .files
+                    .iter()
+                    .find(|f| !f.is_padding)
+                    .ok_or_else(|| MonarrError::Policy("torrent has no files".into()))?;
+                let rel = Path::new(&ih_check).join(&first.relative_path);
+                let _f = open_seed_nofollow(&seeds, &rel)?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| transport_err("PoS wake check aborted"))??;
         }
-        let seeds = self.paths.seeds_dir();
-        let ih_check = ih.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let first = meta
-                .files
-                .iter()
-                .find(|f| !f.is_padding)
-                .ok_or_else(|| MonarrError::Policy("torrent has no files".into()))?;
-            let rel = Path::new(&ih_check).join(&first.relative_path);
-            let _f = open_seed_nofollow(&seeds, &rel)?;
-            Ok(())
-        })
-        .await
-        .map_err(|_| transport_err("PoS wake check aborted"))??;
+        self.check_serving_generation(&ih, &generation).await?;
         let wake_ms = started.elapsed().as_millis() as u64;
-        Ok((ih, wake_ms, started))
+        Ok((
+            PendingProbe {
+                hash: ih,
+                generation,
+                started,
+            },
+            wake_ms,
+        ))
     }
 
     async fn handle_pos_challenge(
         &self,
         challenge_id: &str,
-        info_hash_v1: &str,
+        wake: &PendingProbe,
         piece_indices: &[u32],
         nonce_hex: &str,
-        wake_started: Instant,
+        identity: &SwarmTransportIdentity,
     ) -> Result<TransportFrame> {
         let burst_started = Instant::now();
-        let (ih, meta) = self.load_metainfo(info_hash_v1).await?;
-        let seeds = self.paths.seeds_dir();
+        if wake.started.elapsed() > Duration::from_millis(POS_WAKE_BUDGET_MS) {
+            return Err(MonarrError::Policy("proof wake expired".into()));
+        }
+        let (_, generation, managed) = self.transfer_gate(&wake.hash).await?;
+        if generation != wake.generation {
+            return Err(MonarrError::Policy(
+                "transfer changed during request".into(),
+            ));
+        }
+        let (ih, meta) = self.load_metainfo(&wake.hash).await?;
         let indices = piece_indices.to_vec();
-        let ih_read = ih.clone();
-        let (digests, proofs) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Vec<PosBlockProof>)> {
-                let mut digests = Vec::with_capacity(indices.len());
-                let mut proofs = Vec::new();
-                let single_file = if meta.files.len() == 1 && !meta.files[0].is_padding {
-                    let f = &meta.files[0];
-                    if f.pieces_root.is_some() && f.length <= MAX_POS_PROOF_FILE_BYTES {
-                        let rel = Path::new(&ih_read).join(&f.relative_path);
-                        let mut fd = open_seed_nofollow(&seeds, &rel)?;
-                        let mut bytes = Vec::with_capacity(f.length as usize);
-                        fd.read_to_end(&mut bytes)?;
-                        let pl_u32 = u32::try_from(meta.piece_length)
-                            .map_err(|_| MonarrError::Policy("piece_length exceeds u32".into()))?;
-                        let tree = crate::pos::Bep52MerkleTree::from_bytes(&bytes, pl_u32)
-                            .map_err(|e| MonarrError::Policy(e.to_string()))?;
-                        Some((bytes, tree))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                for &idx in &indices {
-                    let piece = read_piece_nofollow(&seeds, &ih_read, &meta, idx)?;
-                    digests.push(hex::encode(sha1_bytes(&piece)));
-                    if let Some((ref file_bytes, ref tree)) = single_file {
-                        let block_idx = u64::from(idx)
-                            .checked_mul(meta.piece_length)
-                            .map(|off| off / u64::from(MERKLE_BLOCK_SIZE))
-                            .and_then(|b| u32::try_from(b).ok())
-                            .ok_or_else(|| MonarrError::Policy("block_index overflow".into()))?;
-                        proofs.push(
-                            tree.proof(file_bytes, block_idx)
-                                .map_err(|e| MonarrError::Policy(e.to_string()))?,
-                        );
-                    }
-                }
-                Ok((digests, proofs))
+        let (digests, proofs) = if let Some(binding) = managed {
+            self.managed_proof(&binding, &meta, &generation, &indices)
+                .await?
+        } else {
+            let seeds = self.paths.seeds_dir();
+            let ih_read = ih.clone();
+            tokio::task::spawn_blocking(move || {
+                pos_proof::answer(&seeds, &ih_read, &meta, &indices)
             })
             .await
-            .map_err(|_| transport_err("PoS burst task aborted"))??;
-
-        let wake_ms = wake_started.elapsed().as_millis() as u64;
+            .map_err(|_| transport_err("PoS burst task aborted"))??
+        };
+        self.check_serving_generation(&ih, &wake.generation).await?;
+        let wake_ms = wake.started.elapsed().as_millis() as u64;
         let burst_ms = burst_started.elapsed().as_millis() as u64;
         let sig_bytes = pos_response_signing_bytes(
-            &self.identity.swarm_id_hex(),
+            &identity.swarm_id_hex(),
             challenge_id,
             &ih,
             piece_indices,
@@ -1581,7 +1688,7 @@ impl SwarmPeerTransport {
             burst_ms,
             &proofs,
         )?;
-        let seeder_sig_b64 = self.identity.local_signer.sign_b64(&sig_bytes);
+        let seeder_sig_b64 = identity.local_signer.sign_b64(&sig_bytes);
         Ok(TransportFrame::PosResponse {
             challenge_id: challenge_id.to_string(),
             block_digests_hex: digests,
@@ -1617,7 +1724,7 @@ impl SwarmPeerTransport {
         cancel: CancellationToken,
     ) -> Result<DownloadReport> {
         let ih = validate_info_hash_v1(info_hash_v1)?;
-        let (_, generation) = self.transfer_state(&ih).await?;
+        let (_, generation, _) = self.transfer_state(&ih).await?;
         self.download_for_generation(peer_addr, &ih, torrent_bytes, cancel, &generation)
             .await
     }
@@ -1637,8 +1744,8 @@ impl SwarmPeerTransport {
                 "provided torrent bytes do not match info_hash_v1".into(),
             ));
         }
-        let (state, current) = self.transfer_state(&ih).await?;
-        if state == "paused" || current != generation {
+        let (state, current, managed) = self.transfer_state(&ih).await?;
+        if managed.is_some() || state == "paused" || current != generation {
             return Err(MonarrError::Policy("Transfer paused or replaced.".into()));
         }
         let total_pieces = u32::try_from(meta.pieces_v1.len())
@@ -1659,7 +1766,8 @@ impl SwarmPeerTransport {
             });
         }
         self.refresh_revocations().await?;
-        let noise_cfg = self.identity.to_noise_config();
+        let credentials = self.for_handshake()?;
+        let noise_cfg = credentials.identity.to_noise_config();
         let tcp = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -1674,7 +1782,7 @@ impl SwarmPeerTransport {
                 });
             }
             res = tokio::time::timeout(
-                self.identity.handshake_timeout,
+                credentials.identity.handshake_timeout,
                 TcpStream::connect(peer_addr),
             ) => res
                 .map_err(|_| transport_err(format!("timed out connecting to peer {peer_addr}")))?
@@ -1693,10 +1801,12 @@ impl SwarmPeerTransport {
                     state: "paused".into(),
                 });
             }
-            res = connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()) => res?,
+            res = connect_swarm_noise(tcp, false, &noise_cfg, &credentials.trust, Utc::now()) => res?,
         };
         let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
+        self.check_after_io(&credentials, &peer_info).await?;
+        let identity = &credentials.identity;
 
         let key = ih.clone();
         let expected = generation.to_owned();
@@ -1798,6 +1908,7 @@ impl SwarmPeerTransport {
 
         let mut since_progress_flush: u32 = 0;
         let mut flushed_first = false;
+        let layout = Arc::new(meta.clone());
         for idx in 0..total_pieces {
             if local_bits.has(idx) {
                 continue;
@@ -1825,6 +1936,8 @@ impl SwarmPeerTransport {
             if !peer_bits.has(idx) {
                 continue;
             }
+            self.refresh_revocations().await?;
+            self.check_access(&credentials, &peer_info)?;
             if let Err(e) = write_transport_frame_bounded(
                 &mut stream,
                 &TransportFrame::RequestPiece {
@@ -1910,7 +2023,7 @@ impl SwarmPeerTransport {
                 }
             };
             // Verify SHA-1 (and v2 piece layer / BEP-52 Merkle hash) BEFORE touching disk.
-            if let Err(err) = verify_piece_bytes(&meta, idx, &data) {
+            if let Err(err) = partial::verify(&meta, idx, &data) {
                 let msg = format!("piece {idx} verification rejected: {err}");
                 self.record_transfer_error(&ih, &msg, generation).await;
                 return Err(MonarrError::Policy(msg));
@@ -1920,16 +2033,27 @@ impl SwarmPeerTransport {
             if cancel.is_cancelled() || !self.is_current_download(&ih, generation).await? {
                 return Err(transport_err("Transfer paused or replaced"));
             }
+            self.check_after_io(&credentials, &peer_info).await?;
             let seeds_w = self.paths.seeds_dir();
             let ih_w = ih.clone();
-            tokio::task::spawn_blocking(move || write_part_piece_0600(&seeds_w, &ih_w, idx, &data))
-                .await
-                .map_err(|_| transport_err("piece write task aborted"))??;
+            let layout = Arc::clone(&layout);
+            // Keep the generation check and filesystem creation serialized with
+            // removal and admission. A stale worker must never write under a
+            // hash that has since been assigned to a broker owner.
+            let expected = generation.to_owned();
+            self.swarm_db.call_conn(move |db| {
+                let active:bool = db.query_row("SELECT EXISTS(SELECT 1 FROM swarm_staged_torrents
+                    WHERE info_hash_v1=?1 AND generation=?2 AND state='downloading'
+                    AND broker_seed IS NULL AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1))",
+                    params![ih_w,expected], |row| row.get(0)).map_err(db_err)?;
+                if !active {return Err(transport_err("Transfer paused or replaced"));}
+                partial::write_piece(&seeds_w, &ih_w, &layout, idx, &data)
+            }).await?;
 
             local_bits.set(idx);
             verified_count += 1;
             downloaded_bytes = downloaded_bytes.saturating_add(piece_len);
-            session_bytes = session_bytes.saturating_add(piece_len);
+            session_bytes = session_bytes.saturating_add(layout::payload_in_piece(&meta, idx)?);
             let mut hasher = Sha256::new();
             hasher.update(piece_acc);
             hasher.update(idx.to_be_bytes());
@@ -1954,20 +2078,20 @@ impl SwarmPeerTransport {
 
         let mut receipt_sent = false;
         let mut receipt_accepted = false;
-        if session_bytes > 0 {
+        if session_bytes > 0 && self.check_after_io(&credentials, &peer_info).await.is_ok() {
             let v2_hash = meta
                 .info_hash_v2
                 .ok_or_else(|| MonarrError::Policy("Hybrid torrent missing v2 hash".into()))?;
             let receipt = SwapReceiptRecord::sign(
-                self.identity.swarm_id_hex(),
+                identity.swarm_id_hex(),
                 v2_hash,
-                self.identity.epoch_day,
+                identity.epoch_day,
                 peer_info.member_id.clone(),
-                self.identity.member_id.clone(),
+                identity.member_id.clone(),
                 session_bytes,
                 hex::encode(piece_acc),
                 session_nonce,
-                &self.identity.local_signer,
+                &identity.local_signer,
             )
             .map_err(|e| MonarrError::Policy(e.to_string()))?;
             let receipt_json = serde_json::to_string(&receipt)
@@ -1986,7 +2110,8 @@ impl SwarmPeerTransport {
                     read_transport_frame_bounded(&mut stream, self.frame_io_timeout, Some(&cancel))
                         .await
                 {
-                    receipt_accepted = accepted;
+                    receipt_accepted =
+                        accepted && self.check_after_io(&credentials, &peer_info).await.is_ok();
                 }
             }
         }
@@ -2075,6 +2200,31 @@ impl SwarmPeerTransport {
         deadline_ms: u64,
         witness_signer: &SwarmSigningKey,
     ) -> Result<PosChallengeOutcome> {
+        // Keep the frame buffers and proof exchange off callers' async stacks.
+        let observation::ResultKind::Journaled(row) = Box::pin(self.challenge(
+            peer_addr,
+            meta,
+            piece_indices,
+            deadline_ms,
+            witness_signer,
+            None,
+        ))
+        .await?
+        else {
+            return Err(transport_err("unexpected observation type"));
+        };
+        Ok(row)
+    }
+
+    async fn challenge(
+        &self,
+        peer_addr: SocketAddr,
+        meta: &TorrentMetainfo,
+        piece_indices: Vec<u32>,
+        deadline_ms: u64,
+        witness_signer: &SwarmSigningKey,
+        rescue: Option<&RescueProbe<'_>>,
+    ) -> Result<observation::ResultKind> {
         let ih = validate_info_hash_v1(&meta.info_hash_v1_hex)?;
         if piece_indices.is_empty() || piece_indices.len() > MAX_POS_CHALLENGE_PIECES {
             return Err(MonarrError::Policy(
@@ -2086,30 +2236,51 @@ impl SwarmPeerTransport {
         let nonce_hex = hex::encode(random_bytes_32()?);
 
         self.refresh_revocations().await?;
-        let noise_cfg = self.identity.to_noise_config();
+        let credentials = if let Some(probe) = rescue {
+            let credentials = self.for_witness()?;
+            credentials.check_probe_roles(probe, witness_signer, None)?;
+            credentials
+        } else {
+            self.for_handshake()?
+        };
+        let noise_cfg = credentials.identity.to_noise_config();
         let tcp = TcpStream::connect(peer_addr)
             .await
             .map_err(|e| transport_err(format!("failed connecting PoS peer {peer_addr}: {e}")))?;
+        if rescue.is_some() {
+            tcp.set_nodelay(true)?;
+        }
         let mut stream =
-            connect_swarm_noise(tcp, false, &noise_cfg, &self.trust, Utc::now()).await?;
+            connect_swarm_noise(tcp, false, &noise_cfg, &credentials.trust, Utc::now()).await?;
         let _guard = self.track_peer();
         let peer_info = stream.peer_info().clone();
+        self.check_after_io(&credentials, &peer_info).await?;
+        let identity = &credentials.identity;
 
+        if let Some(probe) = rescue {
+            credentials.check_probe_peer(probe, &peer_info, witness_signer)?;
+        }
+        let can_send = || {
+            if let Some(probe) = rescue {
+                self.check_rescue_access(&credentials, &peer_info)?;
+                credentials.check_probe_peer(probe, &peer_info, witness_signer)?;
+            }
+            Ok(())
+        };
         // Phase 1: wake without disclosing piece indices.
-        let wake_t0 = Instant::now();
-        write_transport_frame_bounded(
-            &mut stream,
-            &TransportFrame::PosWake {
-                challenge_id: challenge_id.clone(),
-                info_hash_v1: ih.clone(),
-                witness_id: witness_id.clone(),
-            },
-            self.frame_io_timeout,
-            None,
-        )
-        .await?;
-        let ready = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, None).await?;
-        let wake_ms = wake_t0.elapsed().as_millis() as u64;
+        let wake = observation::timing::Phase::start(rescue.map(|_| POS_WAKE_BUDGET_MS));
+        let (ready, wake_ms) = wake
+            .exchange(
+                &mut stream,
+                &TransportFrame::PosWake {
+                    challenge_id: challenge_id.clone(),
+                    info_hash_v1: ih.clone(),
+                    witness_id: witness_id.clone(),
+                },
+                self.frame_io_timeout,
+                can_send,
+            )
+            .await?;
         match ready {
             TransportFrame::PosReady {
                 challenge_id: cid, ..
@@ -2123,23 +2294,34 @@ impl SwarmPeerTransport {
         }
 
         // Phase 2: burst challenge for specific piece indices + fresh nonce.
-        let burst_t0 = Instant::now();
-        write_transport_frame_bounded(
-            &mut stream,
-            &TransportFrame::PosChallenge {
-                challenge_id: challenge_id.clone(),
-                info_hash_v1: ih.clone(),
-                piece_indices: piece_indices.clone(),
-                nonce_hex: nonce_hex.clone(),
-                witness_id: witness_id.clone(),
-                deadline_ms,
-            },
-            self.frame_io_timeout,
-            None,
-        )
+        // Authorization can itself have consumed the remaining wake window.
+        // Never disclose the selected pieces after that deadline.
+        wake.before_challenge(async {
+            self.check_after_io(&credentials, &peer_info).await?;
+            if let Some(probe) = rescue {
+                credentials.check_probe_peer(probe, &peer_info, witness_signer)?;
+            }
+            Ok(())
+        })
         .await?;
-        let resp = read_transport_frame_bounded(&mut stream, self.frame_io_timeout, None).await?;
-        let burst_ms = burst_t0.elapsed().as_millis() as u64;
+        let burst = wake.burst(deadline_ms)?;
+        let (resp, burst_ms) = burst
+            .exchange(
+                &mut stream,
+                &TransportFrame::PosChallenge {
+                    challenge_id: challenge_id.clone(),
+                    info_hash_v1: ih.clone(),
+                    piece_indices: piece_indices.clone(),
+                    nonce_hex: nonce_hex.clone(),
+                    witness_id: witness_id.clone(),
+                    deadline_ms,
+                },
+                self.frame_io_timeout,
+                can_send,
+            )
+            .await?;
+        // Verification and revocation refresh must not extend measured service.
+        let received_at = Utc::now().timestamp();
 
         let (digests, reported_wake_ms, reported_burst_ms, seeder_sig_b64, block_proofs) =
             match resp {
@@ -2165,7 +2347,7 @@ impl SwarmPeerTransport {
 
         if ok {
             let sig_bytes = pos_response_signing_bytes(
-                &self.identity.swarm_id_hex(),
+                &identity.swarm_id_hex(),
                 &challenge_id,
                 &ih,
                 &piece_indices,
@@ -2191,50 +2373,64 @@ impl SwarmPeerTransport {
                 }
             }
         }
-        // Verify BEP-52 Merkle block proofs strictly against pieces_root (zero media bytes needed).
-        if ok && meta.files.len() == 1 && !meta.files[0].is_padding {
-            let f = &meta.files[0];
-            if let Some(pieces_root) = f.pieces_root {
-                if f.length <= MAX_POS_PROOF_FILE_BYTES {
-                    if block_proofs.len() != piece_indices.len() {
-                        ok = false;
-                    } else {
-                        for (&piece_idx, proof) in piece_indices.iter().zip(block_proofs.iter()) {
-                            let expected_block = u64::from(piece_idx)
-                                .checked_mul(meta.piece_length)
-                                .map(|off| off / u64::from(MERKLE_BLOCK_SIZE))
-                                .and_then(|b| u32::try_from(b).ok());
-                            if expected_block != Some(proof.block_index) {
-                                ok = false;
-                                break;
-                            }
-                            let leaf_hash: [u8; 32] = Sha256::digest(&proof.data).into();
-                            if !verify_merkle_proof_for_file(
-                                &pieces_root,
-                                f.length,
-                                0,
-                                proof.block_index,
-                                &[leaf_hash],
-                                &proof.merkle_proof,
-                            ) {
-                                ok = false;
-                                break;
-                            }
+        // A legacy multi-file digest-only response cannot qualify a rescue.
+        // Every returned leaf must authenticate to its own file, even when
+        // the v1 piece on the wire ends in virtual zero padding.
+        if ok
+            && (rescue.is_some()
+                || !block_proofs.is_empty()
+                || (meta.files.len() == 1 && meta.files[0].pieces_root.is_some()))
+        {
+            let layout = layout::Layout::new(meta)?;
+            ok = block_proofs.len() == piece_indices.len()
+                && piece_indices
+                    .iter()
+                    .zip(&block_proofs)
+                    .all(|(&idx, proof)| {
+                        let Ok(span) = layout.piece(idx) else {
+                            return false;
+                        };
+                        let f = &meta.files[span.entry];
+                        let Some(pieces_root) = f.pieces_root else {
+                            return false;
+                        };
+                        let Ok(offset) = span.offset(idx, meta.piece_length) else {
+                            return false;
+                        };
+                        let block = u64::from(MERKLE_BLOCK_SIZE);
+                        if offset >= f.length
+                            || offset % block != 0
+                            || offset / block != u64::from(proof.block_index)
+                            || proof.data.len() as u64 != (f.length - offset).min(block)
+                        {
+                            return false;
                         }
-                    }
-                }
-            }
+                        let leaf_hash: [u8; 32] = Sha256::digest(&proof.data).into();
+                        verify_merkle_proof_for_file(
+                            &pieces_root,
+                            f.length,
+                            0,
+                            proof.block_index,
+                            &[leaf_hash],
+                            &proof.merkle_proof,
+                        )
+                    });
         }
 
+        self.refresh_revocations().await?;
+        self.check_access(&credentials, &peer_info)?;
+        if let Some(probe) = rescue {
+            credentials.check_probe_peer(probe, &peer_info, witness_signer)?;
+        }
         let outcome = if ok { "pass" } else { "fail" }.to_string();
         let attest_bytes = canonical_json_bytes(&(
             DOMAIN_POS_WITNESS_ATTEST,
-            self.identity.swarm_id_hex(),
+            identity.swarm_id_hex(),
             &challenge_id,
             &ih,
             &peer_info.member_id,
             &witness_id,
-            self.identity.epoch_day,
+            identity.epoch_day,
             &piece_indices,
             wake_ms,
             burst_ms,
@@ -2243,20 +2439,50 @@ impl SwarmPeerTransport {
         ))
         .map_err(|e| MonarrError::Parse(format!("serialize PoS witness attestation: {e}")))?;
         let witness_sig_b64 = witness_signer.sign_b64(&attest_bytes);
+        let row = PosChallengeOutcome {
+            challenge_id,
+            info_hash_v1: ih,
+            seeder_id: peer_info.member_id.clone(),
+            outcome,
+            wake_ms,
+            burst_ms,
+            deadline_ms,
+            witness_sig_b64,
+        };
+        if let Some(probe) = rescue {
+            // A rescue observation must never also satisfy a request bounty.
+            if !ok {
+                return Err(transport_err("rescue service proof failed"));
+            }
+            let check = probe.attest(
+                row,
+                &piece_indices,
+                &block_proofs,
+                witness_signer,
+                received_at,
+            )?;
+            can_send()?;
+            return Ok(check);
+        }
         let indices_json = serde_json::to_string(&piece_indices)
             .map_err(|e| MonarrError::Parse(format!("serialize piece indices: {e}")))?;
         let created_at = Utc::now().to_rfc3339();
-        let epoch_day = i64::try_from(self.identity.epoch_day).unwrap_or(0);
-        let cid_db = challenge_id.clone();
-        let ih_db = ih.clone();
+        let epoch_day = i64::try_from(identity.epoch_day).unwrap_or(0);
+        let cid_db = row.challenge_id.clone();
+        let ih_db = row.info_hash_v1.clone();
         let seeder_db = peer_info.member_id.clone();
         let witness_db = witness_id.clone();
-        let outcome_db = outcome.clone();
-        let sig_db = witness_sig_b64.clone();
+        let outcome_db = row.outcome.clone();
+        let sig_db = row.witness_sig_b64.clone();
 
         self.swarm_db
             .call_conn(move |conn| {
-                conn.execute(
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                credentials.check_governance(&tx)?;
+                credentials.check_peer(&peer_info)?;
+                tx.execute(
                     "INSERT INTO swarm_pos_journal(
                         challenge_id, info_hash_v1, seeder_id, witness_id, epoch_day,
                         phase1_wake_ms, phase2_burst_ms, rtt_p20_ms, deadline_ms,
@@ -2279,26 +2505,17 @@ impl SwarmPeerTransport {
                     ],
                 )
                 .map_err(db_err)?;
-                Ok(())
+                tx.commit().map_err(db_err)
             })
             .await?;
 
-        Ok(PosChallengeOutcome {
-            challenge_id,
-            info_hash_v1: ih,
-            seeder_id: peer_info.member_id,
-            outcome,
-            wake_ms,
-            burst_ms,
-            deadline_ms,
-            witness_sig_b64,
-        })
+        Ok(observation::ResultKind::Journaled(row))
     }
 
     /// Re-hash local seed files via `open_seed_nofollow` and persist updated counts and state.
     pub async fn recheck_torrent(&self, info_hash_v1: &str) -> Result<(u32, u32, u64)> {
         let hash = validate_info_hash_v1(info_hash_v1)?;
-        let (_, previous) = self.transfer_state(&hash).await?;
+        let (_, previous, _) = self.transfer_state(&hash).await?;
         self.recheck_generation(&hash, previous).await
     }
 
@@ -2308,6 +2525,12 @@ impl SwarmPeerTransport {
         previous: String,
     ) -> Result<(u32, u32, u64)> {
         let (ih, meta) = self.load_metainfo(hash).await?;
+        let (_, current, managed) = self.transfer_state(&ih).await?;
+        if previous != current {
+            return Err(MonarrError::Policy(
+                "transfer changed during request".into(),
+            ));
+        }
         let key = ih.clone();
         let generation = Uuid::new_v4().simple().to_string();
         let next = generation.clone();
@@ -2320,6 +2543,9 @@ impl SwarmPeerTransport {
             return Err(MonarrError::Policy(
                 "Transfer changed or sharing is frozen. Refresh before checking.".into(),
             ));
+        }
+        if let Some(binding) = managed {
+            return self.recheck_managed(binding, meta, generation).await;
         }
         let seeds = self.paths.seeds_dir();
         let ih_scan = ih.clone();
@@ -2495,7 +2721,7 @@ fn compute_local_bitfield(
         // Check assembled seed files first, then verified `.parts/` fallback.
         let ok_assembled = read_piece_from_assembled(seeds_dir, info_hash_v1, meta, idx)
             .ok()
-            .is_some_and(|buf| verify_piece_bytes(meta, idx, &buf).is_ok());
+            .is_some_and(|buf| partial::verify(meta, idx, &buf).is_ok());
         if ok_assembled {
             set_bit(&mut bits, idx);
             continue;
@@ -2511,7 +2737,7 @@ fn compute_local_bitfield(
                 Ok(buf)
             })
             .ok()
-            .is_some_and(|buf| verify_piece_bytes(meta, idx, &buf).is_ok());
+            .is_some_and(|buf| partial::verify(meta, idx, &buf).is_ok());
         if ok_part {
             set_bit(&mut bits, idx);
         }
@@ -2526,7 +2752,7 @@ fn read_piece_nofollow(
     piece_index: u32,
 ) -> Result<Vec<u8>> {
     if let Ok(data) = read_piece_from_assembled(seeds_dir, info_hash_v1, meta, piece_index) {
-        if verify_piece_bytes(meta, piece_index, &data).is_ok() {
+        if partial::verify(meta, piece_index, &data).is_ok() {
             return Ok(data);
         }
     }
@@ -2537,7 +2763,7 @@ fn read_piece_nofollow(
     let mut buf = Vec::new();
     f.take(expected_piece_len(meta, piece_index).saturating_add(1))
         .read_to_end(&mut buf)?;
-    verify_piece_bytes(meta, piece_index, &buf)?;
+    partial::verify(meta, piece_index, &buf)?;
     Ok(buf)
 }
 
@@ -2568,8 +2794,7 @@ fn read_piece_from_assembled(
             if f.is_padding {
                 out.resize(out.len() + take_len, 0u8);
             } else {
-                let rel = Path::new(info_hash_v1).join(&f.relative_path);
-                let mut fd = open_seed_nofollow(seeds_dir, &rel)?;
+                let mut fd = partial::local_file(seeds_dir, info_hash_v1, f)?;
                 fd.seek(SeekFrom::Start(take_start))?;
                 let mut chunk = vec![0u8; take_len];
                 fd.read_exact(&mut chunk)?;
@@ -2612,62 +2837,6 @@ fn ensure_safe_subdir_0700(root: &Path, rel: &Path) -> Result<PathBuf> {
         }
     }
     Ok(cur)
-}
-
-fn open_temp_0600_nofollow(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-    }
-}
-
-fn write_atomic_0600(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<()> {
-    let dest = dir.join(file_name);
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() {
-            return Err(MonarrError::Policy(
-                "refusing to overwrite symlink in seeds dir".into(),
-            ));
-        }
-    }
-    let tmp = dir.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    let mut f = open_temp_0600_nofollow(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_data()?;
-    drop(f);
-    set_permissions_mode(&tmp, 0o600)?;
-    fs::rename(&tmp, &dest).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
-}
-
-fn write_part_piece_0600(
-    seeds_dir: &Path,
-    info_hash_v1: &str,
-    piece_index: u32,
-    data: &[u8],
-) -> Result<()> {
-    let rel = Path::new(info_hash_v1).join(".parts");
-    let parts_dir = ensure_safe_subdir_0700(seeds_dir, &rel)?;
-    write_atomic_0600(&parts_dir, &format!("{piece_index}.part"), data)
 }
 
 pub(crate) fn torrent_raw_info_sha256(bytes: &[u8]) -> Result<String> {

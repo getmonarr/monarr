@@ -33,7 +33,7 @@ const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_IDENTITY_LEN: usize = 254;
 
 /// Structured, sanitized errors returned by [`CapMailBridgeClient`] and [`PublicOnlyDnsResolver`].
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum CapMailClientError {
     #[error("{0}")]
     InvalidInput(String),
@@ -66,6 +66,14 @@ pub enum CapMailClientError {
         recipient: String,
         message: String,
     },
+}
+
+// Callers may need the typed recipient for routing or reauthorization.
+// Only locally constructed diagnostics belong in logs.
+impl std::fmt::Debug for CapMailClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl CapMailClientError {
@@ -121,9 +129,9 @@ impl PublicOnlyDnsResolver {
             return Ok(vec![SocketAddr::new(ip, 0)]);
         }
         if is_restricted_hostname(&host) {
-            return Err(CapMailClientError::SsrfBlocked(format!(
-                "SSRF guard rejected local host: {host}"
-            )));
+            return Err(CapMailClientError::SsrfBlocked(
+                "SSRF guard rejected local host".into(),
+            ));
         }
 
         let lookup = tokio::time::timeout(
@@ -131,25 +139,22 @@ impl PublicOnlyDnsResolver {
             tokio::net::lookup_host((host.as_str(), 0)),
         )
         .await
-        .map_err(|_| CapMailClientError::DnsFailed(format!("DNS lookup timed out for '{host}'")))?
-        .map_err(|_| {
-            CapMailClientError::DnsFailed(format!("DNS resolution failed for '{host}'"))
-        })?;
+        .map_err(|_| CapMailClientError::DnsFailed("CAPMail DNS lookup timed out".into()))?
+        .map_err(|_| CapMailClientError::DnsFailed("CAPMail DNS resolution failed".into()))?;
 
         let mut verified = Vec::new();
         for addr in lookup {
             if is_non_public_ip(addr.ip()) {
-                return Err(CapMailClientError::SsrfBlocked(format!(
-                    "SSRF guard: '{host}' resolved to restricted IP {}",
-                    addr.ip()
-                )));
+                return Err(CapMailClientError::SsrfBlocked(
+                    "SSRF guard rejected a restricted DNS result".into(),
+                ));
             }
             verified.push(SocketAddr::new(addr.ip(), 0));
         }
         if verified.is_empty() {
-            return Err(CapMailClientError::DnsFailed(format!(
-                "host '{host}' resolved to no IP addresses"
-            )));
+            return Err(CapMailClientError::DnsFailed(
+                "CAPMail DNS returned no IP addresses".into(),
+            ));
         }
         Ok(verified)
     }
@@ -195,7 +200,7 @@ impl Default for CapMailBridgeConfig {
 }
 
 /// Discovery metadata returned by [`CapMailBridgeClient::probe_peer`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveredCapMailPeer {
     pub domain: String,
     pub base_url: String,
@@ -216,7 +221,7 @@ pub struct DiscoveredCapMailPeer {
 }
 
 /// Pinned peer state consumed by [`CapMailBridgeClient::deliver_card`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinnedCapMailPeer {
     pub domain: String,
     pub base_url: String,
@@ -226,6 +231,8 @@ pub struct PinnedCapMailPeer {
     #[serde(default)]
     pub blocked: bool,
 }
+
+crate::wire::private_debug!(DiscoveredCapMailPeer, PinnedCapMailPeer);
 
 impl PinnedCapMailPeer {
     pub fn from_discovered(peer: &DiscoveredCapMailPeer) -> Self {
@@ -246,10 +253,9 @@ impl PinnedCapMailPeer {
         probed: &DiscoveredCapMailPeer,
     ) -> std::result::Result<Self, CapMailClientError> {
         if !probed.domain.eq_ignore_ascii_case(&self.domain) {
-            return Err(CapMailClientError::KeyMismatch(format!(
-                "discovered domain '{}' does not match pinned '{}'",
-                probed.domain, self.domain
-            )));
+            return Err(CapMailClientError::KeyMismatch(
+                "discovered domain does not match pinned domain".into(),
+            ));
         }
         let pinned_pk = decode_ed25519_pubkey_b64(&self.identity_pubkey_b64).map_err(|e| {
             CapMailClientError::KeyMismatch(format!("invalid pinned peer key: {e}"))
@@ -260,19 +266,18 @@ impl PinnedCapMailPeer {
 
         if pinned_pk != probed_pk {
             let Some(ref rot) = probed.key_rotation else {
-                return Err(CapMailClientError::KeyMismatch(format!(
-                    "CAPMail peer key mismatch for pinned domain '{}' without KeyRotationStatement",
-                    self.domain
-                )));
+                return Err(CapMailClientError::KeyMismatch(
+                    "CAPMail peer key mismatch without KeyRotationStatement".into(),
+                ));
             };
             let rot_new_pk = decode_ed25519_pubkey_b64(&rot.new_public_key).map_err(|e| {
                 CapMailClientError::KeyMismatch(format!("invalid rotation new_public_key: {e}"))
             })?;
             if rot_new_pk != probed_pk {
-                return Err(CapMailClientError::KeyMismatch(format!(
-                    "key rotation new_public_key does not match discovered identity_public_key for '{}'",
-                    self.domain
-                )));
+                return Err(CapMailClientError::KeyMismatch(
+                    "key rotation new_public_key does not match discovered identity_public_key"
+                        .into(),
+                ));
             }
             verify_key_rotation_statement(rot, &self.domain, &self.identity_pubkey_b64).map_err(
                 |e| {
@@ -440,9 +445,9 @@ impl CapMailBridgeClient {
     ) -> std::result::Result<DiscoveredCapMailPeer, CapMailClientError> {
         let domain_lc = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if !is_valid_dns_hostname(&domain_lc) {
-            return Err(CapMailClientError::InvalidInput(format!(
-                "invalid peer domain: {domain}"
-            )));
+            return Err(CapMailClientError::InvalidInput(
+                "invalid peer domain".into(),
+            ));
         }
         let candidates: Vec<String> = if let Some(base) = explicit_base_url {
             vec![format!(
@@ -478,20 +483,20 @@ impl CapMailBridgeClient {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
                     last_err = CapMailClientError::Transport(format!(
-                        "{candidate} returned HTTP {}",
+                        "CAPMail discovery returned HTTP {}",
                         r.status().as_u16()
                     ));
                     continue;
                 }
                 Err(e) => {
                     let msg = if e.is_timeout() {
-                        format!("request to {candidate} timed out")
+                        "CAPMail discovery request timed out"
                     } else if e.is_connect() {
-                        format!("connection to {candidate} failed")
+                        "CAPMail discovery connection failed"
                     } else {
-                        format!("GET {candidate} failed")
+                        "CAPMail discovery GET failed"
                     };
-                    last_err = CapMailClientError::Transport(msg);
+                    last_err = CapMailClientError::Transport(msg.into());
                     continue;
                 }
             };
@@ -508,26 +513,24 @@ impl CapMailBridgeClient {
                     if e.contains("exceeds") {
                         CapMailClientError::Protocol(e)
                     } else {
-                        CapMailClientError::Transport(format!(
-                            "failed to read discovery response from {candidate}"
-                        ))
+                        CapMailClientError::Transport(
+                            "failed to read CAPMail discovery response".into(),
+                        )
                     }
                 })?;
             let doc: DiscoveryDocument = serde_json::from_slice(&bytes).map_err(|_| {
                 CapMailClientError::Protocol("invalid capmail.json discovery document".into())
             })?;
             if doc.protocol != "capmail" {
-                return Err(CapMailClientError::Protocol(format!(
-                    "unexpected discovery protocol: {}",
-                    doc.protocol
-                )));
+                return Err(CapMailClientError::Protocol(
+                    "unexpected discovery protocol, expected capmail".into(),
+                ));
             }
             if !doc.domain.trim().is_empty() && !doc.domain.trim().eq_ignore_ascii_case(&domain_lc)
             {
-                return Err(CapMailClientError::Protocol(format!(
-                    "discovery document domain '{}' does not match target '{domain_lc}'",
-                    doc.domain
-                )));
+                return Err(CapMailClientError::Protocol(
+                    "discovery document domain does not match target".into(),
+                ));
             }
 
             let base_url = url
@@ -572,9 +575,7 @@ impl CapMailBridgeClient {
                 peer_floor,
             ) {
                 return Err(CapMailClientError::VersionMismatch {
-                    message: format!(
-                        "CAPMail refused peer '{domain_lc}' ({reason}): local v{local}, peer v{peer}"
-                    ),
+                    message: format!("CAPMail refused incompatible peer ({reason})"),
                     local,
                     peer,
                     local_is_behind,
@@ -583,29 +584,26 @@ impl CapMailBridgeClient {
 
             let deliver_url = self.validate_endpoint_url(&doc.deliver_endpoint).await?;
             if !endpoint_matches_peer_authority(&deliver_url, &url, &domain_lc) {
-                return Err(CapMailClientError::Protocol(format!(
-                    "CAPMail deliver_endpoint '{}' is outside authority for '{domain_lc}'",
-                    doc.deliver_endpoint
-                )));
+                return Err(CapMailClientError::Protocol(
+                    "CAPMail deliver_endpoint is outside authority".into(),
+                ));
             }
             if !doc.keypackages_endpoint.trim().is_empty() {
                 let kp_url = self
                     .validate_endpoint_url(&doc.keypackages_endpoint)
                     .await?;
                 if !endpoint_matches_peer_authority(&kp_url, &url, &domain_lc) {
-                    return Err(CapMailClientError::Protocol(format!(
-                        "CAPMail keypackages_endpoint '{}' is outside authority for '{domain_lc}'",
-                        doc.keypackages_endpoint
-                    )));
+                    return Err(CapMailClientError::Protocol(
+                        "CAPMail keypackages_endpoint is outside authority".into(),
+                    ));
                 }
             }
             if !doc.renew_endpoint.trim().is_empty() {
                 let renew_url = self.validate_endpoint_url(&doc.renew_endpoint).await?;
                 if !endpoint_matches_peer_authority(&renew_url, &url, &domain_lc) {
-                    return Err(CapMailClientError::Protocol(format!(
-                        "CAPMail renew_endpoint '{}' is outside authority for '{domain_lc}'",
-                        doc.renew_endpoint
-                    )));
+                    return Err(CapMailClientError::Protocol(
+                        "CAPMail renew_endpoint is outside authority".into(),
+                    ));
                 }
             }
 
@@ -698,10 +696,9 @@ impl CapMailBridgeClient {
         vouch_by: Option<String>,
     ) -> std::result::Result<(DeliveryReceipt, Option<PinnedCapMailPeer>), CapMailClientError> {
         if peer.blocked {
-            return Err(CapMailClientError::Protocol(format!(
-                "CAPMail peer '{}' is blocked",
-                peer.domain
-            )));
+            return Err(CapMailClientError::Protocol(
+                "CAPMail peer is blocked".into(),
+            ));
         }
         if !valid_sender(sender) {
             return Err(CapMailClientError::InvalidInput(
@@ -728,10 +725,9 @@ impl CapMailBridgeClient {
         if !peer.base_url.trim().is_empty() {
             let base_url = self.validate_endpoint_url(&peer.base_url).await?;
             if !endpoint_matches_peer_authority(&deliver_url, &base_url, &domain_lc) {
-                return Err(CapMailClientError::Protocol(format!(
-                    "CAPMail deliver_endpoint '{}' is outside authority for '{domain_lc}'",
-                    peer.deliver_endpoint
-                )));
+                return Err(CapMailClientError::Protocol(
+                    "CAPMail deliver_endpoint is outside authority".into(),
+                ));
             }
         }
 
@@ -749,8 +745,8 @@ impl CapMailBridgeClient {
             let max_bits = self.cfg.max_outbound_pow_bits.min(MAX_OUTBOUND_POW_BITS);
             if peer.cold_knock_pow_bits > max_bits {
                 return Err(CapMailClientError::Protocol(format!(
-                    "peer '{}' requires {} PoW bits, exceeding outbound cap ({max_bits})",
-                    peer.domain, peer.cold_knock_pow_bits
+                    "peer requires {} PoW bits, exceeding outbound cap ({max_bits})",
+                    peer.cold_knock_pow_bits
                 )));
             }
             let s = sender.to_string();
@@ -794,7 +790,14 @@ impl CapMailBridgeClient {
             .send()
             .await
             .map_err(|e| {
-                CapMailClientError::Transport(format!("POST /capmail/deliver failed: {e}"))
+                let reason = if e.is_timeout() {
+                    "CAPMail delivery timed out"
+                } else if e.is_connect() {
+                    "CAPMail delivery connection failed"
+                } else {
+                    "POST /capmail/deliver failed"
+                };
+                CapMailClientError::Transport(reason.into())
             })?;
 
         let status = resp.status();
@@ -823,12 +826,9 @@ impl CapMailBridgeClient {
                 .is_some_and(|p| p.upgrade_required_by == "server");
             return Err(CapMailClientError::VersionMismatch {
                 local: self.cfg.muddle_version.clone(),
-                peer: peer_ver.clone(),
+                peer: peer_ver,
                 local_is_behind,
-                message: format!(
-                    "CAPMail delivery refused by '{}' (426 Upgrade Required; peer v{peer_ver})",
-                    peer.domain
-                ),
+                message: "CAPMail delivery refused (426 Upgrade Required)".into(),
             });
         }
         if status == reqwest::StatusCode::FORBIDDEN {
@@ -837,27 +837,26 @@ impl CapMailBridgeClient {
                     return Err(CapMailClientError::CapabilityRevoked {
                         peer: peer.domain.clone(),
                         recipient: recipient.to_string(),
-                        message: err_obj.message,
+                        message: "CAPMail delivery capability revoked (403)".into(),
                     });
                 }
                 if err_obj.error == "capability_expired" {
                     return Err(CapMailClientError::CapabilityExpired {
                         peer: peer.domain.clone(),
                         recipient: recipient.to_string(),
-                        message: err_obj.message,
+                        message: "CAPMail delivery capability expired (403)".into(),
                     });
                 }
             }
         }
         if !status.is_success() {
-            let err_txt = String::from_utf8_lossy(&body);
             return Err(CapMailClientError::Protocol(format!(
-                "remote CAPMail delivery rejected ({status}): {err_txt}"
+                "remote CAPMail delivery rejected ({status})"
             )));
         }
 
         let receipt: DeliveryReceipt = serde_json::from_slice(&body)
-            .map_err(|e| CapMailClientError::Protocol(format!("parse DeliveryReceipt: {e}")))?;
+            .map_err(|_| CapMailClientError::Protocol("invalid CAPMail delivery receipt".into()))?;
         let remote_ver = if !receipt.server_muddle_version.trim().is_empty() {
             Some(receipt.server_muddle_version.trim())
         } else {
@@ -878,10 +877,7 @@ impl CapMailBridgeClient {
             None,
         ) {
             return Err(CapMailClientError::VersionMismatch {
-                message: format!(
-                    "CAPMail refused receipt from incompatible peer '{}' ({reason}; v{pv}, local v{local})",
-                    peer.domain
-                ),
+                message: format!("CAPMail refused receipt from incompatible peer ({reason})"),
                 local,
                 peer: pv,
                 local_is_behind,
@@ -1000,7 +996,11 @@ async fn read_bounded_response(
         }
     }
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "response stream failed".to_owned())?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!("response exceeds {max_bytes} bytes"));
         }
@@ -1284,6 +1284,131 @@ mod k7_ratchet_tests {
             let _ = axum::serve(listener, app).await;
         });
         (base_url, handle)
+    }
+
+    #[test]
+    fn mailbox_and_capability_are_on_the_wire_but_not_in_diagnostics() {
+        let key = DaemonEd25519Key::generate().unwrap();
+        let sender = "sender@example.test";
+        let recipient = "recipient@example.test";
+        let cap = test_mail_cap(&key, sender, recipient, sender, 24);
+        let req = DeliveryRequest {
+            recipient: recipient.into(),
+            sender: sender.into(),
+            card_type: "markdown".into(),
+            payload_b64: "private-body".into(),
+            capability: Some(cap.clone()),
+            knock: None,
+            sender_muddle_version: None,
+        };
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["recipient"], recipient);
+        assert_eq!(wire["capability"]["claims"]["recipient_mailbox"], recipient);
+        let mut receipt = sign_receipt(
+            &key,
+            "example.test",
+            recipient,
+            "delivered",
+            "digest",
+            DEFAULT_MUDDLE_VERSION,
+        );
+        let check = |r: &DeliveryReceipt, to: &str| {
+            verify_receipt_for(
+                &key.public_key_bytes(),
+                r,
+                "example.test",
+                to,
+                "delivered",
+                "digest",
+            )
+        };
+        check(&receipt, recipient).unwrap();
+        let mismatch = check(&receipt, sender).unwrap_err();
+        assert_eq!(mismatch.to_string(), "delivery receipt recipient mismatch");
+        receipt.status = "private-body".into();
+        let failure = check(&receipt, recipient).unwrap_err();
+        let diagnostics = format!(
+            "{req:?} {cap:?} {:?} {receipt:?} {mismatch:?} {failure:?}",
+            cap.claims
+        );
+        for secret in [sender, recipient, "private-body", &cap.signature_b64] {
+            assert!(!diagnostics.contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_errors_cannot_echo_mailboxes_or_response_bodies() {
+        let client = CapMailBridgeClient::new(CapMailBridgeConfig {
+            allow_private_endpoints: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let key = DaemonEd25519Key::generate().unwrap();
+        let sender = "sender@example.test";
+        let recipient = "recipient@example.test";
+        let card = SemanticCard::Markdown {
+            subject: None,
+            text: "private-body".into(),
+        };
+        for (status, code) in [
+            (StatusCode::FORBIDDEN, "capability_revoked"),
+            (StatusCode::FORBIDDEN, "capability_expired"),
+            (StatusCode::BAD_REQUEST, "bad_input"),
+            (StatusCode::UPGRADE_REQUIRED, "upgrade"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let peer = PinnedCapMailPeer {
+                domain: "example.test".into(),
+                deliver_endpoint: format!("{base_url}/deliver?key=private-url"),
+                base_url,
+                identity_pubkey_b64: key.public_key_b64(),
+                cold_knock_pow_bits: 0,
+                blocked: false,
+            };
+            let app = Router::new().route("/deliver", post(move |Json(req): Json<DeliveryRequest>| async move {
+                (status, Json(serde_json::json!({
+                    "error": code, "message": format!("private-body {} {}", req.sender, req.recipient),
+                    "server_muddle_version": "1.0.0+private-body", "peer_muddle_version": "0.1.0",
+                    "upgrade_required_by": "server"
+                })))
+            }));
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let cap = test_mail_cap(&key, sender, recipient, sender, 24);
+            let error = client
+                .deliver_card(&peer, sender, recipient, &card, Some(cap), None, None)
+                .await
+                .unwrap_err();
+            handle.abort();
+            let diagnostics = format!("{peer:?} {card:?} {error} {error:?}");
+            for secret in [sender, recipient, "private-body", "private-url"] {
+                assert!(!diagnostics.contains(secret));
+            }
+            assert!(error.to_string().contains(&status.as_u16().to_string()));
+            match (code, error) {
+                (
+                    "capability_revoked",
+                    CapMailClientError::CapabilityRevoked { recipient: to, .. },
+                )
+                | (
+                    "capability_expired",
+                    CapMailClientError::CapabilityExpired { recipient: to, .. },
+                ) => {
+                    assert_eq!(to, recipient);
+                }
+                ("bad_input", CapMailClientError::Protocol(_))
+                | (
+                    "upgrade",
+                    CapMailClientError::VersionMismatch {
+                        local_is_behind: true,
+                        ..
+                    },
+                ) => {}
+                _ => panic!("unexpected CAPMail error class"),
+            }
+        }
     }
 
     // K7-CAP-001 live client test: malformed `x-capmail-epoch: 01` or `+1` fails closed on both

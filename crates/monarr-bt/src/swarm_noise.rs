@@ -342,6 +342,18 @@ pub enum PeerRevocationState {
 
 /// Trust context queried during mutual `SwarmPeerAuthFrame` verification.
 pub trait SwarmTrustVerifier: Send + Sync {
+    /// Managed transports pin the signed lease to the exact active epoch.
+    /// Static users retain the existing dual-PSK handshake policy.
+    fn required_operational_epoch(&self) -> Option<(u64, u32)> {
+        None
+    }
+
+    /// Earliest signed lease issuance accepted after a governance update.
+    /// Static registries and swarms still at genesis have no additional floor.
+    fn required_lease_start(&self) -> Option<DateTime<Utc>> {
+        None
+    }
+
     /// Active unrevoked Supernode certificates (`tree_depth == 0`) used to verify Witness sigs.
     fn active_supernodes(&self) -> &[SwarmSupernodeCert];
     /// Return the expected Ed25519 node public key bound to `member_id` (fail-closed if `None`).
@@ -534,6 +546,31 @@ impl SwarmPeerAuthFrame {
         let validity = lease
             .verify(&swarm_id_hex, trust.active_supernodes(), now)
             .map_err(|_| DropReason::InvalidLease)?;
+        // A surviving quorum can still validate a grant from before a removal,
+        // even in the same operational epoch. Check before granting seed-only access.
+        if let Some(start) = trust.required_lease_start() {
+            if lease.issued_at < start
+                || !trust
+                    .active_supernodes()
+                    .iter()
+                    .any(|sn| sn.cert_id == lease.cluster_anchor_cert_id)
+            {
+                return Err(DropReason::InvalidLease);
+            }
+        }
+        if let Some(epoch) = trust.required_operational_epoch() {
+            if epoch != (lease.operational_epoch_day, lease.operational_epoch_rev)
+                || lease.issued_at > now
+            {
+                return Err(DropReason::InvalidLease);
+            }
+            // Clock skew tolerance cannot grant a managed download after expiry.
+            if now >= lease.expires_at {
+                standing = standing.combine(PeerStandingAccess::SeedOnly(
+                    SeedOnlyReason::PartitionGrace72h,
+                ));
+            }
+        }
 
         // Node key binding: registry lookup + canonical key check + role-bound session signature.
         validate_ed25519_pubkey(&self.node_pubkey).map_err(|_| DropReason::KeyBindingMismatch)?;
@@ -585,6 +622,9 @@ impl SwarmPeerAuthFrame {
             node_pubkey: self.node_pubkey,
             protocol_version: self.protocol_version,
             lease_id,
+            lease_expires_at: lease.expires_at,
+            operational_epoch_day: lease.operational_epoch_day,
+            operational_epoch_rev: lease.operational_epoch_rev,
             cluster_anchor_cert_id: lease.cluster_anchor_cert_id.to_string(),
             sponsor_cert_id: lease.sponsor_cert_id.map(|u| u.to_string()),
             revocation_delta_seq: self.revocation_delta_seq,
@@ -606,6 +646,10 @@ pub struct VerifiedSwarmPeer {
     pub node_pubkey: [u8; 32],
     pub protocol_version: u32,
     pub lease_id: String,
+    /// Authenticated lease bounds retained for long-lived managed connections.
+    pub lease_expires_at: DateTime<Utc>,
+    pub operational_epoch_day: u64,
+    pub operational_epoch_rev: u32,
     pub cluster_anchor_cert_id: String,
     pub sponsor_cert_id: Option<String>,
     pub revocation_delta_seq: u64,

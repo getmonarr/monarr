@@ -1,0 +1,343 @@
+{
+  "release": "hold",
+  "scope": "Local native processes under one Unix account. Two enrolled profiles, independent quorum services, separate profile issuer processes and loopback HTTPS test mailboxes. Each of four timer passes used an accelerated initial wait. The operator gave both first renewals a four-minute lifetime, then restored ordinary six-hour issuance. The second pass ran before half-life within the permit renewal window. Both permit replacements happened during one three-block receive. Recovery used a separate database initialized to the state just before commit.",
+  "renewal": {
+    "command": "umask 077\npython3 -B scripts/verify_mycelium_quorum.py --governance",
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "allocation_markers_preserved": true,
+      "authority_withdrawn_before_allocation": true,
+      "auto_renewed_profiles": 2,
+      "bytes_after_reauthentication": 42,
+      "directory_events": {
+        "no_unauthorized_allocation": true,
+        "resume_and_replay_unchanged": true,
+        "source_unchanged": true
+      },
+      "discovery_pin_blocked_bearer": true,
+      "export_deadline_preserved": true,
+      "governance_generation": 2,
+      "idle_channel_revoked": true,
+      "mailbox": {
+        "denied": 3,
+        "discovered": 13,
+        "domain_denied": 1,
+        "explicit": [
+          5,
+          5
+        ],
+        "implicit": [
+          6,
+          5
+        ],
+        "revoked": 1,
+        "successful": 21,
+        "unexpected": 0,
+        "wrong_selector": 1
+      },
+      "matching_epoch_installed": true,
+      "member_transport_version": 2,
+      "mid_transfer_renewals": 2,
+      "observed_from_empty_inode": true,
+      "original_inode_preserved": true,
+      "permit_reconnects": 2,
+      "prior_grants_held": true,
+      "reauthenticated_before_resume": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_objects": 1,
+      "recovered_pending_profiles": 2,
+      "renewal_receipts": [
+        {
+          "governance_polls": 6,
+          "issuer_grants": 2,
+          "quorum_renewals": 2,
+          "witness_approvals": 4
+        },
+        {
+          "governance_polls": 4,
+          "issuer_grants": 2,
+          "quorum_renewals": 2,
+          "witness_approvals": 4
+        }
+      ],
+      "replay_bytes": 0,
+      "resumed_in_place": true,
+      "revocation_blocked_next_block": true,
+      "sender_bindings": 2,
+      "sender_objects": 1,
+      "short_permit_replacements": 2,
+      "single_writer_during_renewals": true,
+      "tampered_epoch_denials": 2,
+      "terminal_denial_dropped_channel": true,
+      "timer_passes": 4,
+      "verified": true
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "regressions": {
+    "storage_and_bt": {
+      "commands": [
+        "~/bin/cargo-turn test --offline --locked -p monarr-storage --lib --test storage_owner --message-format short --quiet -- --test-threads=1",
+        "~/bin/cargo-turn test --offline --locked -p monarr-bt --test standalone --message-format short --quiet -- --test-threads=1"
+      ],
+      "passed": 84,
+      "failed": 0,
+      "ignored": 0
+    },
+    "rust": {
+      "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bins --test myceliumd --test myceliumd_issuer --test swarm_live_transfer_e2e --test swarm_chaos_e2e --message-format short --no-fail-fast --quiet -- --test-threads=1",
+      "passed": 213,
+      "failed": 0,
+      "ignored": 11
+    },
+    "lint": {
+      "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-storage -p monarr-bt -p monarr-swarm --lib --bins --test storage_owner --test standalone --test myceliumd --message-format short -- -D warnings",
+      "passed": true
+    },
+    "linux_check": {
+      "target": "x86_64-unknown-linux-musl",
+      "binaries": [
+        "monarr",
+        "myceliumd",
+        "mycelium-renewald",
+        "monarrbt",
+        "monarr-storaged"
+      ],
+      "passed": true
+    },
+    "responder": {
+      "command": "python3 -B scripts/verify_mycelium_rewards.py --independent",
+      "altered_receipts_denied": 2,
+      "assignment_downgrades_denied": 1,
+      "authenticated_piece_reads": 6,
+      "authenticated_tail_reads": 4,
+      "authority_assignments_verified": 2,
+      "award_checks_matched": 2,
+      "balanced_legs": 2,
+      "bound_capmail_refreshes": 2,
+      "broker_loss_denied": true,
+      "catalog_conflict_denied": true,
+      "changed_endpoint_pins_denied": 2,
+      "changed_epoch_keys_denied": 2,
+      "concurrent_responses_denied": 2,
+      "conflicting_manifests_denied": 2,
+      "consumed_responses_denied": 2,
+      "daemon_proofs": 2,
+      "denied_before_post": true,
+      "detached_owner_denied": true,
+      "distinct_witnesses": 2,
+      "episode_root_verified": true,
+      "exact_actor_credit_mbp": 1,
+      "expired_witness_trust_denied": 2,
+      "governance_mismatches_denied": 2,
+      "identical_witness_replays": 2,
+      "independent_witnesses": 2,
+      "interrupted_response_replay_denied": true,
+      "invalid_allocation_reserved_mbp": 0,
+      "invalid_allocations_denied": 4,
+      "legacy_add_denied": true,
+      "legacy_seed_directory_changes": 0,
+      "mailbox": {
+        "denied": 2,
+        "discovered": 10,
+        "domain_denied": 0,
+        "explicit": [
+          8,
+          0
+        ],
+        "implicit": [
+          8,
+          0
+        ],
+        "revoked": 2,
+        "successful": 16,
+        "unexpected": 0,
+        "wrong_selector": 0
+      },
+      "manifest_imports": 1,
+      "manifest_previews": 2,
+      "manifest_replays": 3,
+      "matched_witness_receipts": 2,
+      "measured_seconds": 42,
+      "mismatched_job_receipts_denied": 2,
+      "missing_approval_denied": true,
+      "missing_checks_denied": 2,
+      "missing_manifest_denied": true,
+      "missing_proof_replays_denied": 1,
+      "mixed_episode_challenge_passed": true,
+      "observation_version": 2,
+      "observer_payload_files": 0,
+      "original_inode_preserved": true,
+      "pack": {
+        "file_count": 3,
+        "file_index": 1,
+        "first_piece": 1,
+        "total_bytes": 68160547
+      },
+      "pool": {
+        "bindings": 9,
+        "broker_objects": 3,
+        "broker_restarted": true,
+        "digest_verified": true,
+        "distinct_tracker_identities": 2,
+        "jobs": {
+          "A": {
+            "announces": 90,
+            "cross_episode_reads_during": 1102,
+            "during_reads": 1653,
+            "periodic": 88,
+            "stopped_acknowledged": true,
+            "wire_bytes": 19786616
+          },
+          "B": {
+            "announces": 87,
+            "cross_episode_reads_during": 1102,
+            "during_reads": 1653,
+            "periodic": 85,
+            "stopped_acknowledged": true,
+            "wire_bytes": 19803000
+          }
+        },
+        "loopback": true,
+        "original_inode_preserved": true,
+        "peer_reads_while_broker_down": {
+          "A": 3,
+          "B": 3
+        },
+        "pool_directory_changes": 0,
+        "seed_links": 1,
+        "synthetic": true,
+        "writers": 0
+      },
+      "private_witness_states": 2,
+      "reauthenticated": true,
+      "recheck_after_reattach": true,
+      "recheck_after_restart": true,
+      "replay_added_mbp": 0,
+      "responder_invalid_inputs_denied": 14,
+      "responder_previews": 2,
+      "responder_revocation_closed_idle_peer": true,
+      "revoked_editions_denied": 2,
+      "revoked_targets_denied": 2,
+      "rewarded_padding_bytes": 0,
+      "samples_per_check": 8,
+      "seed_bytes": 68157513,
+      "seed_links": 1,
+      "separate_hosts": false,
+      "separate_settler_process": true,
+      "simultaneous_executions": 4,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 1,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 1,
+        "utc_day": 20818
+      },
+      "supplement_mbp_per_hour": 167,
+      "swapped_bindings_denied": true,
+      "synthetic": true,
+      "tampered_assignments_denied": 2,
+      "truncated_checks_denied": 2,
+      "unchanged_catalog_cursor": true,
+      "witness_connections": 2,
+      "witness_outputs_redacted": true,
+      "witness_previews": 2,
+      "wrong_first_piece_denied": true
+    },
+    "services": {
+      "command": "sh scripts/verify_mycelium_ecosystem.sh",
+      "checks": [
+        "Directory event observer detected a transient test file",
+        "Independent Mycelium and Monarr startup, no automatic pairing",
+        "Standalone MonarrBT, two private tracker jobs, two wire peers, one file",
+        "Season boundary reads and pack detach preserve both episode seeds",
+        "Pairwise connections, profile pin, signed binding, unaligned reads and mutation lock",
+        "Monarr preview, import, retry, conflicting title, path escape and reciprocal offer",
+        "Broker loss held new imports, both pinned jobs served and reconnected",
+        "Wrong profile, Monarr pool and MonarrBT pool held before allocation",
+        "Changed transport and wrong live service held, absent optional tracker allowed preview",
+        "Cold restart refused a replacement broker and rejoined the original pool",
+        "Second member, 94% crash restart, 3 remaining blocks, zero-byte retry, independent read",
+        "Mycelium detached. One library revision, unchanged source, peer reads {'A': 141, 'B': 141}",
+        "Independent comparison preserved all three original names and files plus one library link",
+        "Independent catalog after unpairing. One episode inode per member.",
+        "All ten manifests checked before first write, one existing, nine missing",
+        "Season resumed at 94%, concurrent retry fetched 3 blocks total, ten original inodes",
+        "Season inventory preserved the original episode and found zero duplicate files",
+        "Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads {'A': 89, 'B': 89}"
+      ]
+    },
+    "relay": {
+      "command": "umask 077\npython3 -B scripts/verify_mycelium_relay.py --via-monarr",
+      "bytes_per_file": 131091,
+      "distinct_machines": 1,
+      "forced_receiver_restarts": 12,
+      "live_membership": false,
+      "local_pools": 25,
+      "monarr_started_replacement": true,
+      "parallel_recipients": 4,
+      "physical_files_per_pool": 1,
+      "pool_identity_preserved": true,
+      "profile_and_tls_pins_preserved": true,
+      "publisher_offline_receipts": 23,
+      "replayed_bytes": 0,
+      "transport_mismatches_held": 4
+    },
+    "python": {
+      "pool_audit": 13,
+      "pool_observer": 6,
+      "lab_status": 6,
+      "failed": 0
+    }
+  },
+  "limits": [
+    "The production issuer role requires independent approval to use the operational supernode signing key online. The synthetic authority does not establish that approval.",
+    "The two epoch revisions were prepared by a test operator. Upstream key creation, actual UTC rollover latency and delivery failure across independent networks were not qualified.",
+    "Recovery reconstructs the pre-commit database boundary. It does not simulate loss of a disk or a real power failure.",
+    "The transfer, reward proof and tracker jobs are separate exercises. No live mailboxes, external approved tracker or funded expenditure were used.",
+    "Directory monitors and allocation markers cover the test paths. No claim is made for independent external writers or untested filesystems."
+  ],
+  "attempts": [
+    "Two earlier quorum rehearsals reached the 15-second process startup limit on the first member key test. The final harness lists the required cases before launching timed work.",
+    "The first independent reward rehearsal reached the 15-second startup limit on the settlement process. The retry kept the same timeout."
+  ]
+}

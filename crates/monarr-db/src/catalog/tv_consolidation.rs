@@ -15,6 +15,42 @@ fn db_err(e: rusqlite::Error) -> MonarrError {
 }
 
 impl Database {
+    /// Delete an already-qualified TV discovery stub under its caller's
+    /// savepoint. Keep the guard against *any* cascade, including tables
+    /// unrecognized by this version. SQLite total_changes also counts the
+    /// catalog revision trigger and the first invalidation of a clean cache.
+    pub fn retire_tv_stub(save: rusqlite::Savepoint<'_>, id: &str) -> rusqlite::Result<bool> {
+        let counters = |conn: &Connection| {
+            conn.query_row(
+                "SELECT revision,gen,dirty FROM main.catalog_revision
+                 CROSS JOIN temp._monarr_inode_stats_state WHERE singleton=1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+        };
+        let (revision, generation, dirty) = counters(&save)?;
+        let before = save.total_changes();
+        let deleted = save.execute(
+            "DELETE FROM catalog_items WHERE id=?1 AND id GLOB 'fs:*' AND kind='tv'",
+            [id],
+        )?;
+        let invalidation = u64::from(!dirty);
+        if deleted != 1
+            || counters(&save)? != (revision + 1, generation + invalidation, true)
+            || save.total_changes() != before + 2 + invalidation
+        {
+            return Ok(false);
+        }
+        save.commit()?;
+        Ok(true)
+    }
+
     pub async fn tv_series_locations(&self) -> Result<Vec<(String, String, PathBuf)>> {
         self.with_conn(|conn| {
             let mut stmt = conn
@@ -131,11 +167,7 @@ fn retire_empty_scan_rows(
                SELECT id,?2,root_path,json_object('title',title,'metadata',json(metadata_json),'created_at',created_at),?3
                FROM catalog_items WHERE id=?1",params![stub,owner,chrono::Utc::now().to_rfc3339()])?;
         }
-        let before = save.total_changes();
-        let deleted = save.execute("DELETE FROM catalog_items WHERE id=?1", [&stub])?;
-        // Do not cascade through a late tag, receipt, playback record, etc.
-        if deleted == 1 && save.total_changes() == before + 1 {
-            save.commit()?;
+        if Database::retire_tv_stub(save, &stub)? {
             count += 1;
         }
     }
@@ -415,6 +447,38 @@ mod tests {
             "#).map_err(db_err)
         }).await?;
         Ok(db)
+    }
+
+    #[tokio::test]
+    async fn tv_stub_retirement_accounts_only_for_revision_and_inode_cache() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            let mut tx = conn.transaction().map_err(db_err)?;
+            tx.execute_batch(
+                "CREATE TEMP TABLE extra_changes(id TEXT);
+                 INSERT INTO catalog_items(id,kind,title,root_path,metadata_json,created_at,updated_at,monitored,status,quality_profile)
+                 VALUES ('fs:tv:stub','tv','Stub','/test/stub','{}',datetime('now'),datetime('now'),1,'available','default')",
+            ).map_err(db_err)?;
+            for dirty in [false, true] {
+                tx.execute("UPDATE temp._monarr_inode_stats_state SET dirty=?1", [dirty]).map_err(db_err)?;
+                tx.execute_batch(
+                    "CREATE TEMP TRIGGER extra_write AFTER DELETE ON catalog_items
+                     BEGIN INSERT INTO extra_changes VALUES (OLD.id); END;",
+                ).map_err(db_err)?;
+                assert!(!Database::retire_tv_stub(tx.savepoint().map_err(db_err)?, "fs:tv:stub").map_err(db_err)?);
+                let unchanged = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id='fs:tv:stub')
+                       AND NOT EXISTS(SELECT 1 FROM extra_changes) AND dirty=?1
+                     FROM temp._monarr_inode_stats_state",
+                    [dirty], |r| r.get::<_, bool>(0),
+                ).map_err(db_err)?;
+                assert!(unchanged);
+                tx.execute_batch("DROP TRIGGER temp.extra_write").map_err(db_err)?;
+            }
+            tx.execute("UPDATE temp._monarr_inode_stats_state SET dirty=0", []).map_err(db_err)?;
+            assert!(Database::retire_tv_stub(tx.savepoint().map_err(db_err)?, "fs:tv:stub").map_err(db_err)?);
+            tx.commit().map_err(db_err)
+        }).await
     }
 
     #[tokio::test]

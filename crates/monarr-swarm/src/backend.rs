@@ -118,6 +118,10 @@ impl SwarmPaths {
 
     /// Create all isolated `swarm-data/` subdirectories with `0o700` permissions on Unix.
     pub fn ensure_dirs_0700(&self) -> Result<()> {
+        monarr_storage::payload::guard_legacy_path(&self.root)?;
+        monarr_storage::payload::guard_legacy_path(self.seeds_dir())?;
+        monarr_storage::payload::guard_legacy_path(self.torrents_dir())?;
+        monarr_storage::payload::guard_legacy_path(self.keys_dir())?;
         ensure_dir_0700(&self.root)?;
         ensure_dir_0700(&self.seeds_dir())?;
         ensure_dir_0700(&self.torrents_dir())?;
@@ -325,6 +329,9 @@ pub(crate) fn seed_parent<'a>(
 ) -> Result<(File, &'a std::ffi::OsStr)> {
     use rustix::fs::{open, openat, Mode, OFlags};
     crate::ingest::validate_safe_seed_rel_path(rel)?;
+    // A nested directory may have been enrolled since startup. Recheck
+    // the whole path on both legacy reads and descriptor-relative writes.
+    monarr_storage::payload::guard_legacy_path(seeds_dir.join(rel))?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = open(seeds_dir, flags, Mode::empty()).map_err(std::io::Error::from)?;
     let mut parts = rel.components();
@@ -366,6 +373,7 @@ pub fn open_seed_nofollow(seeds_dir: &Path, rel_path: &Path) -> Result<File> {
     #[cfg(not(unix))]
     {
         let full = crate::ingest::verify_seed_ancestors_no_symlink(seeds_dir, rel_path)?;
+        monarr_storage::payload::guard_legacy_path(&full)?;
         if !fs::symlink_metadata(&full)?.is_file() {
             return Err(MonarrError::Policy("seed must be a regular file".into()));
         }
@@ -400,6 +408,7 @@ fn persist_torrent_0600(torrents_dir: &Path, info_hash: &str, bytes: &[u8]) -> R
             "invalid info_hash for swarm torrent persistence".into(),
         ));
     }
+    monarr_storage::payload::guard_legacy_path(torrents_dir)?;
     ensure_dir_0700(torrents_dir)?;
     let dest = torrents_dir.join(format!("{lower}.torrent"));
     let tmp = torrents_dir.join(format!(".{lower}.{}.tmp", uuid::Uuid::new_v4()));
@@ -536,7 +545,8 @@ impl MonarrSwarmBackend {
                     .prepare(
                         "SELECT info_hash_v1, info_hash_v2, total_bytes, added_at,
                                 state, downloaded_bytes, uploaded_bytes,
-                                verified_pieces, total_pieces, last_error, verified_map, submission_marker
+                                verified_pieces, total_pieces, last_error, verified_map, submission_marker,
+                                broker_seed IS NOT NULL
                          FROM swarm_staged_torrents WHERE ?1 IS NULL OR info_hash_v1=?1
                          ORDER BY added_at, info_hash_v1",
                     )
@@ -616,6 +626,7 @@ impl MonarrSwarmBackend {
                                 ..TransferInfo::default()
                             },
                             bits,
+                            row.get::<_, bool>(12)?,
                         ))
                     })
                     .map_err(stage_db_error)?;
@@ -626,7 +637,14 @@ impl MonarrSwarmBackend {
         // Do not hold the SQLite actor during file reads or metainfo parsing.
         tokio::task::spawn_blocking(move || {
             rows.into_iter()
-                .map(|(mut row, bits)| {
+                .map(|(mut row, bits, managed)| {
+                    // A broker handle gives no authority over local paths.
+                    // Never let a coincidental file in seeds/ stand in for it.
+                    if inventory && managed {
+                        return Err(MonarrError::Policy(
+                            "Read-only broker seeds have no local file removal inventory.".into(),
+                        ));
+                    }
                     files::describe(
                         &mut row,
                         bits.as_deref(),
@@ -635,6 +653,9 @@ impl MonarrSwarmBackend {
                         &cfg,
                         inventory,
                     )?;
+                    if managed {
+                        row.save_path.clear();
+                    }
                     Ok(row)
                 })
                 .collect()
@@ -681,7 +702,8 @@ impl MonarrSwarmBackend {
                         conn.execute(
                             "UPDATE swarm_staged_torrents
                              SET state = 'error', last_error = ?2
-                             WHERE info_hash_v1 = ?1 AND generation=?3 AND state IN ('downloading', 'verifying')",
+                             WHERE info_hash_v1 = ?1 AND generation=?3 AND broker_seed IS NULL
+                               AND state IN ('downloading', 'verifying')",
                             params![ih, msg, expected],
                         )
                         .map_err(stage_db_error)?;
@@ -918,6 +940,8 @@ impl TransferBackend for MonarrSwarmBackend {
                             state, total_pieces, generation, submission_marker
                          )
                          SELECT ?1,?2,?3,?4,?5,?6,?7,?8 FROM swarm_controls WHERE singleton=1 AND cryo=0
+                           AND NOT EXISTS (SELECT 1 FROM swarm_broker_seed_reservations
+                                           WHERE info_hash_v1=?1 OR info_hash_v2=?2)
                          ON CONFLICT DO NOTHING",
                         params![
                             key,
@@ -1005,14 +1029,15 @@ impl TransferBackend for MonarrSwarmBackend {
                     return Err(transport_unavailable());
                 };
                 let lookup = key.clone();
-                let counts: Option<(i64, i64, String)> = self
+                let counts: Option<(i64, i64, String, bool)> = self
                     .swarm_db
                     .call_conn(move |conn| {
                         let row = conn
                             .query_row(
-                                "SELECT verified_pieces, total_pieces, generation FROM swarm_staged_torrents WHERE info_hash_v1=?1",
+                                "SELECT verified_pieces, total_pieces, generation, broker_seed IS NOT NULL
+                                 FROM swarm_staged_torrents WHERE info_hash_v1=?1",
                                 [lookup],
-                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                             );
                         match row {
                             Ok(v) => Ok(Some(v)),
@@ -1021,16 +1046,23 @@ impl TransferBackend for MonarrSwarmBackend {
                         }
                     })
                     .await?;
-                let Some((verified, total, previous)) = counts else {
+                let Some((verified, total, previous, managed)) = counts else {
                     return Err(MonarrError::NotFound(
                         "staged swarm torrent not found".into(),
                     ));
                 };
-                if total > 0 && verified >= total {
-                    // A crash or full disk can interrupt assembly after the last
-                    // piece is persisted. Reuse the same checks as explicit Recheck.
+                if managed || (total > 0 && verified >= total) {
+                    // Managed seeds always need a live broker read, even when
+                    // startup or a previous failure cleared the verified map.
+                    // A complete legacy transfer may need interrupted assembly.
                     let (have, needed, _) = transport.recheck_generation(&key, previous).await?;
                     if have != needed || needed == 0 {
+                        if managed {
+                            return Err(MonarrError::Policy(
+                                "The read-only seed is incomplete. Check the storage binding."
+                                    .into(),
+                            ));
+                        }
                         return Err(MonarrError::Policy(
                             "Files changed since the last check. Resume again to fetch missing pieces.".into(),
                         ));
@@ -1042,7 +1074,8 @@ impl TransferBackend for MonarrSwarmBackend {
                     let changed = self.swarm_db.call_conn(move |conn| {
                         conn.execute(
                             "UPDATE swarm_staged_torrents SET state='downloading', generation=?3, last_error=NULL
-                             WHERE info_hash_v1=?1 AND generation=?2 AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
+                             WHERE info_hash_v1=?1 AND generation=?2 AND broker_seed IS NULL
+                               AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
                             params![dl_key,previous,next],
                         ).map_err(stage_db_error)
                     }).await?;

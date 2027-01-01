@@ -9,6 +9,7 @@ pub mod actions;
 pub mod certs;
 pub mod genesis;
 pub mod governance;
+pub mod local_binding;
 pub mod replay;
 pub mod voucher;
 

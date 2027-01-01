@@ -70,6 +70,8 @@ impl StorageEngine {
         lock: &std::fs::File,
         final_check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        super::payload::guard_legacy_path(original)?;
+        super::payload::guard_legacy_path(recovery)?;
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         {
             let leaf = recovery
@@ -361,6 +363,8 @@ mod exclusive {
 
     impl<'a> Side<'a> {
         fn open((original, staged): (&'a Path, &'a Path)) -> Result<Self> {
+            crate::payload::guard_legacy_path(original)?;
+            crate::payload::guard_legacy_path(staged)?;
             let path = parent(original)?;
             let from = open_parent(path)?;
             Ok(Self {

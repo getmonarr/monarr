@@ -6326,6 +6326,28 @@ fn mediaserver_allowed_roots_collects_configured_roots_and_stays_fail_closed_whe
 }
 
 #[tokio::test]
+async fn swarm_renewal_hides_configuration_and_reserves_pending_slot() {
+    let tmp = TempDirGuard::new("monarr-swarm-renewal-vault");
+    let rt = build_test_runtime(&tmp.0).await;
+    let key = "swarm.renewal_source";
+    let raw = json!({"url":"https://issuer.example/renew","token":"x".repeat(32)}).to_string();
+    let stored = rt.secrets_set(key, json!({"value":raw})).await.unwrap();
+    assert_eq!(stored["hint"], "••••");
+    let pending = "swarm.renewal_pending";
+    assert!(rt.secrets_set(pending, json!({"value":raw})).await.is_err());
+    let (cipher, nonce) = rt.vault.seal(pending, "private-fixture").unwrap();
+    rt.db
+        .upsert_vault_secret(pending, &cipher, &nonce, "Mycelium pending", "")
+        .await
+        .unwrap();
+    assert!(rt.secrets_delete(pending).await.is_err());
+    let listed = rt.secrets_list().await.unwrap().to_string();
+    for private in [pending, "private-fixture", "issuer.example", &raw] {
+        assert!(!listed.contains(private));
+    }
+}
+
+#[tokio::test]
 async fn archive_vault_slots_preserve_exact_values_and_never_publish_suffixes() {
     let tmp = TempDirGuard::new("monarr-archive-vault");
     let rt = build_test_runtime(&tmp.0).await;

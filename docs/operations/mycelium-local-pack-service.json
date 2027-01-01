@@ -1,0 +1,276 @@
+{
+  "release": "hold",
+  "scope": "Local synthetic Unix rehearsal. Three original files, two tracker jobs, one signed episode selection. The Mycelium responder, witness identities and reviewer share the recipient test process. Budget allocation uses a separate process.",
+  "pack": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py --pack",
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "balanced_legs": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "mailbox": {
+      "denied": 1,
+      "discovered": 4,
+      "domain_denied": 0,
+      "explicit": [
+        3,
+        0
+      ],
+      "implicit": [
+        3,
+        0
+      ],
+      "revoked": 1,
+      "successful": 6,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "measured_seconds": 28,
+    "missing_approval_denied": true,
+    "mixed_episode_challenge_passed": true,
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "original_inode_preserved": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "pool": {
+      "bindings": 9,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 73,
+          "cross_episode_reads_during": 884,
+          "during_reads": 1326,
+          "periodic": 71,
+          "stopped_acknowledged": true,
+          "wire_bytes": 15876241
+        },
+        "B": {
+          "announces": 69,
+          "cross_episode_reads_during": 884,
+          "during_reads": 1326,
+          "periodic": 67,
+          "stopped_acknowledged": true,
+          "wire_bytes": 15892625
+        }
+      },
+      "loopback": true,
+      "original_inode_preserved": true,
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "pool_directory_changes": 0,
+      "seed_links": 1,
+      "synthetic": true,
+      "writers": 0
+    },
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "replay_added_mbp": 0,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "seed_bytes": 68157513,
+    "seed_links": 1,
+    "separate_hosts": false,
+    "separate_settler_process": true,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "wrong_first_piece_denied": true
+  },
+  "regressions": {
+    "managed_single": {
+      "command": "python3 -B scripts/verify_mycelium_rewards.py --managed",
+      "authenticated_tail_reads": 4,
+      "balanced_legs": 2,
+      "broker_loss_denied": true,
+      "catalog_conflict_denied": true,
+      "denied_before_post": true,
+      "detached_owner_denied": true,
+      "distinct_witnesses": 2,
+      "exact_actor_credit_mbp": 1,
+      "legacy_add_denied": true,
+      "legacy_seed_directory_changes": 0,
+      "mailbox": {
+        "denied": 1,
+        "discovered": 4,
+        "domain_denied": 0,
+        "explicit": [
+          3,
+          0
+        ],
+        "implicit": [
+          3,
+          0
+        ],
+        "revoked": 1,
+        "successful": 6,
+        "unexpected": 0,
+        "wrong_selector": 0
+      },
+      "measured_seconds": 24,
+      "missing_approval_denied": true,
+      "observation_version": 2,
+      "observer_payload_files": 0,
+      "original_inode_preserved": true,
+      "pool": {
+        "bindings": 3,
+        "broker_objects": 1,
+        "broker_restarted": true,
+        "digest_verified": true,
+        "distinct_tracker_identities": 2,
+        "jobs": {
+          "A": {
+            "announces": 44,
+            "during_reads": 293,
+            "periodic": 42,
+            "stopped_acknowledged": true,
+            "wire_bytes": 4816969
+          },
+          "B": {
+            "announces": 41,
+            "during_reads": 293,
+            "periodic": 39,
+            "stopped_acknowledged": true,
+            "wire_bytes": 4833353
+          }
+        },
+        "loopback": true,
+        "original_inode_preserved": true,
+        "peer_reads_while_broker_down": {
+          "A": 1,
+          "B": 1
+        },
+        "pool_directory_changes": 0,
+        "seed_links": 1,
+        "synthetic": true,
+        "writers": 0
+      },
+      "reauthenticated": true,
+      "recheck_after_reattach": true,
+      "recheck_after_restart": true,
+      "replay_added_mbp": 0,
+      "samples_per_check": 8,
+      "seed_bytes": 68157513,
+      "seed_links": 1,
+      "separate_hosts": false,
+      "separate_settler_process": true,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 1,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 1,
+        "utc_day": 20818
+      },
+      "supplement_mbp_per_hour": 167,
+      "synthetic": true
+    },
+    "ordinary_single": {
+      "command": "python3 -B scripts/verify_mycelium_rewards.py --measured",
+      "balanced_legs": 2,
+      "catalog_conflict_denied": true,
+      "denied_before_post": true,
+      "distinct_witnesses": 2,
+      "exact_actor_credit_mbp": 1,
+      "mailbox": {
+        "denied": 1,
+        "discovered": 4,
+        "domain_denied": 0,
+        "explicit": [
+          3,
+          0
+        ],
+        "implicit": [
+          3,
+          0
+        ],
+        "revoked": 1,
+        "successful": 6,
+        "unexpected": 0,
+        "wrong_selector": 0
+      },
+      "measured_seconds": 24,
+      "observation_version": 2,
+      "observer_payload_files": 0,
+      "original_inode_preserved": true,
+      "reauthenticated": true,
+      "replay_added_mbp": 0,
+      "samples_per_check": 8,
+      "seed_bytes": 68157513,
+      "seed_links": 2,
+      "separate_hosts": false,
+      "separate_settler_process": true,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 1,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 1,
+        "utc_day": 20818
+      },
+      "supplement_mbp_per_hour": 167,
+      "synthetic": true
+    },
+    "packages": {
+      "command": "~/bin/cargo-turn test --offline --locked -p monarr-storage -p monarr-bt -p monarr-swarm -p monarr-swarm-econ -p monarr-capmail -p monarr-crossseed -p monarr-swarm-crypto --lib --bins --test storage_owner --test myceliumd --test myceliumd_issuer --test standalone --test swarm_live_transfer_e2e --test swarm_chaos_e2e --no-fail-fast --quiet -- --test-threads=2",
+      "passed": 638,
+      "failed": 0,
+      "ignored": 11
+    },
+    "lint": {
+      "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bins --tests --message-format short -- -D warnings",
+      "passed": true
+    },
+    "linux_compile_only": {
+      "target": "x86_64-unknown-linux-musl",
+      "packages": [
+        "monarr",
+        "monarr-swarm"
+      ],
+      "binaries": [
+        "monarr",
+        "myceliumd",
+        "mycelium-renewald"
+      ],
+      "features": [
+        "monarr/full"
+      ],
+      "default_features": false,
+      "passed": true
+    }
+  },
+  "limits": [
+    "Three broker objects are complete before seeding. Pack acquisition and resume are tested separately.",
+    "Only one complete file per pack at a time can earn this member a supplement. All samples must belong to that episode. No split among contributors.",
+    "Directory monitoring covers the broker pool, its pack directory and the recipient legacy seed directory. Each witness seed directory is checked at measurement.",
+    "No remote hosts, live CAPMail credentials, third-party tracker credentials or spendable rewards used."
+  ]
+}

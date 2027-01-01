@@ -10,14 +10,20 @@ pub mod backend;
 pub mod capmail_bridge;
 pub mod catalog;
 mod control;
+pub use control::renewal;
 pub mod db;
 pub mod flagging;
 pub mod ingest;
+mod live;
+#[cfg(unix)]
+pub use live::ProfileRenewalStage;
 pub mod mirror;
 pub mod peer_transport;
 pub mod pos;
+pub mod profile_issue;
 pub mod quorum;
 pub mod requests;
+pub mod rewards;
 
 pub use backend::{
     is_swarm_manifest_uri, open_seed_nofollow, strict_swarm_bt_config, validate_swarm_metainfo,
@@ -50,6 +56,88 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+struct LiveNode {
+    swarm_id_hex: String,
+    swarm_id: [u8; 32],
+    member_id: String,
+    signer: monarr_swarm_crypto::SwarmSigningKey,
+}
+
+impl SwarmDb {
+    async fn live_node(&self, node_key: Option<&SecretString>) -> Result<Option<LiveNode>> {
+        use rusqlite::OptionalExtension;
+        let Some(node_key_s) = node_key else {
+            return Ok(None);
+        };
+        let row: Option<(String, String, String)> = self
+            .call_conn(|conn| {
+                conn.query_row(
+                    "SELECT i.swarm_id, i.member_id, i.node_pubkey_b64
+                     FROM swarm_identity i JOIN swarm_controls c USING(singleton)
+                     WHERE i.singleton=1 AND c.cryo=0 AND NOT EXISTS (
+                         SELECT 1 FROM swarm_revocation_deltas
+                         WHERE target_id IN (i.member_id, i.node_pubkey_b64,
+                                             i.cluster_supernode_id, i.sponsor_cert_id))",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        let Some((swarm_id_hex, member_id, node_pub_b64)) = row else {
+            return Ok(None);
+        };
+        let swarm_id_vec = hex::decode(&swarm_id_hex)
+            .map_err(|_| monarr_core::MonarrError::Policy("invalid stored swarm_id hex".into()))?;
+        let swarm_id: [u8; 32] = swarm_id_vec.try_into().map_err(|_| {
+            monarr_core::MonarrError::Policy("stored swarm_id must be 32 bytes".into())
+        })?;
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(node_key_s.expose_secret().trim())
+            .map_err(|_| {
+                monarr_core::MonarrError::Policy("invalid base64 node PKCS#8 key".into())
+            })?;
+        let signer = monarr_swarm_crypto::SwarmSigningKey::from_pkcs8_der(Zeroizing::new(der))
+            .map_err(|_| monarr_core::MonarrError::Policy("invalid Ed25519 node key".into()))?;
+        if signer.public_key_b64() != node_pub_b64 {
+            return Err(monarr_core::MonarrError::Policy(
+                "vault node key does not match enrolled membership".into(),
+            ));
+        }
+        Ok(Some(LiveNode {
+            swarm_id_hex,
+            swarm_id,
+            member_id,
+            signer,
+        }))
+    }
+
+    // An existing bridge owns its original signer. Never give it a token for
+    // a different enrollment, even if the new key matches the current Vault.
+    async fn refresh_live_node(
+        &self,
+        node_key: Option<&SecretString>,
+        mailbox: Option<&SecretString>,
+        bridge: Option<&SwarmCapmailBridge>,
+    ) -> Result<Option<LiveNode>> {
+        let checked = self.live_node(node_key).await;
+        if let Some(bridge) = bridge {
+            let approved = checked.as_ref().is_ok_and(|node| {
+                node.as_ref().is_some_and(|node| {
+                    bridge.matches_identity(
+                        &node.swarm_id_hex,
+                        &node.member_id,
+                        &node.signer.public_key_b64(),
+                    )
+                })
+            });
+            bridge.refresh_token(mailbox.filter(|_| approved)).await;
+        }
+        checked
+    }
+}
+
 struct SwarmOpenState {
     stop: CancellationToken,
     swarm_db: SwarmDb,
@@ -67,6 +155,9 @@ pub struct SwarmModule {
     paths: SwarmPaths,
     _events: EventBus,
     ingest_lock: tokio::sync::Mutex<()>,
+    activation_lock: tokio::sync::Mutex<()>,
+    renewal_lock: tokio::sync::Mutex<()>,
+    renewal_status: RwLock<live::RenewalStatus>,
     state: Arc<RwLock<Option<SwarmOpenState>>>,
 }
 
@@ -78,6 +169,9 @@ impl SwarmModule {
             paths,
             _events: events,
             ingest_lock: tokio::sync::Mutex::new(()),
+            activation_lock: tokio::sync::Mutex::new(()),
+            renewal_lock: tokio::sync::Mutex::new(()),
+            renewal_status: RwLock::new(live::RenewalStatus::default()),
             state: Arc::new(RwLock::new(None)),
         }
     }
@@ -104,15 +198,33 @@ impl SwarmModule {
             &self.paths.catalog_db_path(),
             self.cfg.catalog_cache_max_bytes,
         )?;
+        // A newly configured reader must not accept legacy transfers while
+        // waiting for its first CAPMail grant, catalog sync or broker contact.
+        // No other caller can obtain the backend until this open completes.
+        #[cfg(unix)]
+        if std::env::var_os("MONARR_SWARM_SEED_DIRECTORY").is_some() {
+            if std::fs::read_dir(self.paths.seeds_dir())?.next().is_some() {
+                return Err(MonarrError::Policy(
+                    "Managed seeding requires a dedicated profile with an empty seeds directory."
+                        .into(),
+                ));
+            }
+            swarm_db.reserve_broker_profile().await?;
+        }
         // The exclusive database was just opened. No previous worker can
-        // still own a download or a verification. Require explicit resumption.
+        // still own a download, a verification or a broker read handle.
+        // Require an explicit recheck before advertising a managed seed again.
         swarm_db.call_conn(|conn| {
             let tx = conn.transaction().map_err(|e| MonarrError::Database(e.to_string()))?;
             tx.execute_batch(
                 "UPDATE swarm_file_repairs SET state='interrupted',updated_at=unixepoch() WHERE state='running';
                  UPDATE swarm_staged_torrents SET state='paused', generation=lower(hex(randomblob(16))),
                      last_error='Interrupted. Check the saved files before resuming.'
-                 WHERE state IN ('downloading','verifying');"
+                 WHERE broker_seed IS NULL AND state IN ('downloading','verifying');
+                 UPDATE swarm_staged_torrents SET state='paused', generation=lower(hex(randomblob(16))),
+                     verified_pieces=0, verified_map=NULL, peer_count=0,
+                     last_error='Resume to recheck the read-only storage binding.'
+                 WHERE broker_seed IS NOT NULL AND state IN ('seeding','downloading','verifying');"
             ).map_err(|e| MonarrError::Database(e.to_string()))?;
             tx.commit().map_err(|e| MonarrError::Database(e.to_string()))
         }).await?;
@@ -158,13 +270,16 @@ impl SwarmModule {
     /// Attach a [`SwarmCapmailBridge`] to the opened module state.
     pub async fn attach_capmail_bridge(&self, bridge: Arc<SwarmCapmailBridge>) {
         if let Some(state) = self.state.read().await.as_ref() {
-            *state.capmail.write().await = Some(bridge);
+            let mut active = state.capmail.write().await;
+            if let Some(old) = active.as_ref().filter(|old| !Arc::ptr_eq(old, &bridge)) {
+                old.refresh_token(None).await;
+            }
+            *active = Some(bridge);
         }
     }
 
-    /// Attempt to start live `SwarmPeerTransport` and `SwarmCapmailBridge` from persisted
-    /// enrollment state and Vault credentials. Fails softly (`Ok(false)`) when the node is
-    /// disabled, not enrolled, missing an operational epoch, or missing required Vault slots.
+    /// Bootstrap the mailbox independently. Only a verified, current Vault pair
+    /// can start or refresh the peer listener. Missing credentials hold new sessions.
     pub async fn try_start_live_services(
         &self,
         node_key: Option<&SecretString>,
@@ -176,38 +291,95 @@ impl SwarmModule {
         if !self.config().enabled {
             return Ok(false);
         }
+        let _activation = self.activation_lock.lock().await;
         let backend = self.ensure_opened().await?;
-        let (stop, db, catalog_db, already_capmail) = {
+        let result = self
+            .activate_live_services(
+                &backend,
+                node_key,
+                capmail_token,
+                standing_lease,
+                epoch_psk,
+                cancel,
+            )
+            .await;
+        if !matches!(result, Ok(true)) {
+            if let Some(transport) = backend.live_transport_arc() {
+                transport.hold_membership();
+                // A missing grant only holds new handshakes. A checkpoint
+                // superseding the installed grant must also retire open sessions.
+                let _ = transport.refresh_revocations().await;
+            }
+        }
+        result
+    }
+
+    async fn activate_live_services(
+        &self,
+        backend: &MonarrSwarmBackend,
+        node_key: Option<&SecretString>,
+        capmail_token: Option<&SecretString>,
+        standing_lease: Option<&SecretString>,
+        epoch_psk: Option<&SecretString>,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        let (stop, db, catalog_db, bridge) = {
             let guard = self.state.read().await;
             let Some(state) = guard.as_ref() else {
                 return Ok(false);
             };
-            let has_capmail = state.capmail.read().await.is_some();
+            let bridge = state.capmail.read().await.clone();
             (
                 state.stop.clone(),
                 state.swarm_db.clone(),
                 state.catalog_db.clone(),
-                has_capmail,
+                bridge,
             )
         };
-        let (Some(node_key_s), Some(lease_s), Some(psk_s)) = (node_key, standing_lease, epoch_psk)
+        let Some(LiveNode {
+            swarm_id_hex,
+            swarm_id,
+            member_id,
+            signer,
+        }) = db
+            .refresh_live_node(node_key, capmail_token, bridge.as_deref())
+            .await?
         else {
             return Ok(false);
         };
-        let identity_opt = db
-            .call_conn(|conn| {
-                use rusqlite::OptionalExtension;
-                let row: Option<(String, String, String)> = conn
-                    .query_row(
-                        "SELECT swarm_id, member_id, node_pubkey_b64 FROM swarm_identity WHERE singleton=1",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
-                let Some((swarm_id_hex, member_id, node_pub_b64)) = row else {
-                    return Ok(None);
-                };
+        if let (None, Some(cm_cfg), Some(cm_tok)) =
+            (bridge, SwarmCapmailConfig::from_env(), capmail_token)
+        {
+            if let Ok(bridge) = SwarmCapmailBridge::new(
+                cm_cfg,
+                swarm_id_hex.clone(),
+                member_id.clone(),
+                signer.clone(),
+                cm_tok.clone(),
+                db.clone(),
+                catalog_db.clone(),
+                self.paths(),
+                self.config(),
+            )
+            .and_then(|bridge| {
+                bridge.with_operator_key(std::env::var_os("MONARR_SWARM_CAPMAIL_SERVER_KEY"))
+            }) {
+                let bridge = Arc::new(bridge);
+                self.attach_capmail_bridge(Arc::clone(&bridge)).await;
+                let loop_cancel = child_cancel_pair(&stop, &cancel);
+                tokio::spawn(async move {
+                    bridge.run_loop(loop_cancel).await;
+                });
+                info!("Monarr Mycelium CAPMail bridge started");
+            } else {
+                warn!("CAPMail configuration invalid, continuing membership check");
+            }
+        }
+        let (Some(lease_s), Some(psk_s)) = (standing_lease, epoch_psk) else {
+            return Ok(false);
+        };
+        let (roster_json,rev_seq,known_peers) = db.call_conn(|conn| {
+            use rusqlite::OptionalExtension;
                 let roster_json: Option<String> = conn
                     .query_row(
                         "SELECT supernode_roster_json FROM swarm_governance_epochs ORDER BY epoch_num DESC LIMIT 1",
@@ -216,15 +388,6 @@ impl SwarmModule {
                     )
                     .optional()
                     .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
-                let epoch_day: Option<i64> = conn
-                    .query_row(
-                        "SELECT MAX(epoch_day) FROM swarm_operational_epochs",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?
-                    .flatten();
                 let rev_seq: i64 = conn
                     .query_row(
                         "SELECT COALESCE(MAX(seq), 0) FROM swarm_revocation_deltas",
@@ -247,46 +410,11 @@ impl SwarmModule {
                         .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
                     rows
                 };
-                Ok(Some((
-                    swarm_id_hex,
-                    member_id,
-                    node_pub_b64,
-                    roster_json,
-                    epoch_day,
-                    rev_seq,
-                    known_peers,
-                )))
-            })
-            .await?;
-        let Some((
-            swarm_id_hex,
-            member_id,
-            node_pub_b64,
-            Some(roster_json),
-            Some(epoch_day),
-            rev_seq,
-            known_peers,
-        )) = identity_opt
-        else {
+                Ok((roster_json,rev_seq,known_peers))
+        }).await?;
+        let Some(roster_json) = roster_json else {
             return Ok(false);
         };
-        let swarm_id_vec = hex::decode(&swarm_id_hex)
-            .map_err(|_| monarr_core::MonarrError::Policy("invalid stored swarm_id hex".into()))?;
-        let swarm_id: [u8; 32] = swarm_id_vec.try_into().map_err(|_| {
-            monarr_core::MonarrError::Policy("stored swarm_id must be 32 bytes".into())
-        })?;
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(node_key_s.expose_secret().trim())
-            .map_err(|_| {
-                monarr_core::MonarrError::Policy("invalid base64 node PKCS#8 key".into())
-            })?;
-        let signer = monarr_swarm_crypto::SwarmSigningKey::from_pkcs8_der(Zeroizing::new(der))
-            .map_err(|_| monarr_core::MonarrError::Policy("invalid Ed25519 node key".into()))?;
-        if signer.public_key_b64() != node_pub_b64 {
-            return Err(monarr_core::MonarrError::Policy(
-                "vault node key does not match enrolled membership".into(),
-            ));
-        }
         let lease_raw = lease_s.expose_secret().trim().to_string();
         let lease =
             monarr_swarm_crypto::certs::SwarmStandingLease::decode(&lease_raw).map_err(|_| {
@@ -308,34 +436,54 @@ impl SwarmModule {
                 monarr_core::MonarrError::Policy("invalid stored witness roster".into())
             })?;
 
-        let mut started_any = false;
-        let transport_opt = if backend.has_live_transport() {
-            backend.live_transport_arc()
+        let (generation, _) = db
+            .check_live_authority(&lease, &lease_raw, &epoch_psk_bytes, &witness_roster)
+            .await?;
+        let epoch_day = lease.operational_epoch_day;
+        let id = SwarmTransportIdentity {
+            swarm_id,
+            member_id: member_id.clone(),
+            local_signer: signer.clone(),
+            standing_lease_b64: lease_raw,
+            epoch_psk: *epoch_psk_bytes,
+            prev_epoch_psk: None,
+            epoch_day,
+            witness_roster,
+            revocation_delta_seq: u64::try_from(rev_seq.max(0)).unwrap_or(0),
+            sunset_policy: None,
+            handshake_timeout: peer_transport::DEFAULT_HANDSHAKE_TIMEOUT,
+            is_revoked: None,
+        };
+        let transport = if let Some(t) = backend.live_transport_arc() {
+            t.update_live_membership(id, generation).await?;
+            t
         } else {
             let listen_addr: SocketAddr = self.config().listen_addr.parse().map_err(|_| {
                 monarr_core::MonarrError::Policy("invalid Swarm listen_addr".into())
             })?;
-            let id = SwarmTransportIdentity {
-                swarm_id,
-                member_id: member_id.clone(),
-                local_signer: signer.clone(),
-                standing_lease_b64: lease_raw,
-                epoch_psk: *epoch_psk_bytes,
-                prev_epoch_psk: None,
-                epoch_day: u64::try_from(epoch_day.max(0)).unwrap_or(0),
-                witness_roster,
-                revocation_delta_seq: u64::try_from(rev_seq.max(0)).unwrap_or(0),
-                sunset_policy: None,
-                handshake_timeout: peer_transport::DEFAULT_HANDSHAKE_TIMEOUT,
-                is_revoked: None,
-            };
-            let transport = Arc::new(SwarmPeerTransport::new(
-                id,
+            let mut transport = SwarmPeerTransport::new(
+                id.clone(),
                 self.paths().clone(),
                 self.config(),
                 db.clone(),
                 catalog_db.clone(),
-            )?);
+            )?;
+            transport.update_live_membership(id, generation).await?;
+            #[cfg(unix)]
+            if let Some(dir) = std::env::var_os("MONARR_SWARM_SEED_DIRECTORY") {
+                let socket = std::env::var_os("MONARR_STORAGE_SOCKET")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                self.stage_broker_seeds(&mut transport, &socket, std::path::Path::new(&dir))
+                    .await
+                    .map_err(|_| {
+                        MonarrError::Policy(
+                            "Managed seeds held. Check private approvals, catalog and storage."
+                                .into(),
+                        )
+                    })?;
+            }
+            let transport = Arc::new(transport);
             let bound = transport.bind(listen_addr).await?;
             for (pm_id, pk_b64, p2p_opt) in &known_peers {
                 if let Ok(pk) = monarr_swarm_crypto::decode_ed25519_pubkey_b64(pk_b64) {
@@ -354,37 +502,12 @@ impl SwarmModule {
                 }
             });
             info!(listen = %bound, "Monarr Mycelium live SwarmPeerTransport started");
-            started_any = true;
-            Some(transport)
+            transport
         };
-
-        if !already_capmail {
-            if let (Some(cm_cfg), Some(cm_tok)) = (SwarmCapmailConfig::from_env(), capmail_token) {
-                let bridge = Arc::new(SwarmCapmailBridge::new(
-                    cm_cfg,
-                    swarm_id_hex,
-                    member_id,
-                    signer,
-                    cm_tok.clone(),
-                    db,
-                    catalog_db,
-                    self.paths(),
-                    self.config(),
-                )?);
-                if let Some(t) = transport_opt {
-                    bridge.attach_transport(t);
-                }
-                self.attach_capmail_bridge(Arc::clone(&bridge)).await;
-                let loop_cancel = child_cancel_pair(&stop, &cancel);
-                let loop_bridge = Arc::clone(&bridge);
-                tokio::spawn(async move {
-                    loop_bridge.run_loop(loop_cancel).await;
-                });
-                info!("Monarr Mycelium CAPMail bridge started");
-                started_any = true;
-            }
+        if let Some(bridge) = self.capmail_bridge_if_open().await {
+            bridge.attach_transport(transport);
         }
-        Ok(started_any)
+        Ok(true)
     }
 
     /// Gracefully drain and checkpoint both SQLite DBs within `timeout` (capped at `8s`).
@@ -398,6 +521,9 @@ impl SwarmModule {
             return;
         };
         state.stop.cancel();
+        if let Some(bridge) = state.capmail.read().await.as_ref() {
+            bridge.refresh_token(None).await;
+        }
         let deadline = tokio::time::Instant::now() + drain_budget;
         let half = drain_budget.mul_f64(0.5);
 

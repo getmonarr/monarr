@@ -1,0 +1,159 @@
+{
+  "release": "hold",
+  "scope": "One Mac, separate processes and three temporary profiles. An offline test issuer, loopback HTTPS mailboxes and two private loopback trackers. The Mycelium test executable runs the service with a test mailbox provider. Member, transport, storage, grant and tracker checks use the application paths.",
+  "commands": {
+    "handoff": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_handoff.py"
+    ],
+    "swarm": [
+      "~/bin/cargo-turn test --offline --locked -p monarr-swarm --bin myceliumd --lib --test swarm_live_transfer_e2e --no-fail-fast --message-format short -- --test-threads=2",
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --lib --bin myceliumd --test swarm_live_transfer_e2e --no-deps --message-format short -- -D warnings"
+    ],
+    "linux_check": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet",
+    "python": [
+      "python3 -B scripts/test_audit_mycelium_pool.py",
+      "python3 -B scripts/test_mycelium_pool_observer.py",
+      "python3 -B scripts/test_mycelium_status.py",
+      "python3 -B scripts/test_mycelium_service_pool.py",
+      "python3 -B scripts/test_mycelium_offer_panel.py"
+    ]
+  },
+  "checks": {
+    "swarm": {
+      "passed": 324,
+      "failed": 0,
+      "ignored": 15
+    },
+    "strict_clippy": true,
+    "linux_compile_only": 5,
+    "python": {
+      "passed": 41,
+      "skipped": 1
+    }
+  },
+  "result": {
+    "auth": {
+      "distinct_pools": 3,
+      "distinct_tls_identities": 4,
+      "loopback": true,
+      "member_profiles": 3,
+      "principal_preserved": true,
+      "real_mailboxes": false,
+      "roles": {
+        "receiver": {
+          "crashes": 0,
+          "launches": 2,
+          "mail_denials": 0,
+          "mail_logins": 2
+        },
+        "recipient": {
+          "crashes": 1,
+          "launches": 2,
+          "mail_denials": 0,
+          "mail_logins": 2
+        },
+        "relay": {
+          "crashes": 0,
+          "launches": 1,
+          "mail_denials": 1,
+          "mail_logins": 6
+        },
+        "sender": {
+          "crashes": 1,
+          "launches": 1,
+          "mail_denials": 0,
+          "mail_logins": 1
+        }
+      },
+      "signed_grants": 4,
+      "synthetic": true
+    },
+    "destination_inodes_preserved_on_resume": true,
+    "episodes": 3,
+    "film_bytes": 82034,
+    "film_replay_bytes": 0,
+    "invalid_last_grant_blocked": true,
+    "original_route_preserved": true,
+    "physical_files_per_pool": 4,
+    "rejected_supplements": 2,
+    "resumed_bytes": 34771,
+    "revoked_grant_blocked": true,
+    "season_bytes": 200419,
+    "season_replay_bytes": 0,
+    "tracking": {
+      "bindings_after": 10,
+      "checkpoints": {
+        "invalid_approvals_refused": {
+          "a": 4,
+          "b": 4
+        },
+        "mail_denied": {
+          "a": 9,
+          "b": 9
+        },
+        "movie_replayed": {
+          "a": 6,
+          "b": 6
+        },
+        "original_online": {
+          "a": 1,
+          "b": 1
+        },
+        "original_pins_reopened": {
+          "a": 14,
+          "b": 14
+        },
+        "publisher_and_receiver_offline": {
+          "a": 2,
+          "b": 2
+        },
+        "recipient_restarted": {
+          "a": 11,
+          "b": 11
+        },
+        "replay_and_revocation": {
+          "a": 13,
+          "b": 13
+        },
+        "season_paused": {
+          "a": 8,
+          "b": 8
+        }
+      },
+      "cross_episode_pieces": 2,
+      "distinct_tracker_identities": 2,
+      "episodes": 3,
+      "jobs": {
+        "a": {
+          "announces": 6,
+          "during_reads": 15,
+          "initial_pieces": 13,
+          "periodic": 4,
+          "stopped_acknowledged": true,
+          "wire_bytes": 395887
+        },
+        "b": {
+          "announces": 6,
+          "during_reads": 15,
+          "initial_pieces": 13,
+          "periodic": 4,
+          "stopped_acknowledged": true,
+          "wire_bytes": 412271
+        }
+      },
+      "loopback": true,
+      "original_inodes_preserved": true,
+      "physical_files": 4,
+      "pool_directory_changes": 0,
+      "synthetic": true,
+      "writers": 0
+    },
+    "upstream_offline": true,
+    "writers_after_recovery": 0
+  },
+  "limitations": [
+    "No external CAPMail, tracker, transfer or production credit. The operator must obtain a new downstream approval after a lease change.",
+    "The watcher covers the middle pool through the handoff and the receiving pool during in-place recovery. Initial file creation is expected. Directory events can coalesce. Independent measurements and a longer live trial are still required."
+  ]
+}

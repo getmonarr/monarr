@@ -7120,6 +7120,7 @@ mod tests {
                     | "swarm.billing_token"
                     | "swarm.capmail_token"
                     | "swarm.voucher_blinding_seed"
+                    | "swarm.renewal_source"
                     | "swarm.standing_lease"
                     | "swarm.epoch_psk"
             ) {

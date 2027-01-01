@@ -1,0 +1,513 @@
+{
+  "release": "hold",
+  "scope": "Distinct local exercises on one Mac. Synthetic content, practice points and temporary credentials. No live CAPMail, external tracker, production members or spendable points.",
+  "commands": {
+    "economics": [
+      "~/bin/cargo-turn test --offline --locked -p monarr-swarm-econ --lib --message-format short",
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm-econ --lib --no-deps --message-format short -- -D warnings"
+    ],
+    "swarm": [
+      "~/bin/cargo-turn test --offline --locked -p monarr-swarm --bin myceliumd --lib --test swarm_live_transfer_e2e --no-fail-fast --message-format short -- --test-threads=2",
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --lib --bin myceliumd --test swarm_live_transfer_e2e --no-deps --message-format short -- -D warnings"
+    ],
+    "timed": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --test swarm_live_transfer_e2e episode_shares::timed_two_episode_shares_to_strict_edition_statement -- --ignored --exact --nocapture",
+    "linux_check": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet",
+    "python": [
+      "python3 -B scripts/test_audit_mycelium_pool.py",
+      "python3 -B scripts/test_mycelium_pool_observer.py",
+      "python3 -B scripts/test_mycelium_status.py",
+      "python3 -B scripts/test_mycelium_service_pool.py"
+    ],
+    "integrated": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_rewards.py --integrated"
+    ]
+  },
+  "checks": {
+    "economics": {
+      "passed": 11,
+      "failed": 0,
+      "ignored": 0
+    },
+    "swarm": {
+      "passed": 270,
+      "failed": 0,
+      "ignored": 14
+    },
+    "timed_separate": {
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0
+    },
+    "strict_clippy": true,
+    "linux_binaries_checked": 5,
+    "linux_runtime_tested": false,
+    "python_passed": 39,
+    "python_skipped": 1,
+    "integrated_passed": true
+  },
+  "paired_observations": {
+    "episode_statement": {
+      "acknowledged_mbp": 0,
+      "edition_bytes": 6291602,
+      "edition_rate_mbp_per_hour": 150,
+      "files_with_evidence": 2,
+      "full_acknowledged_seconds": 0,
+      "full_coverage_seconds": 73,
+      "required_files": 2,
+      "reserved_mbp": 3
+    },
+    "loopback": true,
+    "replayed_reservations": 2,
+    "synthetic": true,
+    "wallet_postings": 0,
+    "source": "crates/monarr-swarm/tests/swarm_live_transfer_e2e/episode_shares.rs",
+    "signed_jobs": 4,
+    "distinct_observers": 2,
+    "independently_checked_samples": 32,
+    "original_objects": 2,
+    "final_objects": 2,
+    "final_writers": 0,
+    "accounting": "In-memory authority only. Both reservations replayed unchanged. No wallet, acknowledgment or spend."
+  },
+  "separate_wallet_case": {
+    "source": "crates/monarr-swarm/tests/reward_checks/coordinator/strict/coverage.rs",
+    "test": "sibling_episodes_share_one_hourly_budget_across_both_journal_restarts",
+    "synthetic_time": true,
+    "rate_mbp_per_hour": 38,
+    "episode_credits_mbp": [
+      19,
+      19
+    ],
+    "reserved_mbp": 38,
+    "retry_added_mbp": 0,
+    "both_journals_reopened": true,
+    "acknowledged_mbp": 38,
+    "full_acknowledged_seconds_after_each_receipt": [
+      0,
+      3600
+    ],
+    "second_claim_held_at_cap_mbp": 37
+  },
+  "limits": [
+    "The timed sample uses two files and a genuine clock. The wallet case separately models an hour. Neither proves that every file was available continuously.",
+    "Edition review still has to group equivalent releases. A proof of bytes does not establish editorial quality.",
+    "An initial combined rehearsal hit the existing five-second collector deadline during concurrent work. Cause unconfirmed. The current revision passed in isolation with the same deadline.",
+    "In the integrated case the two small files round down to zero at the selected rate. Only the middle episode has service evidence. This does not establish whole-season eligibility.",
+    "Filesystem watches can coalesce changes. The checks cover managed files, link identities, contents, and the observed directories on one Mac."
+  ],
+  "integrated": {
+    "actor_preserved": true,
+    "altered_receipts_denied": 2,
+    "assignment_downgrades_denied": 1,
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "authority_assignments_verified": 2,
+    "award_checks_matched": 2,
+    "balanced_legs": 2,
+    "binding_checks_after_restart": 2,
+    "bound_capmail_refreshes": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "changed_endpoint_pins_denied": 2,
+    "changed_epoch_keys_denied": 2,
+    "changed_owner_answers_denied": 6,
+    "changed_owner_imports_denied": 2,
+    "changed_owner_previews_denied": 4,
+    "collected_evidence_matched": true,
+    "collection_denials": 8,
+    "collection_preview_read_only": true,
+    "collection_replayed": true,
+    "concurrent_responses_denied": 2,
+    "conflicting_manifests_denied": 2,
+    "consumed_responses_denied": 2,
+    "daemon_proofs": 2,
+    "delayed_receipt_collected": true,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "edition": {
+      "acknowledged_mbp": 1,
+      "edition_bytes": 68160547,
+      "edition_rate_mbp_per_hour": 167,
+      "files_with_evidence": 1,
+      "full_acknowledged_seconds": 0,
+      "full_coverage_seconds": 0,
+      "required_files": 3,
+      "reserved_mbp": 1
+    },
+    "edition_shares_mbp_per_hour": [
+      0,
+      167,
+      0
+    ],
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "expired_witness_trust_denied": 2,
+    "fresh_wallet_logins": 2,
+    "governance_mismatches_denied": 2,
+    "identical_witness_replays": 2,
+    "independent_witnesses": 2,
+    "interrupted_response_replay_denied": true,
+    "invalid_allocation_reserved_mbp": 0,
+    "invalid_allocations_denied": 5,
+    "issuer_key_in_recipient": false,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "library": {
+      "before_renewal_ms": 3862,
+      "disallowed_transfer_checks": 8,
+      "enrollment_matches_award": true,
+      "imported_before_renewal": true,
+      "link_ms": 819,
+      "offline_import_held": true,
+      "original_binding_reused": true,
+      "profile_signed_binding": true,
+      "registered_after_restart": true,
+      "repeated_offers_reused": 2,
+      "replays_created": 0,
+      "responder_only": true,
+      "wrong_mode_or_identity_held": 4
+    },
+    "mailbox": {
+      "denied": 2,
+      "discovered": 12,
+      "domain_denied": 0,
+      "explicit": [
+        10,
+        0
+      ],
+      "implicit": [
+        10,
+        0
+      ],
+      "revoked": 2,
+      "successful": 20,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "manifest_imports": 1,
+    "manifest_previews": 2,
+    "manifest_replays": 3,
+    "matched_witness_receipts": 2,
+    "measured_seconds": 32,
+    "mismatched_job_receipts_denied": 2,
+    "missing_approval_denied": true,
+    "missing_checks_denied": 2,
+    "missing_manifest_denied": true,
+    "missing_proof_replays_denied": 1,
+    "mixed_episode_challenge_passed": true,
+    "observation_delivery": {
+      "collector_denials": 8,
+      "deliveries": 4,
+      "deliveries_after_trust_rotation": 4,
+      "exact_replay": true,
+      "export_signers_created": 0,
+      "fetched": 2,
+      "loopback": true,
+      "malformed_reports_held": 2,
+      "missing_snapshots_held": 2,
+      "mixed_inbox_denied": true,
+      "offline_evidence_matched": true,
+      "partial_publications": 0,
+      "replay_fetched": 2,
+      "signed_trust_snapshots": 2,
+      "signing_keys_offline": true,
+      "snapshot_changed_while_serving_denied": true,
+      "snapshot_replay_denials": 6,
+      "tampered_snapshots_held": 2,
+      "withdrawn_collector_denied": true,
+      "witness_state_unchanged": true,
+      "wrong_job_snapshots_held": 2
+    },
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "offline_collector_keys_or_wallets": 0,
+    "old_grant_denied": true,
+    "original_inode_preserved": true,
+    "original_service_lease_verified": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "paid_file_count": 1,
+    "pool": {
+      "bindings": 10,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "extra_aliases": 1,
+      "jobs": {
+        "A": {
+          "announces": 121,
+          "cross_episode_reads_during": 1624,
+          "during_reads": 2436,
+          "periodic": 119,
+          "stopped_acknowledged": true,
+          "wire_bytes": 29149991
+        },
+        "B": {
+          "announces": 119,
+          "cross_episode_reads_during": 1624,
+          "during_reads": 2436,
+          "periodic": 117,
+          "stopped_acknowledged": true,
+          "wire_bytes": 29166375
+        }
+      },
+      "library_link_verified": true,
+      "loopback": true,
+      "names": 4,
+      "original_inode_preserved": true,
+      "peer_reads_by_phase": {
+        "acknowledged": {
+          "A": 2418,
+          "B": 2418
+        },
+        "before_renewal": {
+          "A": 1077,
+          "B": 1077
+        },
+        "during_renewal": {
+          "A": 1188,
+          "B": 1188
+        },
+        "fresh_login": {
+          "A": 2397,
+          "B": 2397
+        },
+        "library_linked": {
+          "A": 1182,
+          "B": 1182
+        },
+        "library_preview": {
+          "A": 1158,
+          "B": 1158
+        },
+        "library_renewed": {
+          "A": 2319,
+          "B": 2319
+        },
+        "monarr_restarted": {
+          "A": 2433,
+          "B": 2433
+        },
+        "posted_wallet_offline": {
+          "A": 2403,
+          "B": 2403
+        },
+        "reconciled": {
+          "A": 2424,
+          "B": 2424
+        },
+        "renewed": {
+          "A": 2325,
+          "B": 2325
+        },
+        "replay_login": {
+          "A": 2409,
+          "B": 2409
+        },
+        "replayed": {
+          "A": 2412,
+          "B": 2412
+        },
+        "wallet_offline": {
+          "A": 2391,
+          "B": 2391
+        }
+      },
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "physical_files": 3,
+      "pool_directory_changes": 0,
+      "pool_state_by_phase": {
+        "acknowledged": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "before_renewal": {
+          "bindings": 9,
+          "names": 3,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "during_renewal": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "fresh_login": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "library_linked": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "library_preview": {
+          "bindings": 9,
+          "names": 3,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "library_renewed": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "monarr_restarted": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "posted_wallet_offline": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "reconciled": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "renewed": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "replay_login": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "replayed": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        },
+        "wallet_offline": {
+          "bindings": 10,
+          "names": 4,
+          "objects": 3,
+          "physical_files": 3,
+          "writers": 0
+        }
+      },
+      "seed_links": 2,
+      "starter_bindings_remaining": 0,
+      "synthetic": true,
+      "verified_member_bindings": 3,
+      "writers": 0
+    },
+    "post_measurement_issuer_approval": true,
+    "pre_denial_commit_held": true,
+    "private_witness_states": 2,
+    "readiness_from_bound_responder": true,
+    "ready_timeouts_without_claim": 2,
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "renewed_wallet_lease": true,
+    "replay_added_mbp": 0,
+    "replay_after_restart": true,
+    "responder_invalid_inputs_denied": 14,
+    "responder_previews": 2,
+    "responder_revocation_closed_idle_peer": true,
+    "review_binds_assignments": true,
+    "review_denials": 11,
+    "review_downgrades_denied": 1,
+    "reviewed_file_roots": 3,
+    "revoked_budgets_denied": 2,
+    "revoked_editions_denied": 2,
+    "revoked_targets_denied": 2,
+    "reward_matches_seed_profile": true,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "scheduled_distinct_authorities": 5,
+    "scheduled_elapsed_seconds": 60,
+    "scheduled_epoch_revision": 1,
+    "scheduled_frozen_inputs": true,
+    "scheduled_governance_polls": 1,
+    "scheduled_issuer_grants": 1,
+    "scheduled_profile_preserved": true,
+    "scheduled_renewals": 1,
+    "scheduled_replays": 2,
+    "scheduled_witness_approvals": 3,
+    "scheduled_witnesses": 2,
+    "seed_bytes": 68157513,
+    "seed_links": 2,
+    "seed_links_during_measurement": 1,
+    "separate_hosts": false,
+    "separate_issuer_process": true,
+    "separate_settler_process": true,
+    "signed_review_replayed": true,
+    "signed_seed_bindings": 3,
+    "simultaneous_executions": 4,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "tampered_assignments_denied": 2,
+    "truncated_checks_denied": 2,
+    "unchanged_catalog_cursor": true,
+    "wallet_process_restarts": 2,
+    "witness_connections": 2,
+    "witness_outputs_redacted": true,
+    "witness_previews": 2,
+    "witness_timings": [
+      {
+        "burst_ms": 34,
+        "deadline_ms": 1200,
+        "wake_ms": 7
+      },
+      {
+        "burst_ms": 32,
+        "deadline_ms": 1200,
+        "wake_ms": 6
+      }
+    ],
+    "wrong_first_piece_denied": true,
+    "wrong_ready_digests_denied": 2
+  }
+}

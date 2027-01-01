@@ -11,7 +11,7 @@ use monarr_db::{
     rusqlite::{Connection, TransactionBehavior},
     Database, RecoveryWork,
 };
-use monarr_storage::{FileIdentity, ImportOutcome, PreparedFile};
+use monarr_storage::{FileIdentity, ImportOrigin, ImportOutcome, PreparedFile};
 
 fn conflict() -> MonarrError {
     MonarrError::Policy("media publication ownership or identity conflict".into())
@@ -547,14 +547,24 @@ impl MediaManager {
         } else {
             None
         };
-        let (mut intent, dest_inode_id, src_inode_id) = blocking(move || {
+        let (mut intent, dest_inode_id, src_inode_id, linked_companions) = blocking(move || {
+            let mut linked_companions = Vec::new();
             for output in intent.files() {
                 output.check_source()?;
-                output.installed()?;
+                let id = output.installed()?;
+                // Preserve seeding provenance on both names. A later manual
+                // import of a linked subtitle may have no transfer hash.
+                if intent.file.source_info_hash.is_some()
+                    && output.destination != intent.file.path
+                    && output.original.same_revision(&id)
+                {
+                    linked_companions.push((output.source.clone(), id.clone()));
+                    linked_companions.push((output.destination.clone(), id));
+                }
             }
             let dest_id = StorageEngine::inspect_file(&intent.file.path)?;
             let src_id = StorageEngine::inspect_file(&intent.video.source)?;
-            Ok((intent, dest_id, src_id))
+            Ok((intent, dest_id, src_id, linked_companions))
         })
         .await?;
         let before = intent.payload()?;
@@ -613,9 +623,12 @@ impl MediaManager {
                 "INSERT INTO inode_index(path,dev,ino,nlink,size_bytes,source_transfer_hash,modified_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET
                  dev=excluded.dev,ino=excluded.ino,nlink=excluded.nlink,size_bytes=excluded.size_bytes,
-                 source_transfer_hash=excluded.source_transfer_hash,partial_hash=NULL,modified_at=excluded.modified_at",
+                 source_transfer_hash=CASE WHEN inode_index.dev=excluded.dev AND inode_index.ino=excluded.ino
+                    THEN coalesce(excluded.source_transfer_hash,inode_index.source_transfer_hash)
+                    ELSE excluded.source_transfer_hash END,partial_hash=NULL,modified_at=excluded.modified_at",
             ).map_err(db_error)?;
-            for (path, id) in [(&file.path, &dest_inode_id), (&intent.video.source, &src_inode_id)] {
+            for (path, id) in [(&file.path, &dest_inode_id), (&intent.video.source, &src_inode_id)]
+                .into_iter().chain(linked_companions.iter().map(|(path, id)| (path, id))) {
                 upsert_inode.execute(
                     params![path.to_string_lossy(),id.dev as i64,id.ino as i64,id.nlink as i64,id.size_bytes as i64,
                     file.source_info_hash,id.modified_at.to_rfc3339()]).map_err(db_error)?;
@@ -811,21 +824,21 @@ impl MediaManager {
                     let tx = conn
                         .transaction_with_behavior(TransactionBehavior::Immediate)
                         .map_err(db_error)?;
-                    if current.retire {
+                    for output in current.files().filter(|_| current.retire) {
                         tx.execute(
                             "DELETE FROM inode_index WHERE path=?1 AND dev=?2 AND ino=?3",
                             params![
-                                current.video.source.to_string_lossy(),
-                                current.video.original.dev as i64,
-                                current.video.original.ino as i64
+                                output.source.to_string_lossy(),
+                                output.original.dev as i64,
+                                output.original.ino as i64
                             ],
                         )
                         .map_err(db_error)?;
-                        let id = current.video.installed()?;
+                        let id = output.installed()?;
                         tx.execute(
                             "UPDATE inode_index SET nlink=?2 WHERE path=?1 AND dev=?3 AND ino=?4",
                             params![
-                                current.file.path.to_string_lossy(),
+                                output.destination.to_string_lossy(),
                                 id.nlink as i64,
                                 id.dev as i64,
                                 id.ino as i64
@@ -951,6 +964,15 @@ impl MediaManager {
         .await
     }
 
+    async fn reject_transfer_companion(&self, id: &FileIdentity) -> Result<()> {
+        if cfg!(unix) && self.storage.is_transfer_inode(id.dev, id.ino).await? {
+            return Err(MonarrError::Policy(
+                "ordinary publication cannot claim a transfer-backed companion".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the installed file and number of associated subtitles.
     async fn publish_media_set(
         &self,
@@ -995,6 +1017,40 @@ impl MediaManager {
         } else {
             self.effective_import_mode(source, file.source_info_hash.as_deref())
         };
+        // A catalog rename sees the library name rather than the original
+        // transfer path. Keep the existing inode for any transfer-backed item.
+        let origin = if (rename && file.source_info_hash.is_some())
+            || (cfg!(unix)
+                && file.source_info_hash.is_none()
+                && self
+                    .storage
+                    .is_transfer_inode(expected.dev, expected.ino)
+                    .await?)
+        {
+            ImportOrigin::Torrent
+        } else {
+            self.storage
+                .import_origin(source, file.source_info_hash.as_deref())
+                .await?
+        };
+        let torrent = origin == ImportOrigin::Torrent;
+        // A verified, single-linked archive output carries the torrent's
+        // provenance but is not a metainfo slot. Its exception is confined to
+        // the exact extracted file. Sibling subtitles still require links.
+        let extracted = torrent
+            && is_video
+            && !rename
+            && mode == ImportMode::Copy
+            && crate::EXTRACTED_IMPORT
+                .try_with(|scope| {
+                    scope.as_ref().is_some_and(|job| {
+                        binding.as_ref() == Some(&job.binding)
+                            && file.source_info_hash.as_ref() == Some(&job.hash)
+                            && source == job.path
+                            && expected == job.identity
+                    })
+                })
+                .unwrap_or(false);
         let key = if rename {
             format!("publication.rename.v1.{}", file.id)
         } else {
@@ -1024,6 +1080,11 @@ impl MediaManager {
         let (mut intent, validated_proof, staged_digest) = if let Some(saved) =
             self.publication(&key).await?
         {
+            if !saved.committed && !torrent {
+                for companion in &saved.companions {
+                    self.reject_transfer_companion(&companion.original).await?;
+                }
+            }
             // Replaying a prepared intent skips reserve_publication. Check the
             // current claim before any of those prepared files can be installed.
             if pilot {
@@ -1042,6 +1103,13 @@ impl MediaManager {
                 || saved.root != item.root_path
                 || saved.kind != item.kind
                 || saved.mode != mode
+                || (torrent
+                    && !saved.committed
+                    && ((!extracted && !saved.video.original.same_revision(&saved.video.staged))
+                        || saved
+                            .companions
+                            .iter()
+                            .any(|f| !f.original.same_revision(&f.staged))))
                 || saved.binding != binding
                 || (rename && saved.file.id != file.id)
                 || !saved.video.original.same_revision(&expected)
@@ -1197,32 +1265,58 @@ impl MediaManager {
             let root = item.root_path.clone();
             let kind = item.kind;
             let stage_hash = file.source_info_hash.clone();
+            let stage_mode = if extracted {
+                mode
+            } else {
+                Self::catalog_staging_mode(origin, mode)?
+            };
+            // Resolve every companion's identity before creating any staging
+            // names. PreparedFile rechecks these identities before use.
+            let pairs = if is_video && !pilot {
+                let src = source.clone();
+                let dst = file.path.clone();
+                let source_roots = paths.source.clone();
+                let pairs = blocking(move || {
+                    sidecars(&src, &dst)?
+                        .into_iter()
+                        .map(|(a, b)| {
+                            let id = StorageEngine::catalog_source_identity(&a, &source_roots)?;
+                            Ok((a, b, id))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .await?;
+                if !torrent {
+                    for (_, _, id) in &pairs {
+                        self.reject_transfer_companion(id).await?;
+                    }
+                }
+                pairs
+            } else {
+                Vec::new()
+            };
             let (mut prepared, staged_digest) = self
                 .blocking_byte_verify(stage_hash, move || {
                     let mut file = file;
                     let retire = rename
-                        || (mode == ImportMode::Move
+                        || (!torrent
+                            && mode == ImportMode::Move
                             && file.source_info_hash.is_none()
                             && expected.nlink == 1);
-                    // Sibling files on disk are not part of the pilot's verified slot.
-                    let pairs = if is_video && !pilot {
-                        sidecars(&source, &file.path)?
-                    } else {
-                        Vec::new()
-                    };
                     let (video, staged_digest) = PreparedFile::prepare_with_digest(
                         &source,
                         &file.path,
                         &expected,
-                        mode,
+                        stage_mode,
                         &paths.source,
                         &paths.dest,
                     )?;
                     let mut companions = Vec::new();
                     let result = (|| {
-                        for (a, b) in pairs {
-                            let id = StorageEngine::catalog_source_identity(&a, &paths.source)?;
-                            let method = if rename {
+                        for (a, b, id) in pairs {
+                            let method = if torrent {
+                                ImportMode::Hardlink
+                            } else if rename {
                                 ImportMode::Move
                             } else {
                                 ImportMode::Copy
@@ -1666,6 +1760,115 @@ mod tests {
             router,
             events,
         )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn torrent_video_and_companion_only_publish_as_links() -> Result<()> {
+        for mode in [
+            ImportMode::Copy,
+            ImportMode::Reflink,
+            ImportMode::HardlinkOrCopy,
+            ImportMode::Move,
+            ImportMode::Hardlink,
+        ] {
+            assert_linked_publication(mode).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn assert_linked_publication(mode: ImportMode) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let db = Database::open_in_memory()?;
+        let mgr = manager_with_db(base.join("tv"), base.join("movies"), db.clone());
+        let root = base.join("movies/Film");
+        let downloads = base.join("incoming");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&downloads)?;
+        mgr.set_storage_download_roots(vec![downloads.clone()]);
+        mgr.set_storage_media_roots(vec![base.join("movies")]);
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "film".into(),
+            kind: MediaKind::Movie,
+            title: "Film".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: root.clone(),
+            status: "wanted".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+        let src = downloads.join("release.mkv");
+        let sub = downloads.join("release.en.srt");
+        let dst = root.join("Film.mkv");
+        std::fs::write(&src, b"immutable torrent")?;
+        std::fs::write(&sub, b"immutable subtitle")?;
+        let hash = Some("synthetic-torrent".to_owned());
+        let publish = || {
+            mgr.publish_video_import(
+                &item,
+                &src,
+                StorageEngine::inspect_file(&src).unwrap(),
+                dst.clone(),
+                hash.clone(),
+                "synthetic".into(),
+                1,
+            )
+        };
+        mgr.set_import_mode(mode);
+        std::fs::write(&dst, b"existing library file")?;
+        assert!(publish().await.is_err());
+        assert_eq!(std::fs::read(&dst)?, b"existing library file");
+        assert_eq!(std::fs::read_dir(&root)?.count(), 1);
+        assert_eq!(src.metadata()?.nlink(), 1);
+        assert_eq!(sub.metadata()?.nlink(), 1);
+        std::fs::remove_file(&dst)?;
+        let (_, outcome) = publish().await?;
+        assert!(outcome.hardlinked && !outcome.copied && !outcome.moved);
+        for (original, library) in [(&src, dst.clone()), (&sub, root.join("Film.en.srt"))] {
+            let a = original.metadata()?;
+            let b = library.metadata()?;
+            assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+            assert_eq!(a.nlink(), 2);
+            assert_eq!(
+                mgr.storage.import_origin(original, None).await?,
+                ImportOrigin::Torrent
+            );
+        }
+        assert_eq!(std::fs::read_dir(&root)?.count(), 2);
+        // A subtitle link under an ordinary video's name must never be
+        // copied or retired through the independent manual workflow.
+        let ordinary = downloads.join("ordinary.mkv");
+        let alias = ordinary.with_extension("en.srt");
+        std::fs::write(&ordinary, b"ordinary manual video")?;
+        std::fs::hard_link(&sub, &alias)?;
+        let mixed = mgr
+            .publish_video_import(
+                &item,
+                &ordinary,
+                StorageEngine::inspect_file(&ordinary)?,
+                root.join("Mixed.mkv"),
+                None,
+                "manual".into(),
+                1,
+            )
+            .await;
+        assert!(
+            matches!(mixed, Err(MonarrError::Policy(reason)) if reason.contains("transfer-backed companion"))
+        );
+        assert_eq!(std::fs::read_dir(&root)?.count(), 2);
+        assert_eq!(ordinary.metadata()?.nlink(), 1);
+        assert_eq!(alias.metadata()?.ino(), sub.metadata()?.ino());
+        assert_eq!(sub.metadata()?.nlink(), 3);
+        Ok(())
     }
 
     #[cfg(unix)]

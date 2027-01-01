@@ -132,6 +132,8 @@ fn make_compact_state(
         tags: vec!["drill".to_string()],
         state,
         verified_bitfield_hex: bf.to_hex(),
+        verified_layout: None,
+        resume_requires_recheck: false,
         downloaded_bytes: if complete { meta.total_size } else { 0 },
         uploaded_bytes: 0,
         seed_time_secs: 0,
@@ -1385,14 +1387,30 @@ fn chaos_sigkill_corrupt_resume_and_partfile() {
     let corrupt_json_hash = hashes[1].clone();
     let corrupt_oob_hash = hashes[2].clone();
 
-    {
-        let pf = PartfileStore::new(resume_dir.clone());
-        pf.write_slice(&healthy_hash, 0, 1, b"healthy-boundary-bytes")
-            .unwrap();
-        pf.write_slice(&corrupt_json_hash, 0, 1, b"victim-a-boundary")
-            .unwrap();
-        pf.write_slice(&corrupt_oob_hash, 0, 1, b"victim-b-boundary")
-            .unwrap();
+    // Build old-format fixtures directly. Production writes are disabled.
+    let pf = PartfileStore::new(resume_dir.clone());
+    assert!(matches!(
+        pf.write_slice(&healthy_hash, 0, 1, b"cannot spill"),
+        Err(MonarrError::Policy(_))
+    ));
+    assert!(matches!(
+        pf.write_slices_batch(&healthy_hash, &[(0, 1, b"cannot spill")]),
+        Err(MonarrError::Policy(_))
+    ));
+    assert!(!PartfileStore::parts_dir(&resume_dir).exists());
+    std::fs::create_dir_all(PartfileStore::parts_dir(&resume_dir)).unwrap();
+    for (hash, data) in [
+        (&healthy_hash, b"healthy-boundary-bytes".as_slice()),
+        (&corrupt_json_hash, b"victim-a-boundary"),
+        (&corrupt_oob_hash, b"victim-b-boundary"),
+    ] {
+        std::fs::write(PartfileStore::parts_file_path(&resume_dir, hash), data).unwrap();
+        let index = serde_json::json!({"next_offset":data.len(),"slots":{"0:1":{"offset":0,"len":data.len()}}});
+        std::fs::write(
+            PartfileStore::index_file_path(&resume_dir, hash),
+            index.to_string(),
+        )
+        .unwrap();
     }
 
     // Corrupt `.idx` #1 with truncated/invalid JSON; corrupt `.idx` #2 with out-of-bounds slot offset.
@@ -1415,7 +1433,7 @@ fn chaos_sigkill_corrupt_resume_and_partfile() {
         "expected Parse error for corrupt .idx JSON, got: {err1:?}"
     );
     let err2 = reopened
-        .write_slice(&corrupt_oob_hash, 1, 1, b"new-slice")
+        .read_slice(&corrupt_oob_hash, 0, 1, 0, 4)
         .expect_err("out-of-bounds .idx slot must fail loud without overwriting index");
     assert!(
         matches!(err2, MonarrError::Parse(_)),
@@ -2197,6 +2215,7 @@ async fn chaos_10k_seeding_soak() {
     engine.flush_stopped_announces().await;
     cancel.cancel();
     let shutdown_elapsed = shutdown_started.elapsed();
+    eprintln!("10k seeds, summary {metrics_elapsed:?}, shutdown {shutdown_elapsed:?}");
     assert!(
         shutdown_elapsed < Duration::from_secs(5),
         "10k seeding shutdown exceeded 5s bound: {shutdown_elapsed:?}"

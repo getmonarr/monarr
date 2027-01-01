@@ -152,6 +152,7 @@ monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-scoring.workspace = true
 monarr-storage.workspace = true
+monarr-swarm-crypto.workspace = true
 monarr-transition.workspace = true
 reqwest.workspace = true
 ring.workspace = true
@@ -214,5 +215,4 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 axum.workspace = true
-monarr-swarm-crypto.workspace = true
 monarr-clients = { workspace = true, features = ["protocol-fixture"] }

@@ -1,0 +1,445 @@
+{
+  "release": "hold",
+  "scope": "Synthetic service evidence, local HTTPS mailbox, local tracker endpoints and one Unix account. Real CLI review, allocation, wallet posting and reconciliation. The harness controls the roster, enrolled peer, epoch material and operator findings. No live credentials, existing seeds or funded accounts used.",
+  "independent": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py --independent",
+    "altered_receipts_denied": 2,
+    "assignment_downgrades_denied": 1,
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "authority_assignments_verified": 2,
+    "award_checks_matched": 2,
+    "balanced_legs": 2,
+    "bound_capmail_refreshes": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "changed_endpoint_pins_denied": 2,
+    "changed_epoch_keys_denied": 2,
+    "concurrent_responses_denied": 2,
+    "conflicting_manifests_denied": 2,
+    "consumed_responses_denied": 2,
+    "daemon_proofs": 2,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "expired_witness_trust_denied": 2,
+    "governance_mismatches_denied": 2,
+    "identical_witness_replays": 2,
+    "independent_witnesses": 2,
+    "interrupted_response_replay_denied": true,
+    "invalid_allocation_reserved_mbp": 0,
+    "invalid_allocations_denied": 5,
+    "issuer_key_in_recipient": false,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "mailbox": {
+      "denied": 2,
+      "discovered": 10,
+      "domain_denied": 0,
+      "explicit": [
+        8,
+        0
+      ],
+      "implicit": [
+        8,
+        0
+      ],
+      "revoked": 2,
+      "successful": 16,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "manifest_imports": 1,
+    "manifest_previews": 2,
+    "manifest_replays": 3,
+    "matched_witness_receipts": 2,
+    "measured_seconds": 42,
+    "mismatched_job_receipts_denied": 2,
+    "missing_approval_denied": true,
+    "missing_checks_denied": 2,
+    "missing_manifest_denied": true,
+    "missing_proof_replays_denied": 1,
+    "mixed_episode_challenge_passed": true,
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "original_inode_preserved": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "pool": {
+      "bindings": 9,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 91,
+          "cross_episode_reads_during": 1088,
+          "during_reads": 1632,
+          "periodic": 89,
+          "stopped_acknowledged": true,
+          "wire_bytes": 19535491
+        },
+        "B": {
+          "announces": 88,
+          "cross_episode_reads_during": 1088,
+          "during_reads": 1632,
+          "periodic": 86,
+          "stopped_acknowledged": true,
+          "wire_bytes": 19551875
+        }
+      },
+      "loopback": true,
+      "original_inode_preserved": true,
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "pool_directory_changes": 0,
+      "seed_links": 1,
+      "synthetic": true,
+      "writers": 0
+    },
+    "private_witness_states": 2,
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "replay_added_mbp": 0,
+    "responder_invalid_inputs_denied": 14,
+    "responder_previews": 2,
+    "responder_revocation_closed_idle_peer": true,
+    "review_binds_assignments": true,
+    "review_denials": 11,
+    "review_downgrades_denied": 1,
+    "revoked_editions_denied": 2,
+    "revoked_targets_denied": 2,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "seed_bytes": 68157513,
+    "seed_links": 1,
+    "separate_hosts": false,
+    "separate_issuer_process": true,
+    "separate_settler_process": true,
+    "signed_review_replayed": true,
+    "simultaneous_executions": 4,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "tampered_assignments_denied": 2,
+    "truncated_checks_denied": 2,
+    "unchanged_catalog_cursor": true,
+    "witness_connections": 2,
+    "witness_outputs_redacted": true,
+    "witness_previews": 2,
+    "wrong_first_piece_denied": true
+  },
+  "legacy_pack": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py --pack",
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "balanced_legs": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "mailbox": {
+      "denied": 1,
+      "discovered": 4,
+      "domain_denied": 0,
+      "explicit": [
+        3,
+        0
+      ],
+      "implicit": [
+        3,
+        0
+      ],
+      "revoked": 1,
+      "successful": 6,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "measured_seconds": 28,
+    "missing_approval_denied": true,
+    "mixed_episode_challenge_passed": true,
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "original_inode_preserved": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "pool": {
+      "bindings": 9,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 70,
+          "cross_episode_reads_during": 820,
+          "during_reads": 1230,
+          "periodic": 68,
+          "stopped_acknowledged": true,
+          "wire_bytes": 14728241
+        },
+        "B": {
+          "announces": 67,
+          "cross_episode_reads_during": 820,
+          "during_reads": 1230,
+          "periodic": 65,
+          "stopped_acknowledged": true,
+          "wire_bytes": 14744625
+        }
+      },
+      "loopback": true,
+      "original_inode_preserved": true,
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "pool_directory_changes": 0,
+      "seed_links": 1,
+      "synthetic": true,
+      "writers": 0
+    },
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "replay_added_mbp": 0,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "seed_bytes": 68157513,
+    "seed_links": 1,
+    "separate_hosts": false,
+    "separate_settler_process": true,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "wrong_first_piece_denied": true
+  },
+  "regressions": {
+    "rust": {
+      "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bins --test myceliumd --test myceliumd_issuer --test swarm_live_transfer_e2e --test swarm_chaos_e2e --message-format short --no-fail-fast --quiet -- --test-threads=1",
+      "passed": 219,
+      "failed": 0,
+      "ignored": 12
+    },
+    "clippy": {
+      "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bins --tests --message-format short -- -D warnings",
+      "passed": true
+    },
+    "linux_musl": {
+      "command": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet",
+      "passed": true,
+      "scope": "Cross compilation check only. No Linux runtime verification in this run."
+    },
+    "python": {
+      "pool_audit": 13,
+      "pool_observer": 6,
+      "status": 6
+    }
+  },
+  "limits": [
+    "The issuer and witness signing keys are separate from the receiving process in the independent exercise. The test account controls all roles. The legacy pack uses embedded test signers.",
+    "This exercise measures one episode at two times. The independent edition decision, continuous service and holder count are supplied test inputs. The offline issuer does not poll CAPMail or authorize the production roster.",
+    "The original file identities and named directory events were checked in the enrolled test pool. The results cannot exclude other writers in unobserved directories, machines or filesystems.",
+    "Live mailbox and epoch renewal, separate administrators, authorized external tracker, funded settlement and extended multi-host qualification remain open."
+  ],
+  "independent_repeat": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py --independent",
+    "altered_receipts_denied": 2,
+    "assignment_downgrades_denied": 1,
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "authority_assignments_verified": 2,
+    "award_checks_matched": 2,
+    "balanced_legs": 2,
+    "bound_capmail_refreshes": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "changed_endpoint_pins_denied": 2,
+    "changed_epoch_keys_denied": 2,
+    "concurrent_responses_denied": 2,
+    "conflicting_manifests_denied": 2,
+    "consumed_responses_denied": 2,
+    "daemon_proofs": 2,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "expired_witness_trust_denied": 2,
+    "governance_mismatches_denied": 2,
+    "identical_witness_replays": 2,
+    "independent_witnesses": 2,
+    "interrupted_response_replay_denied": true,
+    "invalid_allocation_reserved_mbp": 0,
+    "invalid_allocations_denied": 5,
+    "issuer_key_in_recipient": false,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "mailbox": {
+      "denied": 2,
+      "discovered": 10,
+      "domain_denied": 0,
+      "explicit": [
+        8,
+        0
+      ],
+      "implicit": [
+        8,
+        0
+      ],
+      "revoked": 2,
+      "successful": 16,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "manifest_imports": 1,
+    "manifest_previews": 2,
+    "manifest_replays": 3,
+    "matched_witness_receipts": 2,
+    "measured_seconds": 41,
+    "mismatched_job_receipts_denied": 2,
+    "missing_approval_denied": true,
+    "missing_checks_denied": 2,
+    "missing_manifest_denied": true,
+    "missing_proof_replays_denied": 1,
+    "mixed_episode_challenge_passed": true,
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "original_inode_preserved": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "pool": {
+      "bindings": 9,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 89,
+          "cross_episode_reads_during": 1070,
+          "during_reads": 1605,
+          "periodic": 87,
+          "stopped_acknowledged": true,
+          "wire_bytes": 19212616
+        },
+        "B": {
+          "announces": 86,
+          "cross_episode_reads_during": 1070,
+          "during_reads": 1605,
+          "periodic": 84,
+          "stopped_acknowledged": true,
+          "wire_bytes": 19229000
+        }
+      },
+      "loopback": true,
+      "original_inode_preserved": true,
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "pool_directory_changes": 0,
+      "seed_links": 1,
+      "synthetic": true,
+      "writers": 0
+    },
+    "private_witness_states": 2,
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "replay_added_mbp": 0,
+    "responder_invalid_inputs_denied": 14,
+    "responder_previews": 2,
+    "responder_revocation_closed_idle_peer": true,
+    "review_binds_assignments": true,
+    "review_denials": 11,
+    "review_downgrades_denied": 1,
+    "revoked_editions_denied": 2,
+    "revoked_targets_denied": 2,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "seed_bytes": 68157513,
+    "seed_links": 1,
+    "separate_hosts": false,
+    "separate_issuer_process": true,
+    "separate_settler_process": true,
+    "signed_review_replayed": true,
+    "simultaneous_executions": 4,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "tampered_assignments_denied": 2,
+    "truncated_checks_denied": 2,
+    "unchanged_catalog_cursor": true,
+    "witness_connections": 2,
+    "witness_outputs_redacted": true,
+    "witness_previews": 2,
+    "witness_timings": [
+      {
+        "burst_ms": 935,
+        "deadline_ms": 1200,
+        "wake_ms": 850
+      },
+      {
+        "burst_ms": 924,
+        "deadline_ms": 1200,
+        "wake_ms": 868
+      }
+    ],
+    "wrong_first_piece_denied": true
+  },
+  "failed_attempt": {
+    "stage": "bound responder before review or reservation",
+    "evidence": "Responder command did not satisfy the required successful exit with empty stderr. The specific cause was not recorded.",
+    "follow_up": "Added redacted boundary, elapsed time and error classification. Two successive independent runs passed without changing the protocol deadlines."
+  }
+}

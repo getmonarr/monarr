@@ -1,0 +1,379 @@
+{
+  "release": "hold",
+  "scope": "One host with separate processes, synthetic identities, disposable pools, loopback HTTPS mailboxes, trackers and peers. Two rehearsals in separate runs. No live membership, external tracker, payload migration or production reward.",
+  "limits": [
+    "Both witnesses and the collector share a host and OS account. Operators must independently approve and provision the jobs, service decision and certificate pins.",
+    "The report servers require the original trust snapshots through delivery and retries. The fetch checks historical evidence. The issuer must check current authority separately.",
+    "One approved episode and one test interval. An observation does not establish continuous service, release quality or entitlement to points.",
+    "The timer run used a same-day, operator-provisioned key change. Directory observations are limited to the tested locations and time windows."
+  ],
+  "commands": {
+    "independent": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_rewards.py --independent"
+    ],
+    "integrated": [
+      "umask 077",
+      "python3 -B scripts/verify_mycelium_quorum.py --integrated-timers"
+    ]
+  },
+  "independent_reward": {
+    "altered_receipts_denied": 2,
+    "assignment_downgrades_denied": 1,
+    "authenticated_piece_reads": 6,
+    "authenticated_tail_reads": 4,
+    "authority_assignments_verified": 2,
+    "award_checks_matched": 2,
+    "balanced_legs": 2,
+    "bound_capmail_refreshes": 2,
+    "broker_loss_denied": true,
+    "catalog_conflict_denied": true,
+    "changed_endpoint_pins_denied": 2,
+    "changed_epoch_keys_denied": 2,
+    "collected_evidence_matched": true,
+    "collection_denials": 8,
+    "collection_preview_read_only": true,
+    "collection_replayed": true,
+    "concurrent_responses_denied": 2,
+    "conflicting_manifests_denied": 2,
+    "consumed_responses_denied": 2,
+    "daemon_proofs": 2,
+    "delayed_receipt_collected": true,
+    "denied_before_post": true,
+    "detached_owner_denied": true,
+    "distinct_witnesses": 2,
+    "episode_root_verified": true,
+    "exact_actor_credit_mbp": 1,
+    "expired_witness_trust_denied": 2,
+    "governance_mismatches_denied": 2,
+    "identical_witness_replays": 2,
+    "independent_witnesses": 2,
+    "interrupted_response_replay_denied": true,
+    "invalid_allocation_reserved_mbp": 0,
+    "invalid_allocations_denied": 5,
+    "issuer_key_in_recipient": false,
+    "legacy_add_denied": true,
+    "legacy_seed_directory_changes": 0,
+    "mailbox": {
+      "denied": 2,
+      "discovered": 10,
+      "domain_denied": 0,
+      "explicit": [
+        8,
+        0
+      ],
+      "implicit": [
+        8,
+        0
+      ],
+      "revoked": 2,
+      "successful": 16,
+      "unexpected": 0,
+      "wrong_selector": 0
+    },
+    "manifest_imports": 1,
+    "manifest_previews": 2,
+    "manifest_replays": 3,
+    "matched_witness_receipts": 2,
+    "measured_seconds": 35,
+    "mismatched_job_receipts_denied": 2,
+    "missing_approval_denied": true,
+    "missing_checks_denied": 2,
+    "missing_manifest_denied": true,
+    "missing_proof_replays_denied": 1,
+    "mixed_episode_challenge_passed": true,
+    "observation_delivery": {
+      "collector_denials": 7,
+      "deliveries": 4,
+      "exact_replay": true,
+      "export_signers_created": 0,
+      "fetched": 2,
+      "loopback": true,
+      "malformed_reports_held": 2,
+      "mixed_inbox_denied": true,
+      "offline_evidence_matched": true,
+      "partial_publications": 0,
+      "replay_fetched": 2,
+      "withdrawn_collector_denied": true,
+      "witness_state_unchanged": true
+    },
+    "observation_version": 2,
+    "observer_payload_files": 0,
+    "offline_collector_keys_or_wallets": 0,
+    "original_inode_preserved": true,
+    "pack": {
+      "file_count": 3,
+      "file_index": 1,
+      "first_piece": 1,
+      "total_bytes": 68160547
+    },
+    "pool": {
+      "bindings": 9,
+      "broker_objects": 3,
+      "broker_restarted": true,
+      "digest_verified": true,
+      "distinct_tracker_identities": 2,
+      "jobs": {
+        "A": {
+          "announces": 62,
+          "cross_episode_reads_during": 818,
+          "during_reads": 1227,
+          "periodic": 60,
+          "stopped_acknowledged": true,
+          "wire_bytes": 14692366
+        },
+        "B": {
+          "announces": 60,
+          "cross_episode_reads_during": 818,
+          "during_reads": 1227,
+          "periodic": 58,
+          "stopped_acknowledged": true,
+          "wire_bytes": 14708750
+        }
+      },
+      "loopback": true,
+      "original_inode_preserved": true,
+      "peer_reads_while_broker_down": {
+        "A": 3,
+        "B": 3
+      },
+      "pool_directory_changes": 0,
+      "seed_links": 1,
+      "synthetic": true,
+      "writers": 0
+    },
+    "private_witness_states": 2,
+    "readiness_from_bound_responder": true,
+    "ready_timeouts_without_claim": 2,
+    "reauthenticated": true,
+    "recheck_after_reattach": true,
+    "recheck_after_restart": true,
+    "replay_added_mbp": 0,
+    "responder_invalid_inputs_denied": 14,
+    "responder_previews": 2,
+    "responder_revocation_closed_idle_peer": true,
+    "review_binds_assignments": true,
+    "review_denials": 11,
+    "review_downgrades_denied": 1,
+    "revoked_editions_denied": 2,
+    "revoked_targets_denied": 2,
+    "rewarded_padding_bytes": 0,
+    "samples_per_check": 8,
+    "scheduled_replays": 2,
+    "scheduled_witnesses": 2,
+    "seed_bytes": 68157513,
+    "seed_links": 1,
+    "separate_hosts": false,
+    "separate_issuer_process": true,
+    "separate_settler_process": true,
+    "signed_review_replayed": true,
+    "simultaneous_executions": 4,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 1,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 1,
+      "utc_day": 20818
+    },
+    "supplement_mbp_per_hour": 167,
+    "swapped_bindings_denied": true,
+    "synthetic": true,
+    "tampered_assignments_denied": 2,
+    "truncated_checks_denied": 2,
+    "unchanged_catalog_cursor": true,
+    "witness_connections": 2,
+    "witness_outputs_redacted": true,
+    "witness_previews": 2,
+    "witness_timings": [
+      {
+        "burst_ms": 35,
+        "deadline_ms": 1200,
+        "wake_ms": 7
+      },
+      {
+        "burst_ms": 42,
+        "deadline_ms": 1200,
+        "wake_ms": 9
+      }
+    ],
+    "wrong_first_piece_denied": true,
+    "wrong_ready_digests_denied": 2
+  },
+  "integrated": {
+    "authenticated_peer_exchanges": 4,
+    "cross_domain_rejected": true,
+    "distinct_machines": 1,
+    "governance_generations": [
+      0,
+      1,
+      2
+    ],
+    "listeners_preserved": true,
+    "live_mailbox": false,
+    "loopback": true,
+    "mailbox_probe": "loopback_https_mcp",
+    "mailbox_used": true,
+    "members": 2,
+    "offline_profile_grants": 2,
+    "online_profile_grants": 4,
+    "operator_provisioned_epochs": true,
+    "poll_replay_denied": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 8,
+    "reciprocal_permits": true,
+    "rekey_before_half_life": true,
+    "retired_witness_still_online": true,
+    "revisions": [
+      0,
+      1,
+      2
+    ],
+    "roster": [
+      5,
+      4
+    ],
+    "standalone_member_transfer": {
+      "accelerated_clock": false,
+      "allocation_markers_preserved": true,
+      "automatic_mailbox_recovery_seconds": 15,
+      "consecutive_revisions": [
+        1,
+        2
+      ],
+      "coordinator_outage": "governance_request",
+      "cross_seeds": {
+        "bindings": 4,
+        "broker_objects": 1,
+        "distinct_tracker_identities": 2,
+        "jobs": {
+          "a": {
+            "announces": 198,
+            "during_reads": 766,
+            "periodic": 196,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9445248
+          },
+          "b": {
+            "announces": 198,
+            "during_reads": 766,
+            "periodic": 196,
+            "stopped_acknowledged": true,
+            "wire_bytes": 9461632
+          }
+        },
+        "loopback": true,
+        "synthetic": true,
+        "writers": 0
+      },
+      "current_permit_retained": true,
+      "denied_while_withdrawn": true,
+      "export_deadline_preserved": true,
+      "extra_grants_on_restart": 0,
+      "listener_preserved_during_renewals": true,
+      "mailbox_provider": "loopback_https",
+      "manual_logins": 0,
+      "monarr_clients": 2,
+      "monarr_resumed": true,
+      "monarr_verified_receipts": true,
+      "original_inode_preserved": true,
+      "original_profiles": 2,
+      "peer_reads": {
+        "connected": {
+          "a": 12,
+          "b": 12
+        },
+        "denied": {
+          "a": 700,
+          "b": 700
+        },
+        "members_offline": {
+          "a": 760,
+          "b": 760
+        },
+        "recovered": {
+          "a": 759,
+          "b": 759
+        },
+        "restarted": {
+          "a": 763,
+          "b": 763
+        },
+        "revision_1": {
+          "a": 232,
+          "b": 232
+        },
+        "revision_2": {
+          "a": 467,
+          "b": 467
+        },
+        "verified": {
+          "a": 765,
+          "b": 765
+        }
+      },
+      "prewrite_observed": true,
+      "profile_signers_unchanged": true,
+      "real_time": true,
+      "received_bytes": 49194,
+      "receiver_bindings": 1,
+      "receiver_links": 1,
+      "receiver_objects": 1,
+      "reciprocal_permits_replaced": 4,
+      "replay_bytes": 0,
+      "restarted_services": 2,
+      "resumed_in_place": true,
+      "retired_witness_unchanged": true,
+      "same_day_rekey": true,
+      "scheduled_mailbox_denials": 1,
+      "scheduled_renewals": 4,
+      "seconds_to_first_renewal": [
+        60,
+        60
+      ],
+      "seconds_to_second_renewal": [
+        60,
+        60
+      ],
+      "sender_bindings": 4,
+      "sender_links": 1,
+      "sender_objects": 1,
+      "unchanged_governance_generation": 2,
+      "verified": true,
+      "witness_approvals": 8
+    },
+    "standalone_profile_grants": 6,
+    "swapped_applications_denied": true,
+    "synthetic": true,
+    "witness_thresholds": [
+      3,
+      2
+    ]
+  },
+  "checks": {
+    "rust": {
+      "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bin myceliumd --test myceliumd --test swarm_live_transfer_e2e --message-format short --no-fail-fast --quiet -- --test-threads=1",
+      "passed": 248,
+      "failed": 0,
+      "ignored": 12
+    },
+    "clippy": {
+      "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bin myceliumd --test myceliumd --test swarm_live_transfer_e2e --message-format short -- -D warnings",
+      "passed": true
+    },
+    "linux": {
+      "check_only": true,
+      "command": "~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm -p monarr-storage -p monarr-bt --bin monarr --bin monarrbt --bin monarr-storaged --bin mycelium-renewald --bin myceliumd --features monarr/full --message-format short --quiet",
+      "passed": true
+    },
+    "python": {
+      "passed": 25,
+      "programs": [
+        "test_audit_mycelium_pool.py",
+        "test_mycelium_pool_observer.py",
+        "test_mycelium_status.py"
+      ]
+    }
+  }
+}

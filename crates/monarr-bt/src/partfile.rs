@@ -30,16 +30,16 @@ struct TorrentPartfileState {
     last_flush: Option<Instant>,
 }
 
-/// Manages boundary-piece sparse `.parts` storage for `TransferFilePriority::DoNotDownload` files
-/// so skipped files are NEVER created or preallocated on disk while boundary pieces remain 100% seedable.
-///
-/// Uses per-`info_hash` sharded locks, positional `FileExt::{read_exact_at, write_all_at}` I/O,
-/// and optional coalesced/batched `.idx` flushing so one torrent never stalls others.
+/// Legacy boundary storage remains readable for incumbent seeders. Production
+/// clients cannot create or extend it, even through the low-level writer API.
+/// Unit tests can construct pre-upgrade fixtures with the original serializer.
 #[derive(Debug)]
 pub struct PartfileStore {
     resume_dir: PathBuf,
     torrents: RwLock<HashMap<String, Arc<Mutex<TorrentPartfileState>>>>,
+    #[cfg(test)]
     index_flush_batch: usize,
+    #[cfg(test)]
     index_flush_interval: Duration,
 }
 
@@ -64,6 +64,7 @@ fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Resu
     }
 }
 
+#[cfg(test)]
 fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -79,6 +80,7 @@ fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()
     }
 }
 
+#[cfg(test)]
 fn open_parts_file_rw(parts_path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).read(true).write(true);
@@ -105,23 +107,25 @@ fn open_parts_file_ro(parts_path: &Path) -> std::io::Result<File> {
 }
 
 impl PartfileStore {
-    /// Construct a `PartfileStore` that durably syncs `.parts` and atomically writes `.idx` on
-    /// every `write_slice` call (default crash-strict mode).
+    /// Open a read-only legacy store. The files are opened lazily.
     pub fn new(resume_dir: PathBuf) -> Self {
         Self::with_index_coalescing(resume_dir, 1, Duration::ZERO)
     }
 
-    /// Construct a `PartfileStore` that coalesces `.idx` rewrites across up to `max_dirty_writes`
-    /// writes or `flush_interval` per torrent before calling `sync_data()` + atomic `.idx` rename.
+    /// Retained for compatibility. Only legacy test fixtures use flush settings.
     pub fn with_index_coalescing(
         resume_dir: PathBuf,
         max_dirty_writes: usize,
         flush_interval: Duration,
     ) -> Self {
+        #[cfg(not(test))]
+        let _ = (max_dirty_writes, flush_interval);
         Self {
             resume_dir,
             torrents: RwLock::new(HashMap::new()),
+            #[cfg(test)]
             index_flush_batch: max_dirty_writes.max(1),
+            #[cfg(test)]
             index_flush_interval: flush_interval,
         }
     }
@@ -159,7 +163,7 @@ impl PartfileStore {
             return Ok(());
         }
         let idx_path = Self::index_file_path(&self.resume_dir, key);
-        if idx_path.exists() {
+        if idx_path.try_exists()? {
             let raw = std::fs::read(&idx_path)?;
             let disk = serde_json::from_slice::<PartfileIndexDisk>(&raw).map_err(|e| {
                 MonarrError::Parse(format!(
@@ -198,6 +202,10 @@ impl PartfileStore {
             }
             state.next_offset = disk.next_offset;
             state.slots = parsed_slots;
+        } else if Self::parts_file_path(&self.resume_dir, key).try_exists()? {
+            return Err(MonarrError::Parse(
+                "missing index for existing legacy partfile".into(),
+            ));
         }
         state.loaded = true;
         Ok(())
@@ -232,6 +240,7 @@ impl PartfileStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn ensure_write_file_locked(
         &self,
         key: &str,
@@ -250,6 +259,7 @@ impl PartfileStore {
         Ok(file)
     }
 
+    #[cfg(test)]
     fn should_flush_index(
         &self,
         state: &TorrentPartfileState,
@@ -271,7 +281,38 @@ impl PartfileStore {
         false
     }
 
+    pub(crate) fn contains_file(&self, info_hash: &str, file_idx: usize) -> Result<bool> {
+        let key = crate::resume::validate_info_hash_hex(info_hash)?;
+        let lock = self.torrent_lock(&key)?;
+        let mut state = lock
+            .lock()
+            .map_err(|_| MonarrError::Internal("partfile torrent lock poisoned".into()))?;
+        self.ensure_loaded_locked(&key, &mut state)?;
+        Ok(state.slots.keys().any(|(_, f)| *f == file_idx))
+    }
+
+    #[cfg(not(test))]
+    pub fn write_slice(
+        &self,
+        _info_hash: &str,
+        _piece_idx: u32,
+        _file_idx: usize,
+        _data: &[u8],
+    ) -> Result<()> {
+        Err(MonarrError::Policy("legacy partfiles are read-only".into()))
+    }
+
+    #[cfg(not(test))]
+    pub fn write_slices_batch(
+        &self,
+        _info_hash: &str,
+        _slices: &[(u32, usize, &[u8])],
+    ) -> Result<()> {
+        Err(MonarrError::Policy("legacy partfiles are read-only".into()))
+    }
+
     /// Write a verified boundary slice belonging to a `DoNotDownload` file into `{hash}.parts`.
+    #[cfg(test)]
     pub fn write_slice(
         &self,
         info_hash: &str,
@@ -352,6 +393,7 @@ impl PartfileStore {
 
     /// Write multiple verified boundary slices for a single torrent with positional I/O,
     /// a single `sync_data()`, and one atomic `.idx` snapshot rewrite.
+    #[cfg(test)]
     pub fn write_slices_batch(
         &self,
         info_hash: &str,
@@ -621,6 +663,7 @@ pub fn verify_partfile_permissions_0600(resume_dir: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn restrict_file_perms(path: &Path) {
     #[cfg(unix)]
     {

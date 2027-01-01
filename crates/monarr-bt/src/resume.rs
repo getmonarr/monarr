@@ -1,6 +1,6 @@
-use crate::metainfo::TorrentMetainfo;
+use crate::metainfo::{TorrentMetainfo, TorrentVersion};
 use crate::policy::SwarmPolicy;
-use crate::storage_io::Bitfield;
+use crate::storage_io::{verify_bitfield_sync, Bitfield, PieceMap};
 use chrono::{DateTime, Utc};
 use monarr_core::{
     MonarrError, Result, TransferContentLayout, TransferFilePriority, TransferState,
@@ -17,6 +17,8 @@ pub const COMPACT_STATE_SCHEMA_VERSION: u32 = 1;
 fn default_schema_version() -> u32 {
     COMPACT_STATE_SCHEMA_VERSION
 }
+
+mod layout;
 
 mod file_renames_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -112,6 +114,12 @@ pub struct CompactTorrentState {
     pub state: TransferState,
     #[serde(default)]
     pub verified_bitfield_hex: String,
+    /// Local optimization for a complete seed verified against stable metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_layout: Option<String>,
+    /// A dropped claim cannot be silently converted to a fresh download.
+    #[serde(default)]
+    pub resume_requires_recheck: bool,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
     pub seed_time_secs: u64,
@@ -154,6 +162,109 @@ pub struct CompactTorrentState {
     pub start_paused_after_metadata: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metainfo_fallback: Option<TorrentMetainfo>,
+}
+
+pub(crate) const RECHECK_MESSAGE: &str = "Resume verification failed. Recheck the original files.";
+
+impl CompactTorrentState {
+    /// File selection, byte counters and old piece records never establish
+    /// the current identity of a payload. Check before any listener starts.
+    pub(crate) fn restore_pieces(
+        &mut self,
+        meta: &TorrentMetainfo,
+        fragments: &std::sync::Arc<crate::partfile::PartfileStore>,
+    ) -> Bitfield {
+        let count = meta.total_piece_count();
+        let previous = self.verified_layout.take();
+        if self.resume_requires_recheck {
+            self.state = TransferState::Error;
+            self.tracker_status = Some(RECHECK_MESSAGE.into());
+        }
+        let saved = Bitfield::from_hex(&self.verified_bitfield_hex, count).ok();
+        let was_seed = matches!(
+            self.state,
+            TransferState::Seeding | TransferState::Completed
+        );
+        if count == 0
+            || (!was_seed
+                && self.downloaded_bytes == 0
+                && saved
+                    .as_ref()
+                    .map_or(self.verified_bitfield_hex.is_empty(), |b| {
+                        b.count_ones() == 0
+                    }))
+        {
+            return Bitfield::new(count);
+        }
+
+        let map = PieceMap::from_metainfo_with_layout(meta, &self.save_path, self.content_layout);
+        let can_cache = !self
+            .file_priorities
+            .contains(&TransferFilePriority::DoNotDownload)
+            && saved.as_ref().is_none_or(Bitfield::is_complete);
+        let before = if can_cache {
+            layout::snapshot(meta, &map)
+        } else {
+            None
+        };
+        if before.is_some() && previous == before {
+            if let Some(full) = saved.as_ref().filter(|b| b.is_complete()) {
+                self.verified_layout = before;
+                self.downloaded_bytes = meta.total_size;
+                return full.clone();
+            }
+        }
+        let partfile = (fragments.clone(), meta.info_hash_v1_hex.clone());
+        let check = |map: &PieceMap, claim: Option<&Bitfield>| {
+            verify_bitfield_sync(
+                map,
+                Some(&self.file_priorities),
+                Some(&partfile),
+                None,
+                None,
+                claim,
+            )
+        };
+        let mut have = check(&map, saved.as_ref()).unwrap_or_else(|_| Bitfield::new(count));
+        if meta.protocol_version == TorrentVersion::Hybrid && have.is_complete() {
+            // A hybrid claims both layouts. Reuse the same paths for the v2 check.
+            let mut v2 = meta.clone();
+            v2.protocol_version = TorrentVersion::V2;
+            v2.pieces_v1.clear();
+            let roots =
+                PieceMap::from_metainfo_with_layout(&v2, &self.save_path, self.content_layout);
+            if roots.piece_count == 0 || !check(&roots, None).is_ok_and(|v| v.is_complete()) {
+                have = Bitfield::new(count);
+            }
+        }
+        if have.is_complete() && before.is_some() {
+            if before == layout::snapshot(meta, &map) {
+                self.verified_layout = before;
+            } else {
+                // A racing replacement must not inherit the original files' proof.
+                have = Bitfield::new(count);
+            }
+        }
+        let verified = map.verified_bytes(&have);
+        let lost_piece = saved
+            .as_ref()
+            .is_some_and(|old| old.count_ones() > have.count_ones());
+        let missing_wanted = !have.is_complete()
+            && crate::piece_picker::compute_piece_priorities(&map, &self.file_priorities, false)
+                .iter()
+                .enumerate()
+                .any(|(i, p)| *p > 0 && !have.has(i as u32));
+        if lost_piece
+            || ((was_seed || self.downloaded_bytes >= meta.total_size)
+                && (verified == 0 || missing_wanted))
+        {
+            self.state = TransferState::Error;
+            self.resume_requires_recheck = true;
+            self.tracker_status = Some(RECHECK_MESSAGE.into());
+        }
+        self.downloaded_bytes = verified;
+        have
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -446,14 +557,103 @@ pub fn delete_compact_state(resume_dir: &Path, info_hash: &str) {
     let Ok(hash) = validate_info_hash_hex(info_hash) else {
         return;
     };
+    // The legacy aggregate can contain other active jobs. Suppress just this
+    // identity on future imports without rewriting the shared file.
+    if resume_dir.join("resume_state.json").exists() {
+        let marker = state_file_path(resume_dir, &hash).with_extension("legacy-removed");
+        if let Err(e) = create_dir_all_0700(&state_dir(resume_dir))
+            .and_then(|()| write_file_atomic_0600_with_sync(&marker, b"", true))
+        {
+            error!(info_hash = %hash, error = %e, "could not retire legacy resume record");
+        }
+    }
+    if let Some(alias) = sibling_state_to_remove(resume_dir, &hash) {
+        let _ = std::fs::remove_file(state_file_path(resume_dir, &alias));
+        let _ = std::fs::remove_file(torrent_file_path(resume_dir, &alias));
+    }
     let _ = std::fs::remove_file(state_file_path(resume_dir, &hash));
     let _ = std::fs::remove_file(torrent_file_path(resume_dir, &hash));
+}
+
+// Only a state bound to its own metadata can authorize removing a second
+// receipt. In particular, a 40-character prefix is insufficient for hybrids.
+fn bound_sibling_key(resume_dir: &Path, hash: &str) -> Option<String> {
+    let raw = std::fs::read(state_file_path(resume_dir, hash)).ok()?;
+    let env: CompactStateEnvelopeOwned = serde_json::from_slice(&raw).ok()?;
+    if !(1..=COMPACT_STATE_SCHEMA_VERSION).contains(&env.schema_version)
+        || !env.state.info_hash.eq_ignore_ascii_case(hash)
+    {
+        return None;
+    }
+    let meta = match std::fs::read(torrent_file_path(resume_dir, hash)) {
+        Ok(raw) => TorrentMetainfo::from_bytes(&raw).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => env.state.metainfo_fallback?,
+        Err(_) => return None,
+    };
+    if !matches_resume_key(&meta, hash) {
+        return None;
+    }
+    let full = meta.info_hash_v2_hex?;
+    Some(if hash == full {
+        meta.info_hash_v1_hex
+    } else {
+        full
+    })
+}
+
+fn sibling_state_to_remove(resume_dir: &Path, hash: &str) -> Option<String> {
+    if state_file_path(resume_dir, hash).exists() {
+        let alias = bound_sibling_key(resume_dir, hash)?;
+        return (bound_sibling_key(resume_dir, &alias).as_deref() == Some(hash)).then_some(alias);
+    }
+    // A full-key import can be removed by the runtime before the first
+    // canonical save. Only this case requires looking up candidate receipts.
+    if hash.len() != 40 {
+        return None;
+    }
+    let mut found = None;
+    for entry in std::fs::read_dir(state_dir(resume_dir)).ok()? {
+        let path = entry.ok()?.path();
+        let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if key.len() == 64
+            && validate_info_hash_hex(key).is_ok()
+            && path == state_file_path(resume_dir, key)
+            && bound_sibling_key(resume_dir, key).as_deref() == Some(hash)
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(key.to_owned());
+        }
+    }
+    found
+}
+
+// Parsed torrents derive these fields from the info dictionary. Legacy and
+// fallback records deserialize the text and binary forms independently.
+fn matches_resume_key(meta: &TorrentMetainfo, hash: &str) -> bool {
+    if meta.info_hash_v1_hex != hex::encode(meta.info_hash_v1)
+        || meta.info_hash_v2_hex != meta.info_hash_v2.map(hex::encode)
+    {
+        return false;
+    }
+    let key_ok = match meta.protocol_version {
+        TorrentVersion::V1 => meta.info_hash_v2.is_none(),
+        // Pure v2 uses the first 20 bytes as its runtime key. Hybrids
+        // retain their own v1 key, even when a full v2 hash is available.
+        TorrentVersion::V2 => meta.truncated_v2_hash() == Some(meta.info_hash_v1),
+        TorrentVersion::Hybrid => meta.info_hash_v2.is_some(),
+    };
+    key_ok && (meta.info_hash_v1_hex == hash || meta.info_hash_v2_hex.as_deref() == Some(hash))
 }
 
 /// Load all valid persisted torrent states, quarantining any corrupt `.json`/`.torrent`
 /// files to `*.corrupt` instead of aborting startup for healthy torrents.
 pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
     let mut loaded: BTreeMap<String, (TorrentMetainfo, CompactTorrentState)> = BTreeMap::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
     let mut extras_by_hash: BTreeMap<String, FastresumeExtras> = BTreeMap::new();
     let mut quarantined_paths = Vec::new();
     let mut recoverable_hashes = Vec::new();
@@ -489,6 +689,9 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
                     }
                     let hash =
                         validate_info_hash_hex(&env.state.info_hash).map_err(|e| e.to_string())?;
+                    if path != state_file_path(resume_dir, &hash) {
+                        return Err("resume state does not belong to its filename".to_string());
+                    }
                     Ok((hash, env.state, env.extras))
                 });
             let (hash, st, extras) = match parsed {
@@ -505,7 +708,9 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
                             let tpath = torrent_file_path(resume_dir, &stem_hash);
                             if tpath.exists() {
                                 if let Ok(bytes) = std::fs::read(&tpath) {
-                                    if TorrentMetainfo::from_bytes(&bytes).is_ok() {
+                                    if TorrentMetainfo::from_bytes(&bytes)
+                                        .is_ok_and(|m| matches_resume_key(&m, &stem_hash))
+                                    {
                                         recoverable_hashes.push(stem_hash);
                                     }
                                 }
@@ -543,10 +748,34 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
             } else {
                 continue;
             };
+            if !matches_resume_key(&meta, &hash) {
+                // A valid torrent in the wrong slot can belong to a different
+                // seed. Leave both records intact for repair.
+                error!(path = %path.display(), "metainfo does not match resume key");
+                continue;
+            }
+            // The engine always saves under the runtime key. Never let an
+            // older full-key import undo a pause, error or other later edit.
+            let runtime = &meta.info_hash_v1_hex;
+            if hash != *runtime {
+                let canonical = state_file_path(resume_dir, runtime);
+                if canonical.exists() || canonical.with_extension("json.corrupt").exists() {
+                    continue;
+                }
+                if ambiguous.contains(runtime) {
+                    continue;
+                }
+                if let Some((_, old)) = loaded.remove(runtime) {
+                    extras_by_hash.remove(&old.info_hash.to_ascii_lowercase());
+                    ambiguous.insert(runtime.clone());
+                    error!(info_hash = %runtime, "conflicting full-key resume aliases, holding both");
+                    continue;
+                }
+            }
             if !extras.is_empty() {
                 extras_by_hash.insert(hash.clone(), extras);
             }
-            loaded.insert(hash, (meta, st));
+            loaded.insert(runtime.clone(), (meta, st));
         }
     }
 
@@ -560,28 +789,44 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
             });
         match legacy_parsed {
             Ok(legacy) => {
-                for (raw_hash, pt) in legacy {
+                // Prefer the runtime key even for hybrids whose full v2 key
+                // sorts before the v1 key. Every compact state outranks legacy.
+                let mut rows: Vec<_> = legacy.into_iter().collect();
+                rows.sort_by_key(|(key, _)| key.len());
+                for (raw_hash, pt) in rows {
                     let Ok(hash) = validate_info_hash_hex(&raw_hash) else {
                         continue;
                     };
-                    if loaded.contains_key(&hash) {
+                    if !matches_resume_key(&pt.metainfo, &hash) {
+                        error!(info_hash = %hash, "legacy torrent does not match resume key");
+                        continue;
+                    }
+                    let runtime = &pt.metainfo.info_hash_v1_hex;
+                    if loaded.contains_key(runtime)
+                        || ambiguous.contains(runtime)
+                        || std::iter::once(runtime)
+                            .chain(&pt.metainfo.info_hash_v2_hex)
+                            .any(|key| {
+                                let path = state_file_path(resume_dir, key);
+                                path.exists()
+                                    || path.with_extension("json.corrupt").exists()
+                                    || path.with_extension("legacy-removed").exists()
+                            })
+                    {
                         continue;
                     }
                     let is_done = pt.state == TransferState::Seeding
                         || (pt.metainfo.total_size > 0
                             && pt.downloaded_bytes >= pt.metainfo.total_size);
-                    let bf = if is_done {
-                        Bitfield::full(pt.metainfo.total_piece_count())
-                    } else {
-                        Bitfield::new(pt.metainfo.total_piece_count())
-                    };
                     let st = CompactTorrentState {
                         info_hash: hash.clone(),
                         save_path: pt.save_path,
                         category: pt.category,
                         tags: pt.tags,
                         state: pt.state,
-                        verified_bitfield_hex: bf.to_hex(),
+                        verified_bitfield_hex: String::new(),
+                        verified_layout: None,
+                        resume_requires_recheck: false,
                         downloaded_bytes: pt.downloaded_bytes,
                         uploaded_bytes: pt.uploaded_bytes,
                         seed_time_secs: pt.seed_time_secs,
@@ -607,7 +852,7 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
                         start_paused_after_metadata: false,
                         metainfo_fallback: Some(pt.metainfo.clone()),
                     };
-                    loaded.insert(hash, (pt.metainfo, st));
+                    loaded.insert(runtime.clone(), (pt.metainfo, st));
                 }
             }
             Err(reason) => {
@@ -665,6 +910,8 @@ mod tests {
             tags: vec![],
             state: TransferState::Downloading,
             verified_bitfield_hex: "00".repeat(8),
+            verified_layout: None,
+            resume_requires_recheck: false,
             downloaded_bytes: 0,
             uploaded_bytes: 0,
             seed_time_secs: 0,
@@ -733,6 +980,8 @@ mod tests {
             tags: vec![],
             state: TransferState::Downloading,
             verified_bitfield_hex: "00".repeat(2),
+            verified_layout: None,
+            resume_requires_recheck: false,
             downloaded_bytes: 0,
             uploaded_bytes: 0,
             seed_time_secs: 0,
@@ -811,6 +1060,8 @@ mod tests {
             tags: vec![],
             state: TransferState::Seeding,
             verified_bitfield_hex: "f0".to_string(),
+            verified_layout: None,
+            resume_requires_recheck: false,
             downloaded_bytes: 65_536,
             uploaded_bytes: 0,
             seed_time_secs: 0,
@@ -836,6 +1087,214 @@ mod tests {
             start_paused_after_metadata: false,
             metainfo_fallback: None,
         }
+    }
+
+    #[test]
+    fn resume_rejects_a_swapped_torrent_and_a_misfiled_state_independently() {
+        let dir = tempdir().unwrap();
+        let (raw_a, a) = make_test_torrent("a.iso");
+        let (raw_b, b) = make_test_torrent("b.iso");
+        let key_a = &a.info_hash_v1_hex;
+        let key_b = &b.info_hash_v1_hex;
+        for key in [key_a, key_b] {
+            let state = make_compact_state(key, dir.path().join("dl"));
+            save_compact_state(dir.path(), &state).unwrap();
+            save_torrent_bytes(dir.path(), key, &raw_b).unwrap();
+        }
+        let report = load_all_states_detailed(dir.path()).unwrap();
+        assert_eq!(report.states.len(), 1);
+        assert_eq!(&report.states[0].1.info_hash, key_b);
+        assert!(torrent_file_path(dir.path(), key_a).exists());
+
+        let slot_a = state_file_path(dir.path(), key_a);
+        let slot_b = state_file_path(dir.path(), key_b);
+        let displaced = std::fs::read(&slot_b).unwrap();
+        std::fs::write(&slot_a, &displaced).unwrap();
+        let report = load_all_states_detailed(dir.path()).unwrap();
+        assert_eq!(report.quarantined_paths.len(), 1);
+        assert!(report.recoverable_hashes.is_empty());
+        assert_eq!(report.states.len(), 1);
+        save_torrent_bytes(dir.path(), key_a, &raw_a).unwrap();
+        let state_a = make_compact_state(key_a, dir.path().join("dl"));
+        save_compact_state(dir.path(), &state_a).unwrap();
+        assert_eq!(load_all_states(dir.path()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn fallback_and_legacy_metadata_must_match_the_saved_job() {
+        let dir = tempdir().unwrap();
+        let (_, a) = make_test_torrent("a.iso");
+        let (_, b) = make_test_torrent("b.iso");
+        let key = &a.info_hash_v1_hex;
+        let mut state = make_compact_state(key, dir.path().join("dl"));
+        let mut inconsistent = a.clone();
+        inconsistent.info_hash_v1[0] ^= 1;
+        for foreign in [b.clone(), inconsistent] {
+            state.metainfo_fallback = Some(foreign);
+            save_compact_state(dir.path(), &state).unwrap();
+            assert!(load_all_states(dir.path()).unwrap().is_empty());
+        }
+
+        let cfg = crate::config::BtNativeConfig::default();
+        let legacy = serde_json::json!({
+            "metainfo": b, "policy": SwarmPolicy::derive(&b, &cfg),
+            "save_path": state.save_path, "tags": [], "state": TransferState::Seeding,
+            "downloaded_bytes": b.total_size, "uploaded_bytes": 1234,
+            "seed_time_secs": 3600, "added_at": Utc::now()
+        });
+        let jobs = serde_json::json!({(key): legacy, (b.info_hash_v1_hex.clone()): legacy});
+        let path = dir.path().join("resume_state.json");
+        std::fs::write(path, serde_json::to_vec(&jobs).unwrap()).unwrap();
+        let loaded = load_all_states(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].1.info_hash, b.info_hash_v1_hex);
+        state.metainfo_fallback = Some(a);
+        save_compact_state(dir.path(), &state).unwrap();
+        assert_eq!(load_all_states(dir.path()).unwrap().len(), 2);
+    }
+
+    fn make_v2_torrent(hybrid: bool) -> (Vec<u8>, TorrentMetainfo) {
+        use BencodeValue::{Bytes, Dict, Int};
+        let leaf = Dict(BTreeMap::from([
+            (b"length".to_vec(), Int(16_384)),
+            (b"pieces root".to_vec(), Bytes(vec![7; 32])),
+        ]));
+        let node = Dict(BTreeMap::from([(Vec::new(), leaf)]));
+        let tree = Dict(BTreeMap::from([(b"file.bin".to_vec(), node)]));
+        let mut info = BTreeMap::from([
+            (b"file tree".to_vec(), tree),
+            (b"meta version".to_vec(), Int(2)),
+            (b"name".to_vec(), Bytes(b"file.bin".to_vec())),
+            (b"piece length".to_vec(), Int(16_384)),
+        ]);
+        if hybrid {
+            info.insert(b"length".to_vec(), Int(16_384));
+            info.insert(b"pieces".to_vec(), Bytes(vec![9; 20]));
+        }
+        let raw = Dict(BTreeMap::from([(b"info".to_vec(), Dict(info))])).encode();
+        let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+        (raw, meta)
+    }
+
+    #[test]
+    fn pure_v2_resume_accepts_runtime_and_full_keys_only() {
+        let (raw, meta) = make_v2_torrent(false);
+        let full = meta.info_hash_v2_hex.as_deref().unwrap();
+        assert_eq!(meta.info_hash_v1_hex, &full[..40]);
+        let mut other = meta.info_hash_v2.unwrap();
+        other[31] ^= 1;
+        let wrong = hex::encode(other);
+        for (key, accepted) in [(&full[..40], 1), (full, 1), (&wrong, 0)] {
+            let dir = tempdir().unwrap();
+            let state = make_compact_state(key, dir.path().join("dl"));
+            save_compact_state(dir.path(), &state).unwrap();
+            save_torrent_bytes(dir.path(), key, &raw).unwrap();
+            assert_eq!(load_all_states(dir.path()).unwrap().len(), accepted);
+        }
+    }
+
+    #[test]
+    fn runtime_compact_beats_full_alias_and_both_beat_legacy_without_resurrection() {
+        for hybrid in [false, true] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            let (raw, meta) = make_v2_torrent(hybrid);
+            let runtime = &meta.info_hash_v1_hex;
+            let full = meta.info_hash_v2_hex.as_ref().unwrap();
+            let (_, other) = make_test_torrent("keep.iso");
+            let cfg = crate::config::BtNativeConfig::default();
+            let row = |m: &TorrentMetainfo, state: TransferState| {
+                serde_json::json!({
+                    "metainfo": m, "policy": SwarmPolicy::derive(m, &cfg),
+                    "save_path": root, "tags": [], "state": state,
+                    "downloaded_bytes": m.total_size, "uploaded_bytes": 0,
+                    "seed_time_secs": 0, "added_at": Utc::now()
+                })
+            };
+            let legacy = serde_json::json!({
+                (runtime): row(&meta, TransferState::Error),
+                (full): row(&meta, TransferState::Downloading),
+                (other.info_hash_v1_hex.clone()): row(&other, TransferState::Paused)
+            });
+            let path = root.join("resume_state.json");
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let selected = || {
+                let mut report = load_all_states_detailed(root).unwrap();
+                assert_eq!(report.states.len(), 2);
+                let index = report
+                    .states
+                    .iter()
+                    .position(|(m, _)| m.info_hash_v1_hex == *runtime);
+                (
+                    report.states.remove(index.unwrap()).1,
+                    report.extras_by_hash,
+                )
+            };
+            assert_eq!(selected().0.state, TransferState::Error);
+
+            let alias = make_compact_state(full, root.join("dl"));
+            let extras = FastresumeExtras {
+                root_name_override: Some("old".into()),
+                ..Default::default()
+            };
+            save_torrent_bytes(root, full, &raw).unwrap();
+            save_compact_state_with_extras(root, &alias, &extras).unwrap();
+            let (job, loaded_extras) = selected();
+            assert_eq!(job.state, TransferState::Seeding);
+            assert_eq!(loaded_extras.get(full), Some(&extras));
+
+            let mut current = make_compact_state(runtime, root.join("dl"));
+            current.state = TransferState::Paused;
+            current.metainfo_fallback = Some(meta.clone());
+            save_compact_state(root, &current).unwrap();
+            let (job, loaded_extras) = selected();
+            assert_eq!(job.state, TransferState::Paused);
+            assert!(loaded_extras.is_empty());
+
+            delete_compact_state(root, runtime);
+            assert!(!state_file_path(root, full).exists());
+            assert!(!torrent_file_path(root, full).exists());
+            let jobs = load_all_states(root).unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].1.info_hash, other.info_hash_v1_hex);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            save_compact_state(root, &current).unwrap();
+            assert_eq!(selected().0.state, TransferState::Paused);
+        }
+    }
+
+    #[test]
+    fn remove_before_first_runtime_save_only_retires_a_bound_full_key() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let (raw, meta) = make_v2_torrent(true);
+        let full = meta.info_hash_v2_hex.as_ref().unwrap();
+        let (_, other) = make_v2_torrent(false);
+        let wrong = other.info_hash_v2_hex.as_ref().unwrap();
+        for key in [full, wrong] {
+            save_torrent_bytes(root, key, &raw).unwrap();
+            save_compact_state(root, &make_compact_state(key, root.join("dl"))).unwrap();
+        }
+        assert_eq!(load_all_states(root).unwrap().len(), 1);
+        delete_compact_state(root, &meta.info_hash_v1_hex);
+        assert!(load_all_states(root).unwrap().is_empty());
+        assert!(state_file_path(root, wrong).exists());
+        assert!(torrent_file_path(root, wrong).exists());
+    }
+
+    #[test]
+    fn damaged_runtime_record_does_not_reactivate_an_old_full_alias() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let (raw, meta) = make_v2_torrent(false);
+        let full = meta.info_hash_v2_hex.as_ref().unwrap();
+        save_torrent_bytes(root, full, &raw).unwrap();
+        save_compact_state(root, &make_compact_state(full, root.join("dl"))).unwrap();
+        std::fs::write(state_file_path(root, &meta.info_hash_v1_hex), b"").unwrap();
+        assert!(load_all_states(root).unwrap().is_empty());
+        assert!(load_all_states(root).unwrap().is_empty());
+        assert!(state_file_path(root, full).exists());
     }
 
     #[test]

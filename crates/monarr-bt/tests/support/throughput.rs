@@ -264,7 +264,7 @@ async fn loopback_throughput() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in durable partfile benchmark"]
+#[ignore = "opt-in existing boundary reuse benchmark"]
 async fn boundary_commits() {
     use monarr_bt::partfile::PartfileStore;
     use monarr_core::TransferFilePriority::{DoNotDownload, Normal};
@@ -304,6 +304,13 @@ async fn boundary_commits() {
     let resume = dir.path().join("resume");
     let store = Arc::new(PartfileStore::new(resume.clone()));
     let disk = DiskIoEngine::default();
+    // Reuse skipped bytes already present on disk instead of spilling them.
+    for (file, p) in map.files.iter().zip(&priorities) {
+        if *p == DoNotDownload {
+            std::fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+            std::fs::write(&file.path, &payload[..4096]).unwrap();
+        }
+    }
     let start = Instant::now();
     for index in 0..PIECES {
         disk.write_verified_piece_with_partfile(
@@ -330,11 +337,8 @@ async fn boundary_commits() {
         .await
         .unwrap();
     assert!(bits.is_complete());
-    assert!(map
-        .files
-        .iter()
-        .zip(priorities)
-        .all(|(file, p)| file.path.exists() == (p == Normal)));
+    assert!(map.files.iter().all(|file| file.path.exists()));
+    assert!(!PartfileStore::parts_dir(&dir.path().join("resume")).exists());
     println!(
         "MONARR_BT_BENCH {}",
         json!({

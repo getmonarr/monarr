@@ -1,0 +1,154 @@
+{
+  "release": "hold",
+  "date_utc": "2027-01-01",
+  "scope": "New local build after the automatic publication trial. Focused embedded engine and readiness checks, plus a repeat of the standalone season test on one Mac with generated media and loopback trackers. The installed lab clients were not contacted. No live tracker or live rewards.",
+  "native_sha256": {
+    "myceliumd": "7c24bca82b8caa3a402d68dae4ca7231e1dba2e55dd0e56be9718a72aa56e9fc",
+    "mycelium-renewald": "49739e456dd5bbe5676a1e34a2ccf43029df01cdbc652382f500408fd13f8304",
+    "monarr-storaged": "28ba5e113055e11c43c5c53e1735857cb88cb3c2279cf13cc3ab5176c68189b1",
+    "monarrbt": "b128b69b017eb4bdcfd4ef1074e7c256a6cd64d60d67f56c262b68e5a30d05bc",
+    "monarr": "00611e17680938f3bf07f9c0b4c52c6b80db1e227ece3a904dbed0659f79fd8f"
+  },
+  "season": {
+    "changed_route_and_wrong_pool_refused": true,
+    "different_ninth": {
+      "compatible_source": true,
+      "original_peer_reads": {
+        "a": 9,
+        "b": 9
+      },
+      "pack_announces": 0,
+      "physical_files": 2,
+      "preview_only": true,
+      "received_bytes": 0,
+      "registered": false,
+      "remaining_bytes": 442701,
+      "reused_bytes": 49189
+    },
+    "episode_bytes": 49189,
+    "incumbent_file_identities_preserved": true,
+    "live_tracker_credit_verified": false,
+    "loopback": true,
+    "missing": [
+      1,
+      2,
+      3,
+      5,
+      6,
+      7,
+      8,
+      10
+    ],
+    "original_jobs": {
+      "a": {
+        "announces": 17,
+        "periodic": 15,
+        "stopped_acknowledged": true,
+        "wire_bytes": 639457
+      },
+      "b": {
+        "announces": 17,
+        "periodic": 15,
+        "stopped_acknowledged": true,
+        "wire_bytes": 639457
+      }
+    },
+    "original_peer_reads": {
+      "a": 51,
+      "b": 51
+    },
+    "pack": {
+      "announces": 3,
+      "periodic": 1,
+      "stopped_acknowledged": true,
+      "wire_bytes": 491890
+    },
+    "pack_bytes_left": 0,
+    "pack_completed_events": 0,
+    "pack_tracker_downloaded": 0,
+    "pause_bytes": 16384,
+    "physical_files": 10,
+    "received_bytes": 393512,
+    "refused_before_transfer": {
+      "missing_last": "file_map_mismatch",
+      "permuted": "source_proof_mismatch",
+      "unconfirmed": "trusted_source_proof_required",
+      "wrong_content": "source_proof_mismatch"
+    },
+    "rejected": {
+      "missing_episode": "complete_file_map_required",
+      "one_byte_changed_in_episode_9": "v1_piece_mismatch"
+    },
+    "rejected_pack_announces": 0,
+    "retry_bytes": 0,
+    "reused": [
+      4,
+      9
+    ],
+    "synthetic": true,
+    "v2_and_hybrid": {
+      "pack_announces": 0,
+      "received_bytes": 0,
+      "rejected_bad_hybrid_v1": true,
+      "rejected_slots": {
+        "hybrid": 9,
+        "v2": 10
+      },
+      "verified": [
+        "v2",
+        "hybrid"
+      ]
+    }
+  },
+  "legacy_resume": {
+    "test": "resume_without_piece_records_rechecks_each_episode_before_claiming_the_pack",
+    "fixture": "Two files, one 16 KiB piece each. One byte in episode 9 differs. Old seeding state and full byte count without any piece evidence.",
+    "original_reported_left": 0,
+    "expected_left": 16384,
+    "fixed_left": 16384,
+    "formats": [
+      "resume_state.json",
+      "compact without verified_bitfield_hex"
+    ],
+    "healthy_stores_two_verified_pieces": true,
+    "damaged_holds_job": true,
+    "upload_count_preserved": true,
+    "original_files_unchanged": true
+  },
+  "rust": {
+    "swarm_library": {
+      "passed": 215,
+      "ignored": 4
+    },
+    "bt_library": {
+      "passed": 327,
+      "ignored": 0
+    },
+    "arr_season": {
+      "passed": 3,
+      "ignored": 0
+    },
+    "scoring_season": {
+      "passed": 2,
+      "ignored": 0
+    },
+    "strict_clippy": true
+  },
+  "python": {
+    "passed": 96,
+    "skipped": 1
+  },
+  "commands": [
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\"\nexport CARGO_INCREMENTAL=0\n~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-swarm --lib --message-format short -- --test-threads=2",
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\" CARGO_INCREMENTAL=0\n~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-bt --lib --message-format short -- --test-threads=2",
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\" CARGO_INCREMENTAL=0\n~/bin/cargo-turn test --offline --locked --no-default-features -p monarr-scoring -p monarr-arr --features monarr-arr/sonarr --lib --message-format short -- season_pack hunt_grouping_parity --test-threads=2",
+    "python3 -B -m unittest discover -s scripts -p 'test*mycelium*.py' && python3 -B -m unittest -v scripts.release.test_mycelium_bundle",
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\"\nexport CARGO_INCREMENTAL=0\n~/bin/cargo-turn clippy --offline --locked -p monarr-swarm -p monarr-storage -p monarr-bt --no-default-features --bins --tests --no-deps --message-format short -- -D warnings && ~/bin/cargo-turn clippy --offline --locked --no-default-features -p monarr --bin monarr --no-deps --message-format short -- -D warnings",
+    "export CARGO_TARGET_DIR=\"$PWD/target/mycelium-qual\"\nexport CARGO_INCREMENTAL=0\n~/bin/cargo-turn build --offline --locked -p monarr-swarm --no-default-features --bin myceliumd --bin mycelium-renewald -p monarr-storage --bin monarr-storaged -p monarr-bt --bin monarrbt -p monarr --bin monarr --message-format short",
+    "python3 -B scripts/verify_mycelium_season_pack.py --bin-dir \"$CARGO_TARGET_DIR/debug\""
+  ],
+  "limits": [
+    "Missing or malformed piece data can cause a synchronous read-only recheck at startup. Existing well-formed bitfields still use normal fast resume.",
+    "The readiness check compares dates, revisions, eligibility and recent polls. Live acceptance still requires real peer handshakes and an independent governance head."
+  ]
+}

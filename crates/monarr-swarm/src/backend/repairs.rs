@@ -1,6 +1,6 @@
 //! Local, resumable repair of a stopped torrent with every piece on disk.
 use super::*;
-use crate::peer_transport::assembly::Assembly;
+use crate::peer_transport::assembly::{self, Assembly};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
@@ -10,7 +10,8 @@ const PARTS: &str =
 const BUSY: &str = "Another rebuild is running. Check File repairs again when it finishes.";
 
 fn receipt(conn: &rusqlite::Connection, hash: &str, basis: &str) -> Result<Option<Value>> {
-    conn.query_row("SELECT id,state FROM swarm_file_repairs WHERE info_hash_v1=?1 AND basis=?2",
+    conn.query_row("SELECT id,state FROM swarm_file_repairs WHERE info_hash_v1=?1 AND basis=?2
+        AND NOT EXISTS (SELECT 1 FROM swarm_broker_seed_reservations WHERE info_hash_v1=?1)",
         params![hash,basis],|r|Ok(json!({"operation_id":r.get::<_,String>(0)?,"repair_status":r.get::<_,String>(1)?,"existing":true})))
         .optional().map_err(stage_db_error)
 }
@@ -25,7 +26,7 @@ impl MonarrSwarmBackend {
                 "SELECT t.info_hash_v1,t.generation,t.state,r.id,r.state,t.last_error
                  FROM swarm_staged_torrents t LEFT JOIN swarm_file_repairs r
                  ON r.id=(SELECT id FROM swarm_file_repairs WHERE info_hash_v1=t.info_hash_v1 ORDER BY updated_at DESC,rowid DESC LIMIT 1)
-                 WHERE t.verified_pieces=t.total_pieces AND t.total_pieces>0
+                 WHERE t.broker_seed IS NULL AND t.verified_pieces=t.total_pieces AND t.total_pieces>0
                  AND (t.state IN ('error','paused') OR (r.state='running' AND r.id=t.generation))
                  ORDER BY r.state='running' DESC, t.added_at DESC,t.info_hash_v1").map_err(stage_db_error)?;
             let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
@@ -39,13 +40,14 @@ impl MonarrSwarmBackend {
             let busy=rows.iter().any(|r|r.4.as_deref()==Some("running"));
             let mut entries=Vec::new();
             for (hash,generation,state,id,status,err) in rows {
-                let parts=open_seed_nofollow(&paths.seeds_dir(),&Path::new(&hash).join(".parts/0.part")).is_ok();
                 let current=id.as_ref()==Some(&generation);
-                if !parts && !current && status.as_deref()!=Some("interrupted"){continue;}
-                let name=files::metadata(&paths.torrents_dir(),&hash,&cfg).ok().map(|meta|
+                let metadata=files::metadata(&paths.torrents_dir(),&hash,&cfg).ok();
+                let ready=metadata.as_ref().and_then(|meta|assembly::rebuildable(&paths.seeds_dir(),&hash,meta).unwrap_or(Some(false)));
+                if ready.is_none() && !current && status.as_deref()!=Some("interrupted"){continue;}
+                let name=metadata.map(|meta|
                     meta.name.chars().filter(|c|!c.is_control()).take(200).collect::<String>());
-                let available=name.is_some() && parts && state!="verifying" && !(current && status.as_deref()==Some("finished"));
-                let note=if current && status.as_deref()==Some("failed"){err}else{None};
+                let available=ready==Some(true) && state!="verifying" && !(current && status.as_deref()==Some("finished"));
+                let note=if ready==Some(false){Some(assembly::HOLD.to_string())}else if current && status.as_deref()==Some("failed"){err}else{None};
                 entries.push(json!({"info_hash":hash,"generation":generation,"name":name,"state":state,
                     "repair_status":status,"operation_id":id,"message":note,"can_rebuild":available && !frozen && !busy}));
             }
@@ -66,7 +68,8 @@ impl MonarrSwarmBackend {
         let (old,stored)=self.swarm_db.call_conn(move |conn|{
             if let Some(r)=receipt(conn,&key,&expected)?{return Ok((Some(r),None));}
             let row=conn.query_row("SELECT info_hash_v2,total_pieces,total_bytes FROM swarm_staged_torrents
-                WHERE info_hash_v1=?1 AND generation=?2 AND state IN ('paused','error') AND total_pieces>0
+                WHERE info_hash_v1=?1 AND generation=?2 AND broker_seed IS NULL
+                AND state IN ('paused','error') AND total_pieces>0
                 AND verified_pieces=total_pieces AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
                 params![key,expected], |r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?)))
                 .optional().map_err(stage_db_error)?;
@@ -90,28 +93,18 @@ impl MonarrSwarmBackend {
                 return Err(MonarrError::Policy(CHANGED.into()));
             }
             let seeds = paths.seeds_dir();
-            for idx in 0..total {
-                let rel = Path::new(&key).join(".parts").join(format!("{idx}.part"));
-                let len = meta.piece_length.min(size - idx * meta.piece_length);
-                if open_seed_nofollow(&seeds, &rel)
-                    .and_then(|f| Ok(f.metadata()?.len()))
-                    .ok()
-                    != Some(len)
-                {
-                    return Err(MonarrError::Policy(PARTS.into()));
-                }
+            match assembly::rebuildable(&seeds, &key, &meta)? {
+                Some(true) => {}
+                Some(false) => return Err(MonarrError::Policy(assembly::HOLD.into())),
+                None => return Err(MonarrError::Policy(PARTS.into())),
             }
             let count = meta.files.iter().filter(|f| !f.is_padding).count();
-            let required: u64 = meta
-                .files
-                .iter()
-                .filter(|f| !f.is_padding)
-                .map(|f| f.length)
-                .sum();
+            // Publishing only adds hard links. Payload storage already exists.
+            let required = 0u64;
             let disk = monarr_storage::StorageEngine::disk_space(&seeds);
             let free =
                 (disk.accessible && disk.total_space_bytes > 0).then_some(disk.free_space_bytes);
-            let enough = free.is_some_and(|n| n >= required);
+            let enough = free.is_some_and(|n| n > 0);
             let preview = json!({"name":meta.name,"destination":seeds.join(&key),"file_count":count,
                 "required_bytes":required,"free_bytes":free,"can_rebuild":enough});
             Ok((meta, preview))
@@ -156,7 +149,8 @@ impl MonarrSwarmBackend {
                 return Err(MonarrError::Policy(BUSY.into()));
             }
             let n=tx.execute("UPDATE swarm_staged_torrents SET state='verifying',generation=?3,last_error=NULL
-                WHERE info_hash_v1=?1 AND generation=?2 AND state IN ('paused','error') AND total_pieces>0
+                WHERE info_hash_v1=?1 AND generation=?2 AND broker_seed IS NULL
+                AND state IN ('paused','error') AND total_pieces>0
                 AND verified_pieces=total_pieces AND (SELECT cryo=0 FROM swarm_controls WHERE singleton=1)",
                 params![key,basis,op]).map_err(stage_db_error)?;
             if n!=1{return Err(MonarrError::Policy(CHANGED.into()));}
@@ -190,7 +184,7 @@ impl MonarrSwarmBackend {
                         let tx = conn.transaction().map_err(stage_db_error)?;
                         tx.execute(
                             "UPDATE swarm_staged_torrents SET state='error',last_error=?3
-                        WHERE info_hash_v1=?1 AND generation=?2 AND state='verifying'",
+                        WHERE info_hash_v1=?1 AND generation=?2 AND broker_seed IS NULL AND state='verifying'",
                             params![key, op, message],
                         )
                         .map_err(stage_db_error)?;

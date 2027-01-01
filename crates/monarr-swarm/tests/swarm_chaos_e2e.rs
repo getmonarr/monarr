@@ -1424,12 +1424,11 @@ async fn drill_6_ingest_to_swarm_4wall_zero_leak_and_circuit_breaker() {
     assert_eq!(meta.source.as_deref(), Some("MONARR-SWARM:chaos-01"));
     assert!(meta.all_announce_urls().is_empty());
 
-    // CoW hardlink inode protection: mutating seed copy leaves original library file intact.
+    // Shared inodes cannot be detached or mutated through a seed alias.
     let seed_path = &out_ok.seed_paths[0];
     let rel_seed = seed_path.strip_prefix(paths.seeds_dir()).unwrap();
-    let broke = rewrite_seed_piece_cow(&paths.seeds_dir(), rel_seed, 0, b"CORRUPT!").unwrap();
-    assert!(broke, "hardlink must be broken before piece rewrite");
-    assert_eq!(&fs::read(seed_path).unwrap()[..8], b"CORRUPT!");
+    assert!(rewrite_seed_piece_cow(&paths.seeds_dir(), rel_seed, 0, b"CORRUPT!").is_err());
+    assert_eq!(fs::read(seed_path).unwrap(), orig_bytes);
     assert_eq!(
         fs::read(&file1).unwrap(),
         orig_bytes,
@@ -1580,7 +1579,9 @@ async fn drill_7_48h_capmail_outage_independence() {
 
     let capmail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let capmail_addr = capmail_listener.local_addr().unwrap();
-    assert!(TcpStream::connect(capmail_addr).await.is_ok());
+    let mut capmail_client = TcpStream::connect(capmail_addr).await.unwrap();
+    let (capmail_peer, client_addr) = capmail_listener.accept().await.unwrap();
+    assert_eq!(client_addr, capmail_client.local_addr().unwrap());
 
     let quorum = WitnessQuorumCoordinator::new(&swarm_id_hex, active_certs.clone()).unwrap();
     let member_id = Uuid::new_v4();
@@ -1600,9 +1601,36 @@ async fn drill_7_48h_capmail_outage_independence() {
         )
         .unwrap();
 
-    // Simulate CAPMail server outage (drop listener -> connection refused for 48h).
+    // Observe the actual session ending. A new connection to a released
+    // ephemeral port could reach another test. Keep a non-listening socket
+    // bound during the outage to make the reconnect probe unambiguous.
+    let outage = tokio::net::TcpSocket::new_v4().unwrap();
+    outage.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     drop(capmail_listener);
-    assert!(TcpStream::connect(capmail_addr).await.is_err());
+    drop(capmail_peer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        use tokio::io::AsyncReadExt;
+        assert_eq!(capmail_client.read(&mut [0; 1]).await.unwrap(), 0);
+    })
+    .await
+    .expect("the original CAPMail connection must close");
+    // A bound, non-listening socket can silently drop the SYN on macOS.
+    // Require an actual failed connection, independent of scheduling the
+    // test's async tasks, and reject any other kind of socket error.
+    let down_addr = outage.local_addr().unwrap();
+    let error = tokio::task::spawn_blocking(move || {
+        std::net::TcpStream::connect_timeout(&down_addr, std::time::Duration::from_secs(1))
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+        ),
+        "{error}"
+    );
 
     // Member continues seamlessly offline across 5h (Active) and 48h (72h SEED_ONLY partition grace).
     let at_5h = quorum

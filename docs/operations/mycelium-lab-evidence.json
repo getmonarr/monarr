@@ -1,0 +1,291 @@
+{
+  "format": 1,
+  "qualification": "isolated, synthetic, no production authority",
+  "lab": {
+    "binaries": {
+      "lab_tracker": "64894b8dd7eb57754fe2258586a5dd044b9faa4dbb776903663eeffe16984042",
+      "lib_suite": "071944321e26ca5624f8b0a579dcec38151e01d1473320512abe75a7bdbeeedf",
+      "monarr": "03a160e486ae43a5ae2e487237e61e1243a612e848093a012def8cd36df8d592",
+      "monarr-storaged": "7f046602a114146c4913349c937cbd479e565857bceebcb479709d5626b1fe52",
+      "monarrbt": "6a14909bc319263c783bbcedd2339ebdbeb24a7744ef276eac85e0dd376ab2a0",
+      "mycelium-renewald": "67faaaa4d0611bc33d38bfc8706748e7d66c58f1e8e693926173fe5ba3a0ad73",
+      "mycelium_lab_node.sh": "a3ad444bb7e562631234b553505e35df5a13729a38d64f79efe0fa2db7357209",
+      "myceliumd": "f11577cc8ffa1a5fb9836419e7ddfb8f6d0de8d84c8167793277480cc249f3b6",
+      "suite": "4186d26a71098e3ca699f981ed866b7e82bc94c1a8918d3340fd8aba74cd29bc"
+    },
+    "cleanup": true,
+    "result": {
+      "cold_restart": [
+        "B"
+      ],
+      "fresh_profile_during_seeding": {
+        "observed_payload_writes": 0,
+        "received_bytes": 0,
+        "same_object": true
+      },
+      "library_method": "hardlink",
+      "live_membership": false,
+      "live_rewards": false,
+      "physical_files": 1,
+      "renewal_roundtrip": {
+        "denied_wrong_token": true,
+        "epoch_revision": 1,
+        "lease_ttl_secs": 21555,
+        "listener_preserved": true,
+        "mailbox_used": false,
+        "psk_ttl_secs": 45958,
+        "relay_requests_accepted": 2,
+        "renewed_before_expiry": true,
+        "repeated_request": false,
+        "state_after": "ACTIVE",
+        "state_before": "EXPIRED",
+        "synthetic": true,
+        "transport_ready": true
+      },
+      "replayed": 0,
+      "resumed": 65536,
+      "revoked": true,
+      "reward_roundtrip": {
+        "balanced_legs": 2,
+        "pending_mbp_before": 38,
+        "separate_hosts": true,
+        "statement": {
+          "acknowledged_count": 1,
+          "acknowledged_mbp": 38,
+          "pending_count": 0,
+          "pending_mbp": 0,
+          "reserved_count": 1,
+          "reserved_mbp": 38,
+          "utc_day": 20818
+        },
+        "synthetic": true
+      },
+      "scope": "two Fly.io lab machines with isolated pinned TLS",
+      "separate_linux_membership_checks": [
+        "signed_roster_removes_authority_across_refresh_and_restart",
+        "both_approvals_must_have_one_authority_generation_and_reciprocal_roles",
+        "approval_expires_with_lease_and_cannot_be_substituted",
+        "authenticated_pair_checks_scope_swarm_and_peer_on_a_live_session",
+        "withdrawn_mailbox_session_rolls_back_pending_wallet_commit"
+      ],
+      "sha256": "210636091f1222f42539a9453030280f90cb71e6aa2a6b0c66d02dbac10c7a0f",
+      "size": 1048576,
+      "storage": "lab volume",
+      "tcp_piece_sha256_before_during_after_broker_outage": {
+        "A": [
+          "48a05d54caf6fa9c44e0902fecd18162d92704a0d664d36d8161bc00576b8954",
+          "7f94410652da22a75c6eb9537bf1b595997652127128ef19c124398c94b97587",
+          "73c2bd302029c239bce326459a5907aae154b6f13ddac6b44305909b79f77819"
+        ],
+        "B": [
+          "48a05d54caf6fa9c44e0902fecd18162d92704a0d664d36d8161bc00576b8954",
+          "7f94410652da22a75c6eb9537bf1b595997652127128ef19c124398c94b97587",
+          "73c2bd302029c239bce326459a5907aae154b6f13ddac6b44305909b79f77819"
+        ]
+      },
+      "tracker_acknowledgements": 2
+    }
+  },
+  "separate_linux_tests_passed": 51,
+  "installed_clients_before_rehearsal": {
+    "monarr-mycelium-node1": {
+      "active_lease_and_epoch": false,
+      "capmail_connected": true,
+      "capmail_last_poll_at": "2026-12-31T11:10:54.246068815+00:00",
+      "cryo_active": false,
+      "lease_standing": "EXPIRED",
+      "lease_ttl_secs": 0,
+      "observed_utc": "2026-12-31T11:11:06+00:00",
+      "psk_ttl_secs": 0,
+      "recent_poll": true,
+      "rehearsal_clean": true,
+      "renewal_state": "unreported"
+    },
+    "monarr-mycelium-node2": {
+      "active_lease_and_epoch": false,
+      "capmail_connected": true,
+      "capmail_last_poll_at": "2026-12-31T11:11:00.121202453+00:00",
+      "cryo_active": false,
+      "lease_standing": "EXPIRED",
+      "lease_ttl_secs": 0,
+      "observed_utc": "2026-12-31T11:11:06+00:00",
+      "psk_ttl_secs": 0,
+      "recent_poll": true,
+      "rehearsal_clean": true,
+      "renewal_state": "unreported"
+    }
+  },
+  "installed_clients_after_cleanup": {
+    "monarr-mycelium-node1": {
+      "active_lease_and_epoch": false,
+      "capmail_connected": true,
+      "capmail_last_poll_at": "2026-12-31T11:14:39.211160338+00:00",
+      "cryo_active": false,
+      "lease_standing": "EXPIRED",
+      "lease_ttl_secs": 0,
+      "observed_utc": "2026-12-31T11:14:49+00:00",
+      "psk_ttl_secs": 0,
+      "recent_poll": true,
+      "rehearsal_clean": true,
+      "renewal_state": "unreported"
+    },
+    "monarr-mycelium-node2": {
+      "active_lease_and_epoch": false,
+      "capmail_connected": true,
+      "capmail_last_poll_at": "2026-12-31T11:14:45.107681525+00:00",
+      "cryo_active": false,
+      "lease_standing": "EXPIRED",
+      "lease_ttl_secs": 0,
+      "observed_utc": "2026-12-31T11:14:50+00:00",
+      "psk_ttl_secs": 0,
+      "recent_poll": true,
+      "rehearsal_clean": true,
+      "renewal_state": "unreported"
+    }
+  },
+  "local": {
+    "scheduled_renewal_scope": "python3 -B scripts/verify_mycelium_renewal.py",
+    "scheduled_renewal": {
+      "denied_wrong_token": true,
+      "epoch_revision": 1,
+      "lease_ttl_secs": 21568,
+      "listener_preserved": true,
+      "mailbox_used": false,
+      "psk_ttl_secs": 46151,
+      "renewed_before_expiry": true,
+      "repeated_request": false,
+      "state_after": "ACTIVE",
+      "state_before": "EXPIRED",
+      "synthetic": true,
+      "transport_ready": true
+    },
+    "contention_case": {
+      "name": "mse::tests::outbound_mse_dh_offloads_off_async_worker",
+      "first_result": "NoPermits",
+      "isolated_scope": "~/bin/cargo-turn test --offline --locked -p monarr-bt --lib mse::tests::outbound_mse_dh_offloads_off_async_worker -- --exact --test-threads=1",
+      "isolated_passed": 1
+    },
+    "vault_test_scope": "~/bin/cargo-turn test --offline --locked -p monarr-core --lib swarm_known_secrets_registered_and_seal_with_dedicated_aad",
+    "vault_test": {
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0
+    },
+    "renewal_lint": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bins --tests --message-format short -- -D warnings",
+    "full_linux_check": "set -eu\nexport ZIG_BIN=\"$PWD/target/mycelium-linux-builder/ziglang/zig\" CC_x86_64_unknown_linux_musl=\"$PWD/build-support/zig-cc-x86_64-musl\" AR_x86_64_unknown_linux_musl=\"$PWD/build-support/zig-ar-x86_64-musl\" CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=\"$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld\" RUSTFLAGS=\"-C linker-flavor=ld.lld -C target-feature=+crt-static --remap-path-prefix=$HOME=/builder\" CARGO_TARGET_DIR=\"$PWD/target/linux-lab\" CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols CARGO_PROFILE_DEV_OPT_LEVEL=1; ~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr --bin monarr --features full --message-format short --quiet",
+    "earlier_runs": [
+      "media",
+      "web",
+      "bt_first_attempt",
+      "bt_isolated",
+      "bt_rerun",
+      "bt_extended",
+      "inventory_tests_passed",
+      "lint_checks"
+    ],
+    "rust_scope": "~/bin/cargo-turn test --offline --locked -p monarr-storage -p monarr-bt -p monarr-swarm -p monarr-swarm-econ -p monarr-capmail -p monarr-crossseed -p monarr-swarm-crypto --lib --bins --test storage_owner --test myceliumd --test myceliumd_issuer --test standalone --test swarm_live_transfer_e2e --test swarm_chaos_e2e --no-fail-fast --quiet -- --test-threads=2",
+    "rust": {
+      "passed": 581,
+      "failed": 0,
+      "ignored": 7
+    },
+    "media_scope": "~/bin/cargo-turn test --offline --locked -p monarr-media --lib --quiet",
+    "media": {
+      "passed": 467,
+      "failed": 0,
+      "ignored": 5
+    },
+    "monarr_scope": "~/bin/cargo-turn test --offline --locked -p monarr --bin monarr --message-format short --quiet -- swarm ecosystem transition_secret_key_allowlist",
+    "monarr": {
+      "passed": 25,
+      "failed": 0,
+      "ignored": 0
+    },
+    "timed_observation_scope": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --test swarm_live_transfer_e2e --message-format short timed_witness_checks_to_single_reservation -- --ignored --exact --test-threads=1",
+    "timed_observation": {
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0
+    },
+    "local_delivery_scope": "python3 -B scripts/verify_mycelium_rewards.py",
+    "local_delivery": {
+      "synthetic": true,
+      "separate_hosts": false,
+      "balanced_legs": 2,
+      "statement": {
+        "acknowledged_count": 1,
+        "acknowledged_mbp": 38,
+        "pending_count": 0,
+        "pending_mbp": 0,
+        "reserved_count": 1,
+        "reserved_mbp": 38,
+        "utc_day": 20818
+      }
+    },
+    "web_scope": "~/bin/cargo-turn test --offline --locked -p monarr-web --lib --message-format short -- swarm",
+    "web": {
+      "passed": 7,
+      "failed": 0,
+      "ignored": 0
+    },
+    "bt_first_attempt": {
+      "case": "chaos_byzantine_swarm_and_wire_faults",
+      "expected_at_least": 3,
+      "observed": 2
+    },
+    "bt_isolated_scope": "~/bin/cargo-turn test --offline --locked -p monarr-bt --test chaos_conformance --message-format short -- chaos_byzantine_swarm_and_wire_faults --exact --test-threads=1",
+    "bt_isolated": {
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0
+    },
+    "bt_rerun_scope": "~/bin/cargo-turn test --offline --locked -p monarr-bt --test private_tracker_release_gate --test chaos_conformance --test swarm_conformance --message-format short --no-fail-fast -- --test-threads=1",
+    "bt_rerun": {
+      "passed": 26,
+      "failed": 0,
+      "ignored": 5
+    },
+    "bt_extended_scope": "~/bin/cargo-turn test --offline --locked -p monarr-bt --features bt-chaos-hooks --test chaos_conformance --message-format short -- --include-ignored --test-threads=1",
+    "bt_extended": {
+      "passed": 8,
+      "failed": 0,
+      "ignored": 0
+    },
+    "lint_checks": [
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-swarm --lib --bin myceliumd --tests --no-deps --message-format short -- -D warnings",
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-bt --lib --bin monarrbt --test standalone --no-deps --message-format short -- -D warnings",
+      "~/bin/cargo-turn clippy --offline --locked -p monarr-storage --lib --no-deps --message-format short -- -D warnings"
+    ],
+    "inventory_and_service_scope": "(umask 077; python3 -B scripts/test_audit_mycelium_pool.py -v && scripts/verify_mycelium_ecosystem.sh)",
+    "inventory_tests_passed": 13,
+    "service_checks": [
+      "Directory event observer detected a transient test file",
+      "Independent Mycelium and Monarr startup, no automatic pairing",
+      "Standalone MonarrBT, two private tracker jobs, two wire peers, one file",
+      "Season boundary reads and pack detach preserve both episode seeds",
+      "Pairwise connections, profile pin, signed binding, unaligned reads and mutation lock",
+      "Monarr preview, import, retry, conflicting title, path escape and reciprocal offer",
+      "Broker loss held new imports, both pinned jobs served and reconnected",
+      "Second member, 94% crash restart, 3 remaining blocks, zero-byte retry, independent read",
+      "Mycelium detached. One library revision, unchanged source, peer reads {'A': 83, 'B': 83}",
+      "Independent comparison preserved all three original names and files plus one library link",
+      "Independent catalog after unpairing. One episode inode per member.",
+      "All ten manifests checked before first write, one existing, nine missing",
+      "Season resumed at 94%, concurrent retry fetched 3 blocks total, ten original inodes",
+      "Season inventory preserved the original episode and found zero duplicate files",
+      "Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads {'A': 59, 'B': 59}"
+    ],
+    "relay_scope": "python3 -B scripts/verify_mycelium_relay.py",
+    "relay": {
+      "bytes_per_file": 131091,
+      "distinct_machines": 1,
+      "forced_receiver_restarts": 12,
+      "live_membership": false,
+      "local_pools": 25,
+      "parallel_recipients": 4,
+      "physical_files_per_pool": 1,
+      "publisher_offline_receipts": 23,
+      "replayed_bytes": 0
+    }
+  }
+}

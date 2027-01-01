@@ -13,6 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
+mod seed;
+
 /// RFC-3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`) left unencoded in tracker query strings
 /// so Peer-IDs like `-MN0100-...` match Gazelle/Ocelot regex expectations literally.
 const RFC3986_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -886,6 +888,64 @@ pub async fn announce_outcome_with_policy(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<AnnounceOutcome> {
+    announce_with_mode(
+        http,
+        params,
+        policy_cfg,
+        timeout,
+        ssrf_mitigation,
+        bind_interface,
+        proxy_url,
+        user_agent,
+        false,
+    )
+    .await
+}
+
+/// Announce a complete private seed using the standalone owner's approved
+/// origin and DNS-pinned, no-redirect, no-proxy HTTPS client. Only the explicit
+/// loopback HTTP fixture may disable SSRF protection. A malformed response
+/// cannot authorize peers or a restart, even if its HTTP status is successful.
+#[allow(clippy::too_many_arguments)]
+pub async fn announce_seed_with_policy(
+    http: &Client,
+    params: &AnnounceParams,
+    policy_cfg: &BtNativeConfig,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+) -> Result<AnnounceOutcome> {
+    announce_with_mode(
+        http,
+        params,
+        policy_cfg,
+        timeout,
+        ssrf_mitigation,
+        bind_interface,
+        proxy_url,
+        user_agent,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn announce_with_mode(
+    http: &Client,
+    params: &AnnounceParams,
+    policy_cfg: &BtNativeConfig,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+    strict_seed: bool,
+) -> Result<AnnounceOutcome> {
+    if strict_seed {
+        seed::check_request(params, ssrf_mitigation, proxy_url)?;
+    }
     let mut effective_cfg = policy_cfg.clone();
     effective_cfg.ssrf_mitigation = ssrf_mitigation;
     for tracker in &params.approved_private_trackers {
@@ -939,6 +999,7 @@ pub async fn announce_outcome_with_policy(
                 bind_interface,
                 proxy_url,
                 user_agent,
+                strict_seed,
             )
             .await
         }
@@ -1166,6 +1227,7 @@ async fn announce_http(
     bind_interface: Option<&str>,
     proxy_url: Option<&str>,
     user_agent: &str,
+    strict_seed: bool,
 ) -> Result<AnnounceOutcome> {
     let encoded_hash = percent_encode(&params.info_hash, RFC3986_UNRESERVED).to_string();
     let encoded_peer = percent_encode(&params.peer_id, RFC3986_UNRESERVED).to_string();
@@ -1271,6 +1333,10 @@ async fn announce_http(
 
     crate::policy::check_tracker_url_policy(resp.url().as_str(), policy_cfg)?;
 
+    if strict_seed {
+        return Ok(seed::response(resp, params.event).await);
+    }
+
     let status = resp.status();
     if !status.is_success() {
         let status_code = status.as_u16();
@@ -1374,6 +1440,10 @@ pub fn parse_http_announce_outcome(
     http_status: Option<u16>,
 ) -> Result<AnnounceOutcome> {
     let val = decode(raw)?;
+    decoded_http_announce(&val, http_status)
+}
+
+fn decoded_http_announce(val: &BencodeValue, http_status: Option<u16>) -> Result<AnnounceOutcome> {
     if !matches!(val, BencodeValue::Dict(_)) {
         return Err(MonarrError::Parse(
             "tracker announce response is not a bencode dict".into(),

@@ -134,6 +134,8 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
         "swarm_flags",
         "swarm_ingest_queue",
         "swarm_staged_torrents",
+        "swarm_broker_profile",
+        "swarm_broker_seed_reservations",
         "swarm_replay_guards",
         "swarm_capmail_peers",
         "swarm_capmail_state",
@@ -145,7 +147,7 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
         );
     }
 
-    // Zero ticket_id or sequential seat columns anywhere in swarm.db.
+    // No mailbox route, ticket_id or sequential seat columns in swarm.db.
     for table in tables {
         let cols = match table.as_str() {
             "swarm_schema_migrations" => db.column_names("swarm_schema_migrations").await.unwrap(),
@@ -173,6 +175,11 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
             "swarm_flags" => db.column_names("swarm_flags").await.unwrap(),
             "swarm_ingest_queue" => db.column_names("swarm_ingest_queue").await.unwrap(),
             "swarm_staged_torrents" => db.column_names("swarm_staged_torrents").await.unwrap(),
+            "swarm_broker_profile" => db.column_names("swarm_broker_profile").await.unwrap(),
+            "swarm_broker_seed_reservations" => db
+                .column_names("swarm_broker_seed_reservations")
+                .await
+                .unwrap(),
             "swarm_replay_guards" => db.column_names("swarm_replay_guards").await.unwrap(),
             "swarm_capmail_peers" => db.column_names("swarm_capmail_peers").await.unwrap(),
             "swarm_capmail_state" => db.column_names("swarm_capmail_state").await.unwrap(),
@@ -182,8 +189,11 @@ async fn swarm_db_schema_pragmas_and_privacy_columns() {
         for col in cols {
             let low = col.to_ascii_lowercase();
             assert!(
-                !low.contains("ticket_id") && !low.contains("seat_num") && !low.contains("seat_no"),
-                "forbidden billing/seat column '{col}' found in table '{table}'"
+                low != "capmail_address"
+                    && !low.contains("ticket_id")
+                    && !low.contains("seat_num")
+                    && !low.contains("seat_no"),
+                "forbidden private column '{col}' found in table '{table}'"
             );
         }
     }
@@ -382,6 +392,148 @@ async fn multi_leg_ledger_enforces_conservation_idempotency_and_non_negative_use
 }
 
 #[tokio::test]
+async fn capmail_v8_removes_routes_and_preserves_peer_trust_and_replay_guards() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("swarm.db");
+    let v7 = SwarmDb::open_with_migration(&path, 7, crate::db::migrate_swarm_db).unwrap();
+    v7.call_conn(|c| {
+        c.execute_batch(
+            "INSERT INTO swarm_capmail_peers VALUES
+                ('peer','peer@mail.example.test','key','seed.internal:7','beacon','ping',42,'seen');
+             INSERT INTO swarm_member_keys VALUES ('peer','key','signed certificate bytes','updated');
+             UPDATE swarm_capmail_state SET server_url='https://mail.example.test',
+                server_domain='mail.example.test',server_pubkey_b64='server-key',
+                last_poll_at='poll',last_beacon_at='broadcast',last_error='from peer@mail.example.test';
+             INSERT INTO swarm_replay_guards VALUES
+                ('capmail_rx','peer:valid','expires'),
+                ('capmail_rx','peer:peer@mail.example.test','expires'),
+                ('capmail_rx','other:peer@mail.example.test','later'),
+                ('capmail_uid','inbox:12','expires'),
+                ('capmail_pong_pending','pending','expires'),
+                ('capmail_ping_out','outgoing','expires'),
+                ('other','literal@key','expires');
+             INSERT INTO swarm_broker_profile VALUES (1);
+             INSERT INTO swarm_staged_torrents
+                (info_hash_v1,info_hash_v2,total_bytes,added_at,state,broker_seed)
+                VALUES (hex(zeroblob(20)),hex(zeroblob(32)),10,unixepoch(),'seeding','owner');",
+        ).unwrap();
+        Ok(())
+    }).await.unwrap();
+    drop(v7);
+
+    let db = SwarmDb::open(&path).unwrap();
+    assert_eq!(db.pragma_snapshot().await.unwrap().user_version, 8);
+    assert_eq!(
+        db.column_names("swarm_capmail_peers").await.unwrap(),
+        [
+            "member_id",
+            "node_pubkey_b64",
+            "p2p_addr",
+            "last_beacon_at",
+            "last_ping_sent_at",
+            "last_pong_rtt_ms",
+            "last_seen_at"
+        ]
+    );
+    db.call_conn(|c| {
+        for sql in [
+            "SELECT count(*) FROM swarm_schema_migrations WHERE version=8",
+            "SELECT count(*) FROM swarm_capmail_peers WHERE member_id='peer' AND node_pubkey_b64='key'
+                AND p2p_addr='seed.internal:7' AND last_beacon_at='beacon'
+                AND last_ping_sent_at='ping' AND last_pong_rtt_ms=42 AND last_seen_at='seen'",
+            "SELECT count(*) FROM swarm_member_keys WHERE member_id='peer' AND node_pubkey_b64='key'
+                AND cert_json='signed certificate bytes' AND updated_at='updated'",
+            "SELECT count(*) FROM swarm_capmail_state WHERE server_url='https://mail.example.test'
+                AND server_domain='mail.example.test' AND server_pubkey_b64='server-key'
+                AND last_poll_at='poll' AND last_beacon_at='broadcast'
+                AND last_error='CAPMail operation failed (details redacted)'",
+            "SELECT count(*) FROM swarm_broker_seed_reservations
+                WHERE info_hash_v1=hex(zeroblob(20)) AND info_hash_v2=hex(zeroblob(32))
+                AND broker_seed='owner'",
+            "SELECT count(*) FROM swarm_replay_guards WHERE scope='capmail_rx'
+                AND nonce_id LIKE 'redacted-v1/%' AND expires_at='expires'",
+            "SELECT count(*) FROM swarm_replay_guards WHERE scope='capmail_rx'
+                AND nonce_id LIKE 'redacted-v1/%' AND expires_at='later'",
+        ] {
+            assert_eq!(c.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(), 1, "{sql}");
+        }
+        assert!(c.execute("UPDATE swarm_staged_torrents SET broker_seed=NULL", []).is_err());
+        Ok(())
+    }).await.unwrap();
+    assert!(db
+        .record_replay_guard(
+            "capmail_rx".into(),
+            "peer:replayed@mail.example.test".into(),
+            "expires".into()
+        )
+        .await
+        .is_err());
+    drop(db);
+
+    let backup = tmp.path().join("swarm.db.pre-v8.bak");
+    #[cfg(unix)]
+    for file in [&path, &backup] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let previous =
+        rusqlite::Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        previous
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        previous
+            .query_row("SELECT capmail_address FROM swarm_capmail_peers", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "peer@mail.example.test"
+    );
+    drop(previous);
+    assert!(SwarmDb::open_with_migration(&path, 7, crate::db::migrate_swarm_db).is_err());
+    let reopened = SwarmDb::open(&path).unwrap();
+    assert_eq!(reopened.integrity_check().await.unwrap(), "ok");
+    for (scope, key) in [
+        ("capmail_rx", "peer:valid"),
+        ("capmail_uid", "inbox:12"),
+        ("capmail_pong_pending", "pending"),
+        ("capmail_ping_out", "outgoing"),
+        ("other", "literal@key"),
+    ] {
+        assert!(!reopened
+            .record_replay_guard(scope.into(), key.into(), "later".into())
+            .await
+            .unwrap());
+    }
+    drop(reopened);
+    assert_no_shm_files(tmp.path());
+}
+
+#[test]
+fn capmail_v8_withholds_address_bearing_endpoints_without_resetting_trust() {
+    for marker in ["@", "%40"] {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate_swarm_db(&c, 0, 7).unwrap();
+        let url = format!("https://mail.example.test/user{marker}mail.example.test");
+        c.execute(
+            "UPDATE swarm_capmail_state SET server_url=?1, server_domain='mail.example.test',
+                    server_pubkey_b64='pin'",
+            [url],
+        )
+        .unwrap();
+        crate::db::migrate_swarm_db(&c, 7, 8).unwrap();
+        let withheld: String = c.query_row("SELECT server_url FROM swarm_capmail_state
+            WHERE server_domain='mail.example.test' AND server_pubkey_b64='pin' AND last_error IS NULL",
+            [], |r| r.get(0)).unwrap();
+        assert!(reqwest::Url::parse(&withheld).is_err());
+        assert!(!withheld.contains("user"));
+    }
+}
+
+#[tokio::test]
 async fn premigration_backup_snapshot_created_on_upgrade() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("swarm.db");
@@ -526,7 +678,18 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
         .unwrap();
     assert_eq!(bak_v4_ver, 3);
     drop(v4);
-    let db = SwarmDb::open(&db_path).unwrap();
+    // Keep an independent v4 input for the direct upgrade. This is a
+    // metadata-only fixture. Never back up seed or staging directories.
+    let direct = tmp.path().join("direct.db");
+    {
+        let source = rusqlite::Connection::open(&db_path).unwrap();
+        let mut dest = rusqlite::Connection::open(&direct).unwrap();
+        rusqlite::backup::Backup::new(&source, &mut dest)
+            .unwrap()
+            .run_to_completion(32, Duration::from_millis(5), None)
+            .unwrap();
+    }
+    let db = SwarmDb::open_with_migration(&db_path, 5, crate::db::migrate_swarm_db).unwrap();
     assert_eq!(db.pragma_snapshot().await.unwrap().user_version, 5);
     db.call_conn(|c| {
         let (token, bits): (String, Option<Vec<u8>>) = c
@@ -542,6 +705,57 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     })
     .await
     .unwrap();
+    drop(db);
+    for (path, previous) in [(&db_path, 5), (&direct, 4)] {
+        let db = SwarmDb::open(path).unwrap();
+        assert_eq!(
+            db.pragma_snapshot().await.unwrap().user_version,
+            SWARM_DB_SCHEMA_VERSION
+        );
+        assert_eq!(db.integrity_check().await.unwrap(), "ok");
+        db.call_conn(|c| {
+            let (generation, marker, binding): (String, Option<String>, Option<String>) = c
+                .query_row(
+                    "SELECT generation, submission_marker, broker_seed FROM swarm_staged_torrents",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(generation.len(), 32);
+            assert!(marker.is_none());
+            assert!(binding.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        let snapshot = path.with_file_name(format!(
+            "{}.pre-v{SWARM_DB_SCHEMA_VERSION}.bak",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        let before = rusqlite::Connection::open_with_flags(
+            snapshot,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            before
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            previous
+        );
+        assert_eq!(
+            before
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        drop(before);
+        let reopened = SwarmDb::open(path).unwrap();
+        assert_eq!(reopened.integrity_check().await.unwrap(), "ok");
+        drop(reopened);
+        assert!(SwarmDb::open_with_migration(path, 5, crate::db::migrate_swarm_db).is_err());
+    }
     assert!(tmp.path().join("swarm.db.pre-v5.bak").exists());
 
     let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
@@ -868,6 +1082,11 @@ async fn backend_enforces_four_btn_ptp_isolation_walls() {
     fs::write(&real_file, b"payload").unwrap();
     assert!(open_seed_nofollow(&seeds_dir, Path::new("ok.bin")).is_ok());
     assert!(open_seed_nofollow(&seeds_dir, Path::new("../swarm.db")).is_err());
+    let nested = seeds_dir.join("enrolled");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("item"), b"managed").unwrap();
+    fs::write(nested.join(".monarr-storage-pool"), b"").unwrap();
+    assert!(open_seed_nofollow(&seeds_dir, Path::new("enrolled/item")).is_err());
     #[cfg(unix)]
     {
         let link = seeds_dir.join("evil-link");
@@ -1158,6 +1377,311 @@ async fn fix006_fix007_fix008_error_state_expired_lease_and_inspect_details() {
     assert_eq!(standing["lease_ttl_secs"], 0);
     assert_eq!(standing["lease_standing"], "EXPIRED");
     assert_eq!(standing["standing_label"], "No active lease");
+}
+
+#[tokio::test]
+async fn broker_profile_rejects_enrollment_without_changing_legacy_jobs() {
+    let tmp = TempDir::new().unwrap();
+    let db = SwarmDb::open(&tmp.path().join("swarm.db")).unwrap();
+    db.call_conn(|c| {
+        c.execute(
+            "INSERT INTO swarm_staged_torrents
+             (info_hash_v1,info_hash_v2,total_bytes,added_at,state,generation,verified_pieces,total_pieces)
+             VALUES(?1,?2,10,unixepoch(),'paused','existing',1,2)",
+            rusqlite::params!["1".repeat(40), "2".repeat(64)],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.reserve_broker_profile().await,
+        Err(monarr_core::MonarrError::Policy(_))
+    ));
+    db.call_conn(|c| {
+        assert!(c
+            .execute("INSERT INTO swarm_broker_profile VALUES(1)", [])
+            .is_err());
+        let unchanged: bool = c
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM swarm_broker_profile)
+                AND EXISTS(SELECT 1 FROM swarm_staged_torrents
+                           WHERE generation='existing' AND state='paused' AND broker_seed IS NULL
+                             AND verified_pieces=1 AND total_pieces=2)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+        c.execute(
+            "INSERT INTO swarm_staged_torrents(info_hash_v1,info_hash_v2,total_bytes,added_at,state)
+             VALUES(?1,?2,10,unixepoch(),'downloading')",
+            rusqlite::params!["3".repeat(40), "4".repeat(64)],
+        ).unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn broker_profile_blocks_unrelated_hashes_even_when_empty_and_after_restart() {
+    const INSERT: &str = "INSERT OR REPLACE INTO swarm_staged_torrents
+        (info_hash_v1,info_hash_v2,total_bytes,added_at,state,broker_seed)
+        VALUES(?1,?2,10,unixepoch(),?3,?4)";
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("swarm.db");
+    let db = SwarmDb::open(&path).unwrap();
+    db.reserve_broker_profile().await.unwrap();
+    db.reserve_broker_profile().await.unwrap();
+    db.call_conn(|c| {
+        // The first broker connection can fail before any approval is staged.
+        let legacy = || {
+            c.execute(
+                INSERT,
+                rusqlite::params!["1".repeat(40), "2".repeat(64), "paused", None::<String>],
+            )
+        };
+        assert!(legacy().is_err());
+        c.execute(
+            INSERT,
+            rusqlite::params!["3".repeat(40), "4".repeat(64), "paused", "approval"],
+        )
+        .unwrap();
+        assert!(legacy().is_err());
+        assert_eq!(
+            c.execute("DELETE FROM swarm_staged_torrents", []).unwrap(),
+            1
+        );
+        assert!(c.execute("DELETE FROM swarm_broker_profile", []).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    drop(db);
+    let reopened = SwarmDb::open(&path).unwrap();
+    reopened
+        .call_conn(|c| {
+            assert!(c
+                .execute(
+                    INSERT,
+                    rusqlite::params![
+                        "5".repeat(40),
+                        "6".repeat(64),
+                        "downloading",
+                        None::<String>
+                    ],
+                )
+                .is_err());
+            c.execute(
+                INSERT,
+                rusqlite::params!["7".repeat(40), "8".repeat(64), "paused", "another"],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    reopened.reserve_broker_profile().await.unwrap();
+}
+
+#[tokio::test]
+async fn broker_seed_schema_guards_legacy_upgrade_and_binding_identity() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("swarm.db");
+    let v6 = SwarmDb::open_with_migration(&path, 6, crate::db::migrate_swarm_db).unwrap();
+    v6.call_conn(|c| {
+        c.execute(
+            "INSERT INTO swarm_staged_torrents
+             (info_hash_v1,info_hash_v2,total_bytes,added_at,state,submission_marker)
+             VALUES(?1,?2,10,unixepoch(),'downloading','receipt')",
+            rusqlite::params!["1".repeat(40), "2".repeat(64)],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    drop(v6);
+    let db = SwarmDb::open(&path).unwrap();
+    db.call_conn(|c| {
+        assert_eq!(
+            c.execute(
+                "UPDATE swarm_staged_torrents SET state='seeding'
+                 WHERE state='downloading' AND broker_seed IS NULL AND submission_marker='receipt'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        let insert = "INSERT OR REPLACE INTO swarm_staged_torrents
+            (info_hash_v1,info_hash_v2,total_bytes,added_at,state,broker_seed)
+            VALUES(?1,?2,10,unixepoch(),?3,?4)";
+        let key = "3".repeat(40);
+        let v2 = "4".repeat(64);
+        assert!(c
+            .execute(insert, rusqlite::params![key, v2, "downloading", ""])
+            .is_err());
+        c.execute(insert, rusqlite::params![key, v2, "paused", ""])
+            .unwrap();
+        for sql in [
+            "UPDATE swarm_staged_torrents SET state='downloading' WHERE broker_seed IS NOT NULL",
+            "UPDATE swarm_staged_torrents SET broker_seed=NULL WHERE broker_seed IS NOT NULL",
+            "UPDATE swarm_staged_torrents SET broker_seed='new' WHERE broker_seed IS NULL",
+            "UPDATE swarm_staged_torrents SET broker_seed='new' WHERE broker_seed IS NOT NULL",
+        ] {
+            assert!(c.execute(sql, []).is_err(), "{sql}");
+        }
+        for (hash, hash_v2) in [(key, "5".repeat(64)), ("6".repeat(40), v2)] {
+            assert!(c
+                .execute(
+                    insert,
+                    rusqlite::params![hash, hash_v2, "paused", None::<String>]
+                )
+                .is_err());
+        }
+        assert_eq!(
+            c.execute(
+                "UPDATE swarm_staged_torrents SET state='verifying' WHERE broker_seed=''",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        c.execute("DELETE FROM swarm_staged_torrents WHERE broker_seed=''", [])
+            .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    drop(db);
+    let reopened = SwarmDb::open(&path).unwrap();
+    reopened
+        .call_conn(|c| {
+            let key = "3".repeat(40);
+            let v2 = "4".repeat(64);
+            let insert = "INSERT INTO swarm_staged_torrents
+            (info_hash_v1,info_hash_v2,total_bytes,added_at,state,broker_seed)
+            VALUES(?1,?2,10,unixepoch(),'paused',?3)";
+            for binding in [None, Some(""), Some("different")] {
+                assert!(c
+                    .execute(insert, rusqlite::params![key, "5".repeat(64), binding])
+                    .is_err());
+                assert!(c
+                    .execute(insert, rusqlite::params!["6".repeat(40), v2, binding])
+                    .is_err());
+            }
+            assert!(c
+                .execute(insert, rusqlite::params![key, v2, None::<String>])
+                .is_err());
+            assert!(c
+                .execute(insert, rusqlite::params![key, v2, "different"])
+                .is_err());
+            assert!(c
+                .execute("DELETE FROM swarm_broker_seed_reservations", [])
+                .is_err());
+            assert!(c
+                .execute(
+                    "UPDATE swarm_broker_seed_reservations SET broker_seed='new'",
+                    []
+                )
+                .is_err());
+            assert!(c
+                .execute(
+                    "INSERT OR REPLACE INTO swarm_broker_seed_reservations VALUES(?1,?2,'new')",
+                    rusqlite::params![key, v2],
+                )
+                .is_err());
+            assert_eq!(
+                c.execute(insert, rusqlite::params![key, v2, ""]).unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn broker_seed_restart_requires_recheck_and_blocks_legacy_repair() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = SwarmConfig {
+        enabled: true,
+        data_dir: tmp.path().join("data"),
+        ..Default::default()
+    };
+    let open = || SwarmModule::new(cfg.clone(), EventBus::new(16));
+    let (torrent, meta, v2) = crate::catalog::build_test_swarm_torrent(
+        "read-only.mkv",
+        b"0123456789",
+        "MONARR-SWARM:node01",
+        1,
+    );
+    let hash = meta.info_hash_v1_hex;
+    {
+        let module = open();
+        let backend = module.ensure_opened().await.unwrap();
+        let key = hash.clone();
+        backend.swarm_db().call_conn(move |c| {
+            c.execute(
+                "INSERT INTO swarm_staged_torrents
+                 (info_hash_v1,info_hash_v2,total_bytes,added_at,state,generation,total_pieces,verified_pieces,verified_map,broker_seed)
+                 VALUES(?1,?2,10,unixepoch(),'seeding','legacy',1,1,X'80',NULL),
+                       (?3,?4,10,unixepoch(),'seeding','prior',1,1,X'80','malformed')",
+                rusqlite::params!["1".repeat(40), "2".repeat(64), key, v2],
+            ).unwrap();
+            c.execute("INSERT INTO swarm_file_repairs VALUES('stale','old',?1,'interrupted',unixepoch())", [key]).unwrap();
+            Ok(())
+        }).await.unwrap();
+    }
+    let module = open();
+    let backend = module.ensure_opened().await.unwrap();
+    let generation = backend.swarm_db().call_conn(|c| {
+        let generation: String = c.query_row(
+            "SELECT generation FROM swarm_staged_torrents WHERE state='paused' AND broker_seed='malformed'
+             AND verified_pieces=0 AND verified_map IS NULL", [], |r| r.get(0)
+        ).unwrap();
+        assert_ne!(generation, "prior");
+        assert_eq!(c.execute(
+            "DELETE FROM swarm_staged_torrents WHERE generation='legacy' AND state='seeding' AND verified_pieces=1",
+            [],
+        ).unwrap(), 1);
+        // Even a full cached map and a previous receipt cannot authorize a rebuild.
+        c.execute("UPDATE swarm_staged_torrents SET verified_pieces=1,verified_map=X'80' WHERE broker_seed IS NOT NULL", []).unwrap();
+        Ok(generation)
+    }).await.unwrap();
+    let repairs = backend.file_repairs().await.unwrap();
+    assert_eq!(repairs["repairs"], serde_json::json!([]));
+    assert!(backend.rebuild_files(&hash, "old", false).await.is_err());
+    assert!(backend
+        .rebuild_files(&hash, &generation, true)
+        .await
+        .is_err());
+    let path = backend
+        .paths()
+        .torrents_dir()
+        .join(format!("{hash}.torrent"));
+    let mut request =
+        AddTransferRequest::from_source(TransferSource::TorrentBytes(torrent.clone()));
+    request.paused = true;
+    assert!(backend.add_transfer(request.clone()).await.is_err());
+    assert!(!path.exists());
+    fs::write(&path, torrent).unwrap();
+    let seed = backend.get_transfer(&hash).await.unwrap().unwrap();
+    assert_eq!(seed.has_metadata, Some(true));
+    assert!(seed.save_path.as_os_str().is_empty());
+    assert!(backend.removal_inventory(true).await.is_err());
+    for action in [TransferAction::Pause, TransferAction::Remove] {
+        backend
+            .control_transfer(&hash, action, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+    }
+    assert!(backend.get_transfer(&hash).await.unwrap().is_none());
+    assert!(backend.add_transfer(request).await.is_err());
+    assert!(backend.get_transfer(&hash).await.unwrap().is_none());
+    assert!(backend.rebuild_files(&hash, "old", false).await.is_err());
 }
 
 #[tokio::test]

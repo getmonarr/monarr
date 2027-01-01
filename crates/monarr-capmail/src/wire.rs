@@ -19,6 +19,37 @@ pub const HEADER_MUDDLE_UPGRADE_RECOMMENDED: &str = "x-muddle-upgrade-recommende
 
 const RECEIPT_FRESHNESS_WINDOW_SECS: u64 = 600;
 
+// These public wire values carry addresses, signed capabilities or untrusted
+// peer fields. Keep Serde intact while keeping diagnostic formatting opaque.
+macro_rules! private_debug {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            impl std::fmt::Debug for $name {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(concat!(stringify!($name), "([REDACTED])"))
+                }
+            }
+        )+
+    };
+}
+pub(crate) use private_debug;
+
+private_debug!(
+    VersionCheck,
+    VersionCompatibility,
+    VersionMismatchResponse,
+    DiscoveryDocument,
+    CapabilityClaims,
+    SignedCapabilityToken,
+    CapMailErrorResponse,
+    SemanticCard,
+    DeliveryRequest,
+    FrontPorchKnockProof,
+    DeliveryReceipt,
+    VouchAttestation,
+    PairingBundle,
+);
+
 /// Federation version enforcement mode for CAPMail peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CapMailVersionPolicy {
@@ -62,7 +93,7 @@ pub fn parse_muddle_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum VersionCheck {
     Match,
     PeerBehind { local: String, peer: String },
@@ -70,7 +101,7 @@ pub enum VersionCheck {
 }
 
 /// Three-state protocol compatibility verdict separating wire compatibility from advisory lag.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum VersionCompatibility {
     /// Exact same Muddle version and compatible protocol epoch.
     Exact,
@@ -216,7 +247,8 @@ pub fn evaluate_version_compatibility(
                     peer: peer_str,
                     local_is_behind: true,
                     reason: format!(
-                        "this box is below peer minimum supported Muddle v{peer_floor_raw}"
+                        "this box is below peer minimum supported Muddle v{}.{}.{}",
+                        peer_floor_sem.0, peer_floor_sem.1, peer_floor_sem.2
                     ),
                 };
             }
@@ -239,7 +271,7 @@ pub fn evaluate_version_compatibility(
 }
 
 /// Structured HTTP `426 Upgrade Required` response returned when CAPMail peers are incompatible.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VersionMismatchResponse {
     pub error: String,
     pub message: String,
@@ -361,7 +393,7 @@ pub fn verify_key_rotation_statement(
     Ok(new_pk)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveryDocument {
     pub protocol: String,
     pub version: String,
@@ -393,7 +425,7 @@ pub struct A2aAgentCard {
 }
 
 /// Muddle Box mailbox delivery capability claims (wire-compatible with `muddle_capmail::CapabilityClaims`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityClaims {
     pub token_id: String,
     pub issuer: String,
@@ -420,7 +452,7 @@ pub struct Attenuation {
 }
 
 /// Muddle Box signed mailbox delivery capability token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedCapabilityToken {
     pub claims: CapabilityClaims,
     pub signature_b64: String,
@@ -429,7 +461,7 @@ pub struct SignedCapabilityToken {
 }
 
 /// Structured machine-readable CAPMail error payload returned on `403` capability rejections.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CapMailErrorResponse {
     pub error: String,
     pub message: String,
@@ -449,7 +481,7 @@ pub fn mint_mail_capability(
 }
 
 /// Typed CAPMail semantic card envelope matching `muddle-capmail` tag/field layout byte-for-byte.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SemanticCard {
     MlsCiphertext {
@@ -559,7 +591,7 @@ impl SemanticCard {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DeliveryRequest {
     pub recipient: String,
     pub sender: String,
@@ -571,14 +603,14 @@ pub struct DeliveryRequest {
     pub sender_muddle_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FrontPorchKnockProof {
     pub reason: String,
     pub nonce: u64,
     pub vouch_by: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeliveryReceipt {
     pub status: String,
     pub disposition: String,
@@ -704,10 +736,7 @@ pub fn verify_receipt(
     expected_payload_blake3: &str,
 ) -> Result<()> {
     if receipt.status != "ok" {
-        return Err(anyhow!(
-            "delivery receipt status '{}' is not ok",
-            receipt.status
-        ));
+        return Err(anyhow!("delivery receipt status must be ok"));
     }
     if receipt.payload_blake3 != expected_payload_blake3 {
         return Err(anyhow!("delivery receipt payload_blake3 mismatch"));
@@ -743,22 +772,13 @@ pub fn verify_receipt_for(
     expected_payload_blake3: &str,
 ) -> Result<()> {
     if !receipt.domain.eq_ignore_ascii_case(expected_domain) {
-        return Err(anyhow!(
-            "delivery receipt domain '{}' does not match expected '{expected_domain}'",
-            receipt.domain
-        ));
+        return Err(anyhow!("delivery receipt domain mismatch"));
     }
     if !receipt.recipient.eq_ignore_ascii_case(expected_recipient) {
-        return Err(anyhow!(
-            "delivery receipt recipient '{}' does not match expected '{expected_recipient}'",
-            receipt.recipient
-        ));
+        return Err(anyhow!("delivery receipt recipient mismatch"));
     }
     if receipt.disposition != expected_disposition {
-        return Err(anyhow!(
-            "delivery receipt disposition '{}' does not match expected '{expected_disposition}'",
-            receipt.disposition
-        ));
+        return Err(anyhow!("delivery receipt disposition mismatch"));
     }
     verify_receipt(verifying_pubkey, receipt, expected_payload_blake3)
 }
@@ -814,7 +834,7 @@ pub fn sign_approval_decision(
 ) -> Result<SemanticCard> {
     if !is_valid_approval_decision_str(decision) {
         return Err(anyhow!(
-            "invalid approval decision '{decision}': expected approve, deny, or deny_and_revoke"
+            "expected approval decision approve, deny, or deny_and_revoke"
         ));
     }
     if approval_id.trim().is_empty()
@@ -897,7 +917,7 @@ pub fn verify_approval_decision(
     }
     if !is_valid_approval_decision_str(decision) {
         return Err(anyhow!(
-            "invalid approval decision '{decision}': expected approve, deny, or deny_and_revoke"
+            "expected approval decision approve, deny, or deny_and_revoke"
         ));
     }
     if require_webauthn && !*webauthn_verified {
@@ -1019,7 +1039,7 @@ pub fn is_supported_epoch(epoch: u32) -> bool {
 }
 
 /// Cryptographically signed vouch attestation for Front Porch introductions (`capmail.vouch.v1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VouchAttestation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1123,7 +1143,7 @@ pub fn verify_vouch_for(
 
 /// Signed pairing pin bundle (`capmail.pairing.pin.v1`) pinning a CAPMail peer identity key
 /// and scoped VIP capability token.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PairingBundle {
     pub version: String,
@@ -1216,8 +1236,7 @@ pub fn create_pairing_bundle(
 pub fn verify_pairing_bundle(bundle: &PairingBundle) -> Result<[u8; 32]> {
     if bundle.version != "pin-v1" {
         return Err(anyhow!(
-            "unsupported pairing bundle version '{}'",
-            bundle.version
+            "unsupported pairing bundle version, expected pin-v1"
         ));
     }
     let exp = DateTime::parse_from_rfc3339(&bundle.expires_at)

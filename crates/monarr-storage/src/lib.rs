@@ -1,4 +1,5 @@
 pub mod artwork;
+pub mod payload;
 pub mod poster_sheet;
 mod publication;
 mod superseded;
@@ -106,6 +107,8 @@ impl TempFileGuard {
 
     fn publish_replacing(mut self, dest: &Path) -> Result<()> {
         let path = self.path.as_deref().expect("armed staging guard");
+        payload::guard_legacy_path(path)?;
+        payload::guard_legacy_path(dest)?;
         fs::rename(path, dest)?;
         // Another import may have published the same inode. POSIX rename then
         // succeeds without consuming the staging link. Check its identity before
@@ -125,6 +128,9 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let (Some(p), Some(expected)) = (self.path.take(), self.identity) {
+            if payload::guard_legacy_path(&p).is_err() {
+                return;
+            }
             if fs::symlink_metadata(&p).is_ok_and(|m| {
                 let id = StorageEngine::identity_from_metadata(&m);
                 expected == (id.dev, id.ino)
@@ -156,6 +162,31 @@ struct UsenetRecoveryJob {
     removed: i64,
     has_checkpoint: bool,
     has_manifest: bool,
+}
+
+/// A legacy import with transfer provenance may only stage a hardlink unless
+/// the source is a verified Usenet output. A missing or ambiguous
+/// torrent backend must never authorize a copy fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportOrigin {
+    Ordinary,
+    Torrent,
+    VerifiedUsenet,
+}
+
+impl ImportOrigin {
+    pub fn staging_mode(self, mode: ImportMode) -> Result<ImportMode> {
+        match (self, mode) {
+            (
+                Self::Torrent,
+                ImportMode::Hardlink | ImportMode::HardlinkOrCopy | ImportMode::Move,
+            ) => Ok(ImportMode::Hardlink),
+            (Self::Torrent, _) => Err(MonarrError::Policy(
+                "torrent import requires a same-filesystem hardlink".into(),
+            )),
+            _ => Ok(mode),
+        }
+    }
 }
 
 fn should_skip_component_name(os_name: &OsStr) -> bool {
@@ -515,7 +546,19 @@ impl StorageEngine {
     /// symlinks, symlinked ancestors, or hardlink aliases) overlaps a lexical
     /// or database-restricted catalog path/inode.
     pub async fn ensure_public_paths(&self, paths: &[&Path]) -> Result<()> {
-        if paths.is_empty() {
+        self.ensure_public_mapping(paths, None).await
+    }
+
+    /// Include the existing source inode when a proposed alias is still absent.
+    pub async fn ensure_public_mapping(
+        &self,
+        paths: &[&Path],
+        source: Option<(u64, u64)>,
+    ) -> Result<()> {
+        if source.is_some_and(|(_, ino)| ino == 0) {
+            return Err(restricted_path_error());
+        }
+        if paths.is_empty() && source.is_none() {
             return Ok(());
         }
         for path in paths {
@@ -526,7 +569,11 @@ impl StorageEngine {
         let restricted_paths = self.db.restricted_catalog_paths().await?;
         let paths_owned: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
         tokio::task::spawn_blocking(move || {
-            validate_paths_against_restricted_gates(&paths_owned, restricted_paths)
+            let gates = validate_paths_against_restricted_gates(&paths_owned, restricted_paths)?;
+            if source.is_some_and(|id| gates.inodes.contains(&id)) {
+                return Err(restricted_path_error());
+            }
+            Ok(gates)
         })
         .await
         .map_err(|e| MonarrError::Storage(format!("public path preflight failed: {e}")))?
@@ -652,6 +699,8 @@ impl StorageEngine {
         parent: Option<(u64, u64)>,
         action: Option<RecycleLocation>,
     ) -> Result<RecycleLocation> {
+        payload::guard_legacy_path(source)?;
+        payload::guard_legacy_path(destination)?;
         use rustix::fs::{
             fstat, fsync, mkdirat, openat, renameat_with, statat, AtFlags, FileType, Mode, OFlags,
             RawMode, RenameFlags, CWD,
@@ -1095,6 +1144,7 @@ impl StorageEngine {
     /// platform lacks a dirfd-based `unlinkat(..., REMOVEDIR)` primitive.
     #[cfg(unix)]
     pub fn remove_empty_directory_under_root(root: &Path, folder: &Path) -> Result<bool> {
+        payload::guard_legacy_path(folder)?;
         use rustix::fs::{unlinkat, AtFlags, FileType};
         use rustix::io::Errno;
 
@@ -1609,6 +1659,8 @@ impl StorageEngine {
         tmp_dest: &Path,
         nofollow_src: bool,
     ) -> Result<(TempFileGuard, Option<String>)> {
+        payload::guard_legacy_path(src)?;
+        payload::guard_legacy_path(tmp_dest)?;
         let mut src_file = Self::open_source_for_read(src, nofollow_src)?;
         #[cfg(target_os = "linux")]
         let _ = rustix::fs::fadvise(&src_file, 0, None, rustix::fs::Advice::DontNeed);
@@ -1708,6 +1760,9 @@ impl StorageEngine {
         tmp_dest: &Path,
         nofollow_src: bool,
     ) -> Result<(TempFileGuard, Option<String>)> {
+        payload::guard_legacy_path(src)?;
+        payload::guard_legacy_path(dst)?;
+        payload::guard_legacy_path(tmp_dest)?;
         let src_file = Self::open_source_for_read(src, nofollow_src)?;
         match reflink_copy::reflink_file_to_path(&src_file, tmp_dest) {
             Ok(()) => {
@@ -1781,6 +1836,8 @@ impl StorageEngine {
     /// An existence check followed by rename would let a concurrent writer lose
     /// its file. Publish the staged sibling only if the destination is still free.
     fn publish_exclusive(tmp: &Path, dest: &Path) -> Result<()> {
+        payload::guard_legacy_path(tmp)?;
+        payload::guard_legacy_path(dest)?;
         #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
         {
             use rustix::fs::{renameat_with, RenameFlags, CWD};
@@ -1802,6 +1859,8 @@ impl StorageEngine {
     /// Move a private staged output without replacing a competing writer.
     /// If the mounts differ, create and sync a sibling before publishing it.
     pub fn move_staged_exclusive(src: &Path, dest: &Path) -> Result<()> {
+        payload::guard_legacy_path(src)?;
+        payload::guard_legacy_path(dest)?;
         let source = fs::symlink_metadata(src)?;
         if !source.is_file() {
             return Err(MonarrError::Storage(
@@ -1994,6 +2053,83 @@ impl StorageEngine {
             .await
     }
 
+    /// Resolve transfer provenance before creating a staging name. Check
+    /// indexed aliases as well, so a manual import of a known seed cannot
+    /// bypass the torrent policy by omitting the hash.
+    pub async fn import_origin(&self, source: &Path, hash: Option<&str>) -> Result<ImportOrigin> {
+        // The media manager can also hold a validated external Usenet handoff.
+        // Direct legacy storage recovery remains restricted to native jobs.
+        self.classify_import(source, hash, true).await
+    }
+
+    /// Query the identity that will actually be staged. An ordinary video's
+    /// subtitle may be an alias of a file belonging to a different transfer.
+    pub async fn is_transfer_inode(&self, dev: u64, ino: u64) -> Result<bool> {
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM inode_index WHERE dev=?1 AND ino=?2 AND source_transfer_hash IS NOT NULL)
+                     OR EXISTS(SELECT 1 FROM transfer_file_bindings WHERE dev=?1 AND ino=?2)",
+                    [dev as i64, ino as i64], |row| row.get::<_, bool>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+    }
+
+    async fn classify_import(
+        &self,
+        source: &Path,
+        hash: Option<&str>,
+        allow_external_usenet: bool,
+    ) -> Result<ImportOrigin> {
+        payload::guard_legacy_path(source)?;
+        let Some(hash) = hash else {
+            #[cfg(unix)]
+            {
+                let metadata = match tokio::fs::metadata(source).await {
+                    Ok(metadata) => metadata,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ImportOrigin::Ordinary),
+                    Err(e) => return Err(e.into()),
+                };
+                if self
+                    .is_transfer_inode(metadata.dev(), metadata.ino())
+                    .await?
+                {
+                    return Ok(ImportOrigin::Torrent);
+                }
+            }
+            return Ok(ImportOrigin::Ordinary);
+        };
+        let Some(job) = self.usenet_recovery_job(hash).await? else {
+            return Ok(ImportOrigin::Torrent);
+        };
+        let generation = job
+            .generation
+            .as_deref()
+            .and_then(|g| DateTime::parse_from_rfc3339(g).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        if (!allow_external_usenet && job.instance_id != "usenet")
+            || job.instance_id.trim().is_empty()
+            || job.removed != 0
+            || !job.has_checkpoint
+            || !job.has_manifest
+            || generation.is_none()
+            || !matches!(self.db.usenet_import(hash).await?,
+                monarr_db::UsenetImport::Ready(info)
+                    if info.backend == monarr_core::TransferBackendKind::Usenet
+                        && info.instance_id == job.instance_id
+                        && info.info_hash.eq_ignore_ascii_case(hash)
+                        && Some(info.added_at) == generation
+                        && info.files.iter().any(|file| file.path == source)
+            )
+        {
+            return Err(MonarrError::Policy(
+                "unverified Usenet recovery source".into(),
+            ));
+        }
+        Ok(ImportOrigin::VerifiedUsenet)
+    }
+
     async fn import_file_inner(
         &self,
         source: &Path,
@@ -2003,6 +2139,8 @@ impl StorageEngine {
         policy: Option<ImportRootPolicy<'_>>,
         catalog: bool,
     ) -> Result<ImportOutcome> {
+        payload::guard_legacy_path(source)?;
+        payload::guard_legacy_path(dest)?;
         self.ensure_public_paths(&[source, dest]).await?;
 
         let root_policy = policy.map(|p| {
@@ -2014,53 +2152,14 @@ impl StorageEngine {
         });
         let src_owned = source.to_path_buf();
         let dst_owned = dest.to_path_buf();
-        let has_transfer_hash = source_transfer_hash.is_some();
-        let usenet_job = match source_transfer_hash.as_deref() {
-            Some(hash) => self.usenet_recovery_job(hash).await?,
-            None => None,
-        };
-        if let Some(ref job) = usenet_job {
-            if job.instance_id != "usenet" {
-                return Err(MonarrError::Policy(
-                    "unverified Usenet recovery source".into(),
-                ));
-            }
-        }
-        let usenet = usenet_job.is_some();
+        let origin = self
+            .classify_import(source, source_transfer_hash.as_deref(), false)
+            .await?;
+        let mode = origin.staging_mode(mode)?;
+        let usenet = origin == ImportOrigin::VerifiedUsenet;
         let recover = usenet && tokio::fs::try_exists(dest).await?;
         if recover {
             let hash = source_transfer_hash.as_deref().expect("Usenet transfer ID");
-            let job = usenet_job.as_ref().expect("native Usenet job");
-            let expected_added_at = job
-                .generation
-                .as_deref()
-                .filter(|g| !g.is_empty())
-                .and_then(|g| DateTime::parse_from_rfc3339(g).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-            if job.removed != 0
-                || !job.has_checkpoint
-                || !job.has_manifest
-                || expected_added_at.is_none()
-            {
-                return Err(MonarrError::Policy(
-                    "unverified Usenet recovery source".into(),
-                ));
-            }
-            let expected_added_at = expected_added_at.expect("verified Usenet generation");
-            let manifest = self.db.usenet_import(hash).await?;
-            if !matches!(
-                manifest,
-                monarr_db::UsenetImport::Ready(info)
-                    if info.backend == monarr_core::TransferBackendKind::Usenet
-                        && info.instance_id == "usenet"
-                        && info.info_hash.eq_ignore_ascii_case(hash)
-                        && info.added_at == expected_added_at
-                        && info.files.iter().any(|file| file.path == source)
-            ) {
-                return Err(MonarrError::Policy(
-                    "unverified Usenet recovery source".into(),
-                ));
-            }
             let hash = hash.to_ascii_lowercase();
             let source = source.to_string_lossy().into_owned();
             let dest = dest.to_string_lossy().into_owned();
@@ -2091,6 +2190,9 @@ impl StorageEngine {
 
         let (hardlinked, copied, moved, identity, fp, src_identity_opt) =
             tokio::task::spawn_blocking(move || -> Result<_> {
+                // Enrollment may have happened while the database checks ran.
+                payload::guard_legacy_path(&src_owned)?;
+                payload::guard_legacy_path(&dst_owned)?;
                 let (strict_roots, sync_parent, validated_dest) =
                     if let Some((src_roots, dst_roots, sync_dir)) = root_policy {
                         let _ = Self::validate_path_under_roots(&src_owned, &src_roots, "source")?;
@@ -2143,11 +2245,11 @@ impl StorageEngine {
 
                 let tmp_dest = Self::make_unique_tmp_dest(parent, &dst_owned)?;
 
-                let effective_mode = if mode == ImportMode::Move && has_transfer_hash {
+                let effective_mode = if mode == ImportMode::Move && usenet {
                     warn!(
                         source = %src_owned.display(),
                         dest = %dst_owned.display(),
-                        "refusing ImportMode::Move for active transfer source (BTN/private H&R protection); falling back to HardlinkOrCopy"
+                        "preserving native Usenet transfer source during import"
                     );
                     ImportMode::HardlinkOrCopy
                 } else {
@@ -2163,7 +2265,7 @@ impl StorageEngine {
 
                 let mut staged = None;
                 let mut publish = |mut guard: TempFileGuard| -> Result<()> {
-                    if catalog || usenet {
+                    if catalog || origin != ImportOrigin::Ordinary {
                         // A racing path swap must never grant the new occupant
                         // a catalog receipt or make it eligible for rollback.
                         staged = Some(Self::inspect_file(&tmp_dest)?);
@@ -2432,6 +2534,7 @@ impl StorageEngine {
         expected: &FileIdentity,
         policy: DeletePolicy,
     ) -> Result<DeleteOutcome> {
+        payload::guard_legacy_path(path)?;
         let path_owned = path.to_path_buf();
         let expected_identity = (expected.dev, expected.ino, expected.size_bytes);
         enum Verdict {
@@ -2441,6 +2544,7 @@ impl StorageEngine {
         }
 
         let verdict = tokio::task::spawn_blocking(move || -> Result<Verdict> {
+            payload::guard_legacy_path(&path_owned)?;
             match target {
                 #[cfg(unix)]
                 DeleteTarget::Unix { parent_dirfd, leaf } => {
@@ -2599,6 +2703,7 @@ impl StorageEngine {
         dry_run: bool,
         expected: Option<(u64, u64, u64)>,
     ) -> Result<DeleteOutcome> {
+        payload::guard_legacy_path(path)?;
         self.ensure_public_paths(&[path]).await?;
 
         let path_owned = path.to_path_buf();
@@ -3197,9 +3302,14 @@ impl StorageEngine {
         }
     }
 
+    fn cross_seed_reflink_error() -> MonarrError {
+        MonarrError::Policy("cross-seeding cannot create a separate reflink inode".into())
+    }
+
     /// Strictly link `source` -> `dest` using the requested `CrossSeedLinkType` (fail-closed, zero silent copy fallback).
     /// Rejects empty/NUL/control-char paths, `..` traversal, symlink/non-regular sources for
-    /// hardlink/reflink modes, and a symlinked destination or immediate parent directory.
+    /// hardlinks, and a symlinked destination or immediate parent directory.
+    /// Reflinks are rejected even on copy-on-write filesystems.
     /// Callers with configured roots should prefer [`Self::link_file_strict_under_roots`] so
     /// every component below the canonical root is checked with `O_NOFOLLOW`.
     pub fn link_file_strict(
@@ -3207,12 +3317,14 @@ impl StorageEngine {
         dest: &Path,
         link_type: CrossSeedLinkType,
     ) -> Result<()> {
+        payload::guard_legacy_path(source)?;
+        payload::guard_legacy_path(dest)?;
         let src_clean = Self::normalize_abs_no_traversal(source, "link source")?;
         let dst_clean = Self::normalize_abs_no_traversal(dest, "link dest")?;
-        if matches!(
-            link_type,
-            CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
-        ) {
+        if link_type == CrossSeedLinkType::Reflink {
+            return Err(Self::cross_seed_reflink_error());
+        }
+        if link_type == CrossSeedLinkType::HardlinkStrict {
             let src_meta = fs::symlink_metadata(&src_clean)?;
             if src_meta.file_type().is_symlink() || !src_meta.is_file() {
                 return Err(MonarrError::Storage(format!(
@@ -3253,14 +3365,16 @@ impl StorageEngine {
         link_type: CrossSeedLinkType,
         policy: ImportRootPolicy<'_>,
     ) -> Result<()> {
+        payload::guard_legacy_path(source)?;
+        payload::guard_legacy_path(dest)?;
         let _ = Self::validate_path_under_roots(source, policy.allowed_source_roots, "source")?;
         let v_dst = Self::validate_path_under_roots(dest, policy.allowed_dest_roots, "dest")?;
         let src_clean = Self::normalize_abs_no_traversal(source, "link source")?;
         let dst_clean = Self::normalize_abs_no_traversal(dest, "link dest")?;
-        if matches!(
-            link_type,
-            CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
-        ) {
+        if link_type == CrossSeedLinkType::Reflink {
+            return Err(Self::cross_seed_reflink_error());
+        }
+        if link_type == CrossSeedLinkType::HardlinkStrict {
             let src_meta = fs::symlink_metadata(&src_clean)?;
             if src_meta.file_type().is_symlink() || !src_meta.is_file() {
                 return Err(MonarrError::Storage(format!(
@@ -3286,6 +3400,8 @@ impl StorageEngine {
         dest: &Path,
         link_type: CrossSeedLinkType,
     ) -> Result<()> {
+        payload::guard_legacy_path(src_clean)?;
+        payload::guard_legacy_path(dst_clean)?;
         match link_type {
             CrossSeedLinkType::HardlinkStrict => fs::hard_link(src_clean, dst_clean).map_err(|e| {
                 MonarrError::Storage(format!(
@@ -3294,15 +3410,7 @@ impl StorageEngine {
                     dest.display()
                 ))
             }),
-            CrossSeedLinkType::Reflink => {
-                reflink_copy::reflink(src_clean, dst_clean).map_err(|e| {
-                    MonarrError::Storage(format!(
-                        "strict reflink '{}' -> '{}' failed: {e}",
-                        source.display(),
-                        dest.display()
-                    ))
-                })
-            }
+            CrossSeedLinkType::Reflink => Err(Self::cross_seed_reflink_error()),
             CrossSeedLinkType::Symlink => {
                 #[cfg(unix)]
                 {
@@ -3639,6 +3747,135 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[cfg(unix)]
+    async fn enrolled_paths_are_off_limits_to_legacy_mutations() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let storage = StorageEngine::new(Database::open_in_memory()?);
+        let pool = root.join("managed");
+        let nested = pool.join("tracker/episode");
+        let marker = pool.join(".monarr-storage-pool");
+        fs::create_dir_all(nested.parent().unwrap())?;
+        fs::write(&nested, b"in use")?;
+        fs::write(&marker, b"enrolled")?;
+        let outside = root.join("outside");
+        let source = root.join("legacy-source");
+        fs::write(&source, b"legacy")?;
+        let alias = root.join("pool-alias");
+        symlink(pool.join("tracker"), &alias)?;
+        let alias_file = root.join("alias-file");
+        symlink(&nested, &alias_file)?;
+        let missing = alias.join("not/yet/created");
+        payload::guard_legacy_path(&outside)?;
+        assert!(payload::guard_legacy_path(root.join("new/../managed/other")).is_err());
+        for path in [&missing, &marker, &alias, &nested, &alias_file] {
+            assert_eq!(
+                payload::guard_legacy_path(path).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        for (src, dest) in [(&nested, &outside), (&source, &missing)] {
+            for mode in [
+                ImportMode::Copy,
+                ImportMode::HardlinkOrCopy,
+                ImportMode::Move,
+            ] {
+                assert!(storage.import_file(src, dest, mode, None).await.is_err());
+            }
+            assert!(StorageEngine::move_staged_exclusive(src, dest).is_err());
+            assert!(
+                StorageEngine::link_file_strict(src, dest, CrossSeedLinkType::HardlinkStrict)
+                    .is_err()
+            );
+            assert!(
+                StorageEngine::link_file_strict(src, dest, CrossSeedLinkType::Reflink).is_err()
+            );
+            let expected = StorageEngine::inspect_file(src)?;
+            assert!(StorageEngine::recycle_file(src, dest, &expected, true).is_err());
+            assert!(PreparedFile::prepare(
+                src,
+                dest,
+                &expected,
+                ImportMode::Copy,
+                std::slice::from_ref(&root),
+                std::slice::from_ref(&root)
+            )
+            .is_err());
+        }
+        assert!(storage
+            .delete_with_policy(&nested, DeletePolicy::ForceDelete, false)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&nested)?, b"in use");
+        assert_eq!(fs::read(&source)?, b"legacy");
+        assert!(!outside.exists());
+        assert!(!alias.join("not").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn transfer_policy_rejects_independent_files_before_staging_or_creating_parents(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let storage = StorageEngine::new(Database::open_in_memory()?);
+        let src = dir.path().join("seed");
+        let dest = dir.path().join("library/copy");
+        fs::write(&src, b"immutable torrent")?;
+        let root = [dir.path().to_path_buf()];
+        let policy = ImportRootPolicy {
+            allowed_source_roots: &root,
+            allowed_dest_roots: &root,
+            sync_parent_dir: false,
+        };
+        let hash = Some("test-transfer".to_owned());
+        for mode in [ImportMode::Copy, ImportMode::Reflink, ImportMode::Symlink] {
+            assert!(matches!(
+                storage.import_file(&src, &dest, mode, hash.clone()).await,
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                storage
+                    .import_catalog_file(&src, &dest, mode, hash.clone(), Some(policy))
+                    .await,
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        assert!(StorageEngine::link_file_strict(&src, &dest, CrossSeedLinkType::Reflink).is_err());
+        assert!(StorageEngine::link_file_strict_under_roots(
+            &src,
+            &dest,
+            CrossSeedLinkType::Reflink,
+            policy
+        )
+        .is_err());
+        assert!(!dest.parent().unwrap().exists());
+        let first = dir.path().join("alias");
+        storage
+            .import_file(&src, &first, ImportMode::HardlinkOrCopy, hash)
+            .await?;
+        let other = dir.path().join("another");
+        fs::hard_link(&first, &other)?;
+        assert!(storage
+            .import_file(&other, &dest, ImportMode::Copy, None)
+            .await
+            .is_err());
+        assert!(!dest.parent().unwrap().exists());
+        assert_eq!(src.metadata()?.nlink(), 3);
+        let occupied = dir.path().join("occupied");
+        fs::write(&occupied, b"another seed")?;
+        assert!(storage
+            .import_file(&other, &occupied, ImportMode::Move, None)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&occupied)?, b"another seed");
+        assert_eq!(src.metadata()?.nlink(), 3);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn repeated_hardlink_import_keeps_only_the_source_and_destination() {
         let dir = tempdir().unwrap();
         let storage = StorageEngine::new(Database::open_in_memory().unwrap());
@@ -3691,7 +3928,7 @@ mod tests {
             .unwrap();
 
         assert!(!outcome.moved);
-        assert!(outcome.hardlinked || outcome.copied);
+        assert!(outcome.hardlinked && !outcome.copied);
         assert!(src.exists(), "seeding source must remain untouched");
         assert!(dest.exists());
     }
@@ -4754,6 +4991,17 @@ mod tests {
         })
         .await
         .unwrap();
+
+        // A public name alone is insufficient when a broker will link an
+        // already-restricted inode. Verify before exposing even a temporary name.
+        let absent = public_lib.join("uncreated.mkv");
+        let source = StorageEngine::inspect_file(&restricted_file).unwrap();
+        storage.ensure_public_paths(&[&absent]).await.unwrap();
+        assert!(storage
+            .ensure_public_mapping(&[&absent], Some((source.dev, source.ino)))
+            .await
+            .is_err());
+        assert!(!absent.exists());
 
         // 1. Translated path blocked (canonical and alias, including uncreated destinations).
         let uncreated_trans = translated_secret.join("new_dir/ep.mkv");

@@ -14,6 +14,7 @@ type MockInboxMap = HashMap<String, Vec<MockMessage>>;
 pub(super) struct MockMcpHub {
     server_pk: String,
     pub(super) inboxes: Arc<Mutex<MockInboxMap>>,
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
     next_uid: Arc<Mutex<u64>>,
 }
 
@@ -41,7 +42,24 @@ async fn mock_mcp(
     let id = req["id"].clone();
     let name = req["params"]["name"].as_str().unwrap_or("");
     let args = &req["params"]["arguments"];
+    hub.calls.lock().unwrap().push(name.to_string());
+    // An unbound token can read explicitly selected mailboxes. Only the
+    // omitted-selector probe distinguishes it from a mailbox credential.
+    let owner = match auth {
+        "Bearer mbx_node_a" => Some("node-a@mail.example.test"),
+        "Bearer mbx_node_b" => Some("node-b@mail.example.test"),
+        "Bearer mbx_domain" => None,
+        _ => panic!("unexpected mock credential"),
+    };
+    let requested = args.get("mailbox").or_else(|| args.get("from"));
+    if matches!((owner, requested), (None, None))
+        || matches!((owner, requested), (Some(bound), Some(actual)) if actual != bound)
+    {
+        return Json(json!({"jsonrpc":"2.0","id":id,
+            "error":{"code":-32003,"message":"invalid mailbox selection"}}));
+    }
     let payload = match name {
+        "list_folders" => json!({"folders":[{"name":"INBOX","uidvalidity":1}]}),
         "send_mail" => {
             let from = args["from"].as_str().unwrap().to_string();
             let to = args["to"].as_str().unwrap().to_string();

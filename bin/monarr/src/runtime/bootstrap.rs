@@ -274,6 +274,10 @@ impl MonarrRuntime {
             cfg.usenet.validate_native_only()?;
         }
         let db_path = cfg.resolved_db_path();
+        // A catalog, WAL, vault or control socket cannot live in an enrolled
+        // payload tree. Check before opening SQLite or provisioning any files.
+        monarr_storage::payload::guard_legacy_path(&cfg.general.data_dir)?;
+        monarr_storage::payload::guard_legacy_path(&db_path)?;
         let db = Database::open(&db_path)?;
         // No scheduler, CLI write or background recovery may resume under a
         // different (or missing) movie owner after a restart.
@@ -2200,13 +2204,34 @@ impl MonarrRuntime {
                 runtime.spawn_globe_collector_task(local_secrets, &mut core_tasks);
                 #[cfg(feature = "swarm")]
                 if !local_secrets {
-                    swarm_bridge::try_start_swarm_live_services(
-                        &runtime.swarm,
-                        &runtime.db,
-                        &runtime.vault,
-                        runtime.core_cancel.child_token(),
-                    )
-                    .await;
+                    if runtime.swarm.config().enabled {
+                        let owner = Arc::downgrade(&runtime);
+                        let stop = runtime.core_cancel.child_token();
+                        let module = runtime.swarm.clone();
+                        let library = runtime.db.clone();
+                        let secrets = runtime.vault.clone();
+                        core_tasks.push((
+                            "swarm_membership",
+                            tokio::spawn(async move {
+                                module
+                                    .run_membership_worker(&library, &secrets, stop, move || {
+                                        let owner = owner.clone();
+                                        async move {
+                                            let rt = owner.upgrade()?;
+                                            rt.gate(ModuleId::Swarm).ok()?;
+                                            let guard = rt
+                                                .transition_mutation_gate
+                                                .clone()
+                                                .try_read_owned()
+                                                .ok()?;
+                                            rt.ensure_mutations_allowed("mycelium").await.ok()?;
+                                            Some(guard)
+                                        }
+                                    })
+                                    .await;
+                            }),
+                        ));
+                    }
                     let worker = runtime.backfill.clone();
                     let owner = Arc::downgrade(&runtime);
                     let module = runtime.swarm.clone();

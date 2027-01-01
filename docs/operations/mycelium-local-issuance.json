@@ -1,0 +1,106 @@
+{
+  "scope": "Offline development build, synthetic identities on macOS, no deployed services or live credentials",
+  "previous_lab": "mycelium-lab-evidence.json",
+  "environment": "RUSTC_WRAPPER disabled for the offline run because sccache was unavailable",
+  "packages": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr-storage -p monarr-bt -p monarr-swarm -p monarr-swarm-econ -p monarr-capmail -p monarr-crossseed -p monarr-swarm-crypto --lib --bins --test storage_owner --test myceliumd --test myceliumd_issuer --test standalone --test swarm_live_transfer_e2e --test swarm_chaos_e2e --no-fail-fast --quiet -- --test-threads=2",
+    "passed": 594,
+    "failed": 0,
+    "ignored": 8
+  },
+  "worker_and_issuer_after_vault_changes": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr-swarm --lib --bin mycelium-renewald --message-format short --quiet -- --test-threads=2",
+    "passed": 94,
+    "failed": 0,
+    "ignored": 4
+  },
+  "monarr": {
+    "command": "~/bin/cargo-turn test --offline --locked -p monarr --bin monarr --message-format short --quiet -- swarm ecosystem transition_secret_key_allowlist",
+    "passed": 25,
+    "failed": 0,
+    "ignored": 0
+  },
+  "services": {
+    "command": "scripts/verify_mycelium_ecosystem.sh",
+    "checks": [
+      "Directory event observer detected a transient test file",
+      "Independent Mycelium and Monarr startup, no automatic pairing",
+      "Standalone MonarrBT, two private tracker jobs, two wire peers, one file",
+      "Season boundary reads and pack detach preserve both episode seeds",
+      "Pairwise connections, profile pin, signed binding, unaligned reads and mutation lock",
+      "Monarr preview, import, retry, conflicting title, path escape and reciprocal offer",
+      "Broker loss held new imports, both pinned jobs served and reconnected",
+      "Second member, 94% crash restart, 3 remaining blocks, zero-byte retry, independent read",
+      "Mycelium detached. One library revision, unchanged source, peer reads {'A': 89, 'B': 89}",
+      "Independent comparison preserved all three original names and files plus one library link",
+      "Independent catalog after unpairing. One episode inode per member.",
+      "All ten manifests checked before first write, one existing, nine missing",
+      "Season resumed at 94%, concurrent retry fetched 3 blocks total, ten original inodes",
+      "Season inventory preserved the original episode and found zero duplicate files",
+      "Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads {'A': 69, 'B': 69}"
+    ]
+  },
+  "issued": {
+    "command": "python3 -B scripts/verify_mycelium_quorum.py",
+    "authenticated_peer_exchanges": 4,
+    "contradictory_approvals_denied": true,
+    "distinct_machines": 1,
+    "eligible_online_per_member": 2,
+    "insufficient_quorum_denied": true,
+    "listeners_preserved": true,
+    "loopback": true,
+    "mailbox_used": false,
+    "members": 2,
+    "operator_provisioned_epochs": true,
+    "preissued_active_leases": 0,
+    "quorum_grants": 4,
+    "reciprocal_permits": true,
+    "replay_denied_after_restart": true,
+    "revisions": [
+      0,
+      1
+    ],
+    "roster": 4,
+    "standalone_profile_grants": 2,
+    "swapped_applications_denied": true,
+    "synthetic": true
+  },
+  "preissued": {
+    "command": "python3 -B scripts/verify_mycelium_renewal.py",
+    "denied_wrong_token": true,
+    "epoch_revision": 1,
+    "lease_ttl_secs": 21569,
+    "listener_preserved": true,
+    "mailbox_used": false,
+    "psk_ttl_secs": 43398,
+    "renewed_before_expiry": true,
+    "repeated_request": false,
+    "state_after": "ACTIVE",
+    "state_before": "EXPIRED",
+    "synthetic": true,
+    "transport_ready": true
+  },
+  "wallet": {
+    "command": "python3 -B scripts/verify_mycelium_rewards.py",
+    "synthetic": true,
+    "separate_hosts": false,
+    "balanced_legs": 2,
+    "statement": {
+      "acknowledged_count": 1,
+      "acknowledged_mbp": 38,
+      "pending_count": 0,
+      "pending_mbp": 0,
+      "reserved_count": 1,
+      "reserved_mbp": 38,
+      "utc_day": 20818
+    }
+  },
+  "clippy": {
+    "command": "~/bin/cargo-turn clippy --offline --locked --no-deps -p monarr-swarm --lib --bins --tests --message-format short -- -D warnings",
+    "passed": true
+  },
+  "linux_compile_only": {
+    "command": "set -eu\nexport ZIG_BIN=\"$PWD/target/mycelium-linux-builder/ziglang/zig\" CC_x86_64_unknown_linux_musl=\"$PWD/build-support/zig-cc-x86_64-musl\" AR_x86_64_unknown_linux_musl=\"$PWD/build-support/zig-ar-x86_64-musl\" CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=\"$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/rust-lld\" RUSTFLAGS=\"-C linker-flavor=ld.lld -C target-feature=+crt-static --remap-path-prefix=$HOME=/builder\" CARGO_TARGET_DIR=\"$PWD/target/linux-lab\" CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols CARGO_PROFILE_DEV_OPT_LEVEL=1; ~/bin/cargo-turn check --offline --locked --target x86_64-unknown-linux-musl --no-default-features -p monarr -p monarr-swarm --bin monarr --bin mycelium-renewald --features monarr/full --message-format short --quiet",
+    "passed": true
+  }
+}
