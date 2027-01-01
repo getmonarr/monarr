@@ -1705,6 +1705,26 @@ fn local_quiescence_cache_for(data_dir: &Path) -> std::sync::Arc<LocalQuiescence
     )
 }
 
+#[derive(Clone)]
+struct DetachedQuiescenceContext {
+    db: Database,
+    vault: SecretVault,
+    config: std::sync::Arc<tokio::sync::RwLock<MonarrConfig>>,
+    live_web_cfg: std::sync::Arc<tokio::sync::RwLock<monarr_core::config::WebConfig>>,
+    registry: monarr_kernel::ModuleRegistry,
+    cache: std::sync::Arc<LocalQuiescenceRuntimeCache>,
+    #[cfg(feature = "media-library")]
+    media: std::sync::Arc<monarr_media::MediaManager>,
+    #[cfg(feature = "crossseed")]
+    crossseed: monarr_crossseed::CrossSeedEngine,
+    #[cfg(feature = "racer")]
+    racer: monarr_racer::RacerEngine,
+    #[cfg(feature = "racer")]
+    racer_store: std::sync::Arc<monarr_racer::RacerStore>,
+    #[cfg(feature = "racer")]
+    racer_supervisor: std::sync::Arc<monarr_racer::RacerNetworkSupervisor>,
+}
+
 fn is_own_servarr_api_key_slot(kind: UpstreamAppKind, slot: &str) -> bool {
     let low = slot.trim().to_ascii_lowercase();
     match kind {
@@ -2098,8 +2118,12 @@ impl MonarrRuntime {
         Ok(())
     }
 
-    async fn collect_app_api_keys(&self, apps: &[DiscoveredApp]) -> BTreeMap<String, SecretString> {
-        let mut vs = VaultSlotReader::new(&self.db, &self.vault);
+    async fn collect_app_api_keys_from(
+        db: &Database,
+        vault: &SecretVault,
+        apps: &[DiscoveredApp],
+    ) -> BTreeMap<String, SecretString> {
+        let mut vs = VaultSlotReader::new(db, vault);
         let mut out = BTreeMap::new();
         for app in apps {
             let mut candidate_slots: Vec<String> = app
@@ -2140,6 +2164,31 @@ impl MonarrRuntime {
             }
         }
         out
+    }
+
+    async fn collect_app_api_keys(&self, apps: &[DiscoveredApp]) -> BTreeMap<String, SecretString> {
+        Self::collect_app_api_keys_from(&self.db, &self.vault, apps).await
+    }
+
+    fn detached_quiescence_context(&self) -> DetachedQuiescenceContext {
+        DetachedQuiescenceContext {
+            db: self.db.clone(),
+            vault: self.vault.clone(),
+            config: std::sync::Arc::clone(&self.config),
+            live_web_cfg: std::sync::Arc::clone(&self.live_web_cfg),
+            registry: self.registry.clone(),
+            cache: local_quiescence_cache_for(&self.base_config.general.data_dir),
+            #[cfg(feature = "media-library")]
+            media: std::sync::Arc::clone(&self.media),
+            #[cfg(feature = "crossseed")]
+            crossseed: self.crossseed.clone(),
+            #[cfg(feature = "racer")]
+            racer: self.racer.clone(),
+            #[cfg(feature = "racer")]
+            racer_store: std::sync::Arc::clone(&self.racer_store),
+            #[cfg(feature = "racer")]
+            racer_supervisor: std::sync::Arc::clone(&self.racer_supervisor),
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2193,12 +2242,8 @@ impl MonarrRuntime {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_detached_split_brain_hold(
-        db: &Database,
-        config: &std::sync::Arc<tokio::sync::RwLock<MonarrConfig>>,
-        live_web_cfg: &std::sync::Arc<tokio::sync::RwLock<monarr_core::config::WebConfig>>,
-        registry: &monarr_kernel::ModuleRegistry,
+        ctx: &DetachedQuiescenceContext,
         journal: &WriterFenceJournal,
         disc: Option<&DiscoveryReport>,
         current_fp: FenceFingerprints,
@@ -2210,8 +2255,8 @@ impl MonarrRuntime {
             Some(&journal.intended_owner),
             false,
         );
-        let patch_opt = {
-            let mut cfg = config.write().await;
+        let (patch_val, disable_ids, held_cfg) = {
+            let mut cfg = ctx.config.write().await;
             let mut modules_obj = serde_json::Map::new();
             let mut media_obj = serde_json::Map::new();
             let mut patch_obj = serde_json::Map::new();
@@ -2219,7 +2264,7 @@ impl MonarrRuntime {
             if hold_tv {
                 media_obj.insert("tv_automation_enabled".into(), json!(false));
                 media_obj.insert("tv_automation_dry_run".into(), json!(true));
-                if registry.is_compiled_sync(ModuleId::MediaTv) {
+                if ctx.registry.is_compiled_sync(ModuleId::MediaTv) {
                     modules_obj.insert("media_tv".into(), json!(false));
                     disable_ids.push(ModuleId::MediaTv);
                 }
@@ -2227,21 +2272,21 @@ impl MonarrRuntime {
             if hold_movies {
                 media_obj.insert("movie_automation_enabled".into(), json!(false));
                 media_obj.insert("movie_automation_dry_run".into(), json!(true));
-                if registry.is_compiled_sync(ModuleId::MediaMovies) {
+                if ctx.registry.is_compiled_sync(ModuleId::MediaMovies) {
                     modules_obj.insert("media_movies".into(), json!(false));
                     disable_ids.push(ModuleId::MediaMovies);
                 }
             }
             if hold_crossseed {
                 patch_obj.insert("crossseed".into(), json!({ "enabled_on_complete": false }));
-                if registry.is_compiled_sync(ModuleId::CrossSeed) {
+                if ctx.registry.is_compiled_sync(ModuleId::CrossSeed) {
                     modules_obj.insert("crossseed".into(), json!(false));
                     disable_ids.push(ModuleId::CrossSeed);
                 }
             }
             if hold_racer {
                 patch_obj.insert("racer".into(), json!({ "listen_only": true }));
-                if registry.is_compiled_sync(ModuleId::Racer) {
+                if ctx.registry.is_compiled_sync(ModuleId::Racer) {
                     modules_obj.insert("racer".into(), json!(false));
                     disable_ids.push(ModuleId::Racer);
                 }
@@ -2254,20 +2299,46 @@ impl MonarrRuntime {
             }
             let patch_val = Value::Object(patch_obj);
             let _ = cfg.apply_json_patch(&patch_val);
-            *live_web_cfg.write().await = cfg.web.clone();
-            (patch_val, disable_ids)
+            *ctx.live_web_cfg.write().await = cfg.web.clone();
+            (patch_val, disable_ids, cfg.clone())
         };
-        for id in patch_opt.1 {
-            let _ = registry.set_enabled(id, false).await;
+        for id in disable_ids {
+            let _ = ctx.registry.set_enabled(id, false).await;
         }
-        let sanitized = sanitize_config_patch_for_overlay(&patch_opt.0);
+        #[cfg(feature = "media-library")]
+        {
+            ctx.media.update_media_config(held_cfg.media.clone());
+            ctx.media
+                .set_mutation_policy(held_cfg.general.mutation_policy());
+            #[cfg(feature = "plex")]
+            ctx.media
+                .set_plex_handled_externally(held_cfg.modules.is_enabled(ModuleId::Plex));
+        }
+        #[cfg(feature = "crossseed")]
+        if hold_crossseed {
+            ctx.crossseed
+                .update_config(held_cfg.crossseed.clone())
+                .await;
+        }
+        #[cfg(feature = "racer")]
+        if hold_racer {
+            ctx.racer.set_listen_only(held_cfg.racer.listen_only);
+            let _ = ctx
+                .racer_store
+                .set_listen_only(held_cfg.racer.listen_only)
+                .await;
+            if !held_cfg.modules.is_enabled(ModuleId::Racer) {
+                ctx.racer_supervisor.stop_all().await;
+            }
+        }
+        let sanitized = sanitize_config_patch_for_overlay(&patch_val);
         if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
-            if let Ok(existing) = db.get_kv("runtime:config_overlay").await {
+            if let Ok(existing) = ctx.db.get_kv("runtime:config_overlay").await {
                 let mut overlay = existing
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({}));
                 merge_json_overlay(&mut overlay, &sanitized);
-                let _ = db.set_kv("runtime:config_overlay", &overlay).await;
+                let _ = ctx.db.set_kv("runtime:config_overlay", &overlay).await;
             }
         }
 
@@ -2275,7 +2346,8 @@ impl MonarrRuntime {
         let expected_gen = journal.generation;
         let reason_owned = reason.to_string();
         let fp_clone = current_fp;
-        let _ = db
+        let _ = ctx
+            .db
             .with_conn(move |conn| {
                 use monarr_db::rusqlite::TransactionBehavior;
                 let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
@@ -2324,15 +2396,9 @@ impl MonarrRuntime {
             .await;
     }
 
-    async fn run_detached_local_quiescence_tick(
-        db: &Database,
-        config: &std::sync::Arc<tokio::sync::RwLock<MonarrConfig>>,
-        live_web_cfg: &std::sync::Arc<tokio::sync::RwLock<monarr_core::config::WebConfig>>,
-        registry: &monarr_kernel::ModuleRegistry,
-        cache: &std::sync::Arc<LocalQuiescenceRuntimeCache>,
-        api_keys: &BTreeMap<String, SecretString>,
-    ) {
-        let Ok(Some(journal)) = db
+    async fn run_detached_local_quiescence_tick(ctx: &DetachedQuiescenceContext) {
+        let Ok(Some(journal)) = ctx
+            .db
             .get_kv(WRITER_FENCE_JOURNAL_KV_KEY)
             .await
             .map(|opt| opt.and_then(|v| serde_json::from_value::<WriterFenceJournal>(v).ok()))
@@ -2344,7 +2410,7 @@ impl MonarrRuntime {
         {
             return;
         }
-        let Ok(Some(sess)) = db.get_latest_transition_session().await else {
+        let Ok(Some(sess)) = ctx.db.get_latest_transition_session().await else {
             return;
         };
         let Ok(disc) = serde_json::from_value::<DiscoveryReport>(sess.discovery_json.clone())
@@ -2354,7 +2420,7 @@ impl MonarrRuntime {
         let topo = analyze_topology(&disc);
         let graph = collect_protected_resources(&disc, &topo);
         let current_fp = {
-            let cfg = config.read().await;
+            let cfg = ctx.config.read().await;
             Self::compute_runtime_fence_fingerprints(
                 &cfg,
                 &disc,
@@ -2365,6 +2431,17 @@ impl MonarrRuntime {
                 &journal.plan_digest,
             )
         };
+        if let Err(reason) = check_session_fence(&journal, &current_fp, Some(&sess)) {
+            tracing::error!(
+                reason = %reason,
+                "holding protected Monarr writers stopped due to session/fingerprint drift during background check"
+            );
+            ctx.cache
+                .record_split_brain(&journal.session_id, journal.generation, reason.clone());
+            Self::apply_detached_split_brain_hold(ctx, &journal, Some(&disc), current_fp, &reason)
+                .await;
+            return;
+        }
         let scoped_ids: HashSet<&str> = journal
             .protected_resources
             .iter()
@@ -2379,10 +2456,11 @@ impl MonarrRuntime {
         if scoped_apps.is_empty() {
             return;
         }
+        let api_keys = Self::collect_app_api_keys_from(&ctx.db, &ctx.vault, &scoped_apps).await;
         let now = Utc::now();
         let report = probe_local_arr_quiescence(
             &scoped_apps,
-            api_keys,
+            &api_keys,
             &journal.plan_digest,
             journal.generation,
             now,
@@ -2404,20 +2482,22 @@ impl MonarrRuntime {
             );
             if let Ok((refreshed_fence, _)) = validation.into_result() {
                 let _ = Self::persist_refreshed_local_quiescence_journal(
-                    db,
+                    &ctx.db,
                     &journal.session_id,
                     journal.generation,
                     refreshed_fence,
                     now,
                 )
                 .await;
-                cache.record_verified(&journal.session_id, journal.generation);
+                ctx.cache
+                    .record_verified(&journal.session_id, journal.generation);
                 return;
             }
         }
 
         if report.only_transient_read_timeouts {
-            let streak = cache
+            let streak = ctx
+                .cache
                 .consecutive_read_timeouts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
@@ -2451,26 +2531,16 @@ impl MonarrRuntime {
             }
         );
         tracing::error!(reason = %reason, "holding protected Monarr writers stopped due to retired *arr split-brain");
-        cache.record_split_brain(&journal.session_id, journal.generation, reason.clone());
-        Self::apply_detached_split_brain_hold(
-            db,
-            config,
-            live_web_cfg,
-            registry,
-            &journal,
-            Some(&disc),
-            current_fp,
-            &reason,
-        )
-        .await;
+        ctx.cache
+            .record_split_brain(&journal.session_id, journal.generation, reason.clone());
+        Self::apply_detached_split_brain_hold(ctx, &journal, Some(&disc), current_fp, &reason)
+            .await;
     }
 
-    fn trigger_off_path_local_quiescence_refresh(
-        &self,
-        api_keys: std::sync::Arc<BTreeMap<String, SecretString>>,
-    ) {
-        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
-        if cache
+    fn trigger_off_path_local_quiescence_refresh(&self) {
+        let ctx = self.detached_quiescence_context();
+        if ctx
+            .cache
             .refresh_inflight
             .compare_exchange(
                 false,
@@ -2482,32 +2552,22 @@ impl MonarrRuntime {
         {
             return;
         }
-        let guard = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&cache));
-        let db = self.db.clone();
-        let config = std::sync::Arc::clone(&self.config);
-        let live_web_cfg = std::sync::Arc::clone(&self.live_web_cfg);
-        let registry = self.registry.clone();
+        let guard = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&ctx.cache));
         let cancel = self.core_cancel.clone();
         tokio::spawn(async move {
             let _inflight = guard;
             tokio::select! {
                 _ = cancel.cancelled() => {}
-                _ = Self::run_detached_local_quiescence_tick(
-                    &db,
-                    &config,
-                    &live_web_cfg,
-                    &registry,
-                    &cache,
-                    &api_keys,
-                ) => {}
+                _ = Self::run_detached_local_quiescence_tick(&ctx) => {}
             }
         });
     }
 
-    async fn ensure_local_quiescence_monitor_started(&self, scoped_apps: &[DiscoveredApp]) {
-        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+    async fn ensure_local_quiescence_monitor_started(&self) {
+        let ctx = self.detached_quiescence_context();
         {
-            let mut tok_guard = cache
+            let mut tok_guard = ctx
+                .cache
                 .monitor_token
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -2518,21 +2578,16 @@ impl MonarrRuntime {
             }
             *tok_guard = Some(self.core_cancel.clone());
         }
-        let api_keys = std::sync::Arc::new(self.collect_app_api_keys(scoped_apps).await);
-        let db = self.db.clone();
-        let config = std::sync::Arc::clone(&self.config);
-        let live_web_cfg = std::sync::Arc::clone(&self.live_web_cfg);
-        let registry = self.registry.clone();
         let cancel = self.core_cancel.clone();
-        let cache_clone = std::sync::Arc::clone(&cache);
         let handle = tokio::spawn(async move {
             loop {
-                let sleep_dur = cache_clone.current_interval();
+                let sleep_dur = ctx.cache.current_interval();
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(sleep_dur) => {}
                 }
-                if cache_clone
+                if ctx
+                    .cache
                     .refresh_inflight
                     .compare_exchange(
                         false,
@@ -2544,16 +2599,8 @@ impl MonarrRuntime {
                 {
                     continue;
                 }
-                let _inflight = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&cache_clone));
-                Self::run_detached_local_quiescence_tick(
-                    &db,
-                    &config,
-                    &live_web_cfg,
-                    &registry,
-                    &cache_clone,
-                    &api_keys,
-                )
-                .await;
+                let _inflight = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&ctx.cache));
+                Self::run_detached_local_quiescence_tick(&ctx).await;
             }
         });
         self.register_core_task("transition_local_quiescence_monitor", handle)
@@ -3311,9 +3358,7 @@ impl MonarrRuntime {
                     if j.is_local_quiescence_fence() {
                         self.revalidate_writer_fence_before_write(None).await?;
                         self.refresh_local_quiescence_fence_health(true).await?;
-                        let scoped_apps = self.scoped_apps_for_journal(&j).await;
-                        self.ensure_local_quiescence_monitor_started(&scoped_apps)
-                            .await;
+                        self.ensure_local_quiescence_monitor_started().await;
                         Ok(())
                     } else {
                         self.revalidate_writer_fence_before_write(None)
@@ -3589,8 +3634,7 @@ impl MonarrRuntime {
             }
 
             if cache.is_refresh_due(&journal) && !scoped_apps.is_empty() {
-                let api_keys = std::sync::Arc::new(self.collect_app_api_keys(&scoped_apps).await);
-                self.trigger_off_path_local_quiescence_refresh(api_keys);
+                self.trigger_off_path_local_quiescence_refresh();
             }
             return Ok(journal);
         }
@@ -5378,8 +5422,7 @@ impl MonarrRuntime {
         if committed_journal.is_local_quiescence_fence() {
             let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
             cache.record_verified(&committed_journal.session_id, committed_journal.generation);
-            self.ensure_local_quiescence_monitor_started(&scoped_cutover_apps)
-                .await;
+            self.ensure_local_quiescence_monitor_started().await;
         }
 
         // External BitTorrent transfer migration is performed explicitly via `monarr bt-migrate`
@@ -15147,6 +15190,295 @@ root_path = "/data/media/feeds"
         );
 
         mock_sonarr.stop().await;
+        rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn wave1_progressive_tv_to_movies_api_quiesced_expansion_and_live_subsystem_hold_propagation(
+    ) {
+        if !cfg!(all(
+            feature = "media-tv",
+            feature = "media-movies",
+            feature = "web",
+            feature = "media-library"
+        )) {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+
+        let base_tmp = std::env::temp_dir().join(format!("monarr-wave1-prog-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let _cleanup = TempCleanup(base_tmp.clone());
+
+        let data_dir = base_tmp.join("data");
+        let tv_root = base_tmp.join("media/tv");
+        let movie_root = base_tmp.join("media/movies");
+        let sonarr_dir = base_tmp.join("apps/sonarr");
+        let radarr_dir = base_tmp.join("apps/radarr");
+        for dir in [&data_dir, &tv_root, &movie_root, &sonarr_dir, &radarr_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut mock_sonarr = ConfigurableMockServarr::start_on(0, "prog-sonarr-key").await;
+        let radarr_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut mock_radarr_initial =
+            ConfigurableMockServarr::start_on(radarr_port, "initial-radarr-key").await;
+
+        {
+            let sdb = monarr_db::rusqlite::Connection::open(sonarr_dir.join("sonarr.db")).unwrap();
+            sdb.execute_batch(
+                "CREATE TABLE Series(Id INTEGER PRIMARY KEY, Title TEXT);
+                 INSERT INTO Series VALUES (1, 'Dark Matter');
+                 CREATE TABLE RootFolders(Path TEXT NOT NULL);",
+            )
+            .unwrap();
+            sdb.execute(
+                "INSERT INTO RootFolders VALUES (?1)",
+                [tv_root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            format!(
+                "<Config><Port>{}</Port><ApiKey>prog-sonarr-key</ApiKey><InstanceName>Sonarr</InstanceName></Config>",
+                mock_sonarr.port
+            ),
+        )
+        .unwrap();
+
+        {
+            let rdb = monarr_db::rusqlite::Connection::open(radarr_dir.join("radarr.db")).unwrap();
+            rdb.execute_batch(
+                "CREATE TABLE Movies(Id INTEGER PRIMARY KEY, Title TEXT);
+                 INSERT INTO Movies VALUES (1, 'Dune Part Two');
+                 CREATE TABLE RootFolders(Path TEXT NOT NULL);",
+            )
+            .unwrap();
+            rdb.execute(
+                "INSERT INTO RootFolders VALUES (?1)",
+                [movie_root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            radarr_dir.join("config.xml"),
+            format!(
+                "<Config><Port>{radarr_port}</Port><ApiKey>initial-radarr-key</ApiKey><InstanceName>Radarr</InstanceName></Config>"
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = test_monarr_config(&data_dir);
+        cfg.modules.set_enabled(ModuleId::Usenet, false);
+        cfg.modules.set_enabled(ModuleId::MediaTv, false);
+        cfg.modules.set_enabled(ModuleId::MediaMovies, false);
+        cfg.media.tv_root = tv_root.clone();
+        cfg.media.movie_root = movie_root.clone();
+
+        let rt = MonarrRuntime::build(cfg).await.unwrap();
+        rt.set_local_quiescence_monitor_interval(std::time::Duration::from_millis(35));
+
+        let now = Utc::now();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "tv-1".into(),
+                kind: MediaKind::Tv,
+                title: "Dark Matter".into(),
+                year: Some(2024),
+                external_id: Some("tvdb:421069".into()),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: tv_root.join("Dark Matter"),
+                status: "continuing".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "movie-1".into(),
+                kind: MediaKind::Movie,
+                title: "Dune Part Two".into(),
+                year: Some(2024),
+                external_id: Some("tmdb:693134".into()),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: movie_root.join("Dune Part Two"),
+                status: "released".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        rt.transition_discover(json!({
+            "search_roots": [base_tmp.join("apps")],
+            "probe_localhost": false,
+            "use_default_paths": false,
+            "docker_host": format!("unix://{}", base_tmp.join("absent.sock").display())
+        }))
+        .await
+        .unwrap();
+        rt.transition_shadow_sync(json!({ "dry_run": false }))
+            .await
+            .unwrap();
+        rt.transition_parity().await.unwrap();
+
+        // 1. Cut over ONLY ["tv"] first; background monitor starts with only TV in scope.
+        let cut_tv = rt
+            .transition_cutover(json!({ "domains": ["tv"], "dry_run": false }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cut_tv["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+        assert_eq!(cut_tv["writer_fence"]["generation"], 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            rt.load_writer_fence_journal()
+                .await
+                .unwrap()
+                .unwrap()
+                .ownership_state,
+            WriterOwnershipState::SuccessorActive
+        );
+
+        // 2. Rotate Radarr's API key via transition_submit_secrets AND progressively expand
+        // cutover to ["tv", "movies"] while the background monitor is already running!
+        mock_radarr_initial.stop().await;
+        let mut mock_radarr_rotated =
+            ConfigurableMockServarr::start_on(radarr_port, "rotated-radarr-key").await;
+        rt.transition_submit_secrets(json!({
+            "secrets": [{
+                "key": "web.radarr_compat_api_key",
+                "value": "rotated-radarr-key"
+            }]
+        }))
+        .await
+        .unwrap();
+
+        let cut_both = rt
+            .transition_cutover(json!({
+                "domains": ["tv", "movies"],
+                "dry_run": false,
+            }))
+            .await
+            .expect("progressive TV -> TV+Movies API-quiesced local cutover must succeed");
+        assert_eq!(
+            cut_both["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+        assert_eq!(cut_both["writer_fence"]["generation"], 2);
+
+        // Verify live MediaManager subsystem shows both TV and Movie automation live before hold.
+        #[cfg(feature = "media-library")]
+        {
+            let live_mcfg = rt.media.media_cfg();
+            assert!(live_mcfg.tv_automation_enabled && !live_mcfg.tv_automation_dry_run);
+            assert!(live_mcfg.movie_automation_enabled && !live_mcfg.movie_automation_dry_run);
+        }
+
+        // Let the already-running background monitor tick multiple times over the expanded
+        // scope + rotated Radarr secret; it must dynamically read vault keys and stay SuccessorActive!
+        mock_radarr_rotated.http_hits.store(0, Ordering::SeqCst);
+        let tick_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while mock_radarr_rotated.http_hits.load(Ordering::SeqCst) < 4 {
+            assert!(
+                tokio::time::Instant::now() < tick_deadline,
+                "expected background monitor to probe expanded Radarr scope"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let refreshed_journal = rt.load_writer_fence_journal().await.unwrap().unwrap();
+        assert_eq!(
+            refreshed_journal.ownership_state,
+            WriterOwnershipState::SuccessorActive,
+            "background monitor must dynamically read rotated/expanded vault API keys without false split-brain: {:?}",
+            refreshed_journal.invalidation_reason
+        );
+
+        // 3. Now flip Radarr's download client active to trigger real split-brain via the
+        // detached background monitor, and verify live subsystem engines receive the held config!
+        mock_radarr_rotated
+            .client_enabled
+            .store(true, Ordering::SeqCst);
+        let hold_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let j = rt.load_writer_fence_journal().await.unwrap().unwrap();
+            if j.ownership_state == WriterOwnershipState::UnresolvedHoldBothStopped {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < hold_deadline,
+                "timed out waiting for detached split-brain hold on expanded Radarr domain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        assert!(!rt.registry.is_enabled_sync(ModuleId::MediaTv));
+        assert!(!rt.registry.is_enabled_sync(ModuleId::MediaMovies));
+        #[cfg(feature = "media-library")]
+        {
+            let held_mcfg = rt.media.media_cfg();
+            assert!(
+                !held_mcfg.tv_automation_enabled && held_mcfg.tv_automation_dry_run,
+                "detached split-brain hold must push held TV state into live MediaManager: {held_mcfg:?}"
+            );
+            assert!(
+                !held_mcfg.movie_automation_enabled && held_mcfg.movie_automation_dry_run,
+                "detached split-brain hold must push held Movie state into live MediaManager: {held_mcfg:?}"
+            );
+        }
+
+        // 4. Also verify crossseed & racer live subsystem propagation under detached split-brain hold.
+        #[cfg(all(feature = "crossseed", feature = "racer"))]
+        {
+            {
+                let mut c = rt.config.write().await;
+                c.crossseed.enabled_on_complete = true;
+                c.racer.listen_only = false;
+                rt.crossseed.update_config(c.crossseed.clone()).await;
+                rt.racer.set_listen_only(false);
+                rt.racer_store.set_listen_only(false).await.unwrap();
+            }
+            assert!(rt.crossseed.config_snapshot().await.enabled_on_complete);
+            assert!(!rt.racer.is_listen_only());
+
+            let mut synth_j = rt.load_writer_fence_journal().await.unwrap().unwrap();
+            synth_j.intended_owner = "monarr:cross_seed,racer,tv,movies".into();
+            let det_ctx = rt.detached_quiescence_context();
+            MonarrRuntime::apply_detached_split_brain_hold(
+                &det_ctx,
+                &synth_j,
+                None,
+                synth_j.invalidation_fingerprints.clone(),
+                "split-brain crossseed+racer propagation check",
+            )
+            .await;
+            assert!(
+                !rt.crossseed.config_snapshot().await.enabled_on_complete,
+                "detached hold must push enabled_on_complete=false into live CrossSeedEngine"
+            );
+            assert!(
+                rt.racer.is_listen_only(),
+                "detached hold must push listen_only=true into live RacerEngine"
+            );
+            assert!(
+                rt.racer_store.get_listen_only(false).await.unwrap(),
+                "detached hold must persist listen_only=true in RacerStore"
+            );
+        }
+
+        mock_sonarr.stop().await;
+        mock_radarr_rotated.stop().await;
         rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 }
