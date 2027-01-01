@@ -117,11 +117,22 @@ pub struct StagedDigest {
     #[cfg(unix)]
     sha256: String,
     #[cfg(unix)]
-    watch: monarr_db::InodeWatch,
+    watch: Option<monarr_db::InodeWatch>,
 }
 
 #[cfg(unix)]
-#[derive(PartialEq, Eq)]
+struct VerifiedInstalledProof {
+    sha256: String,
+    expected_stat: (u64, u64, u64, (i64, i64)),
+    _temp_file: File,
+    content_watch: Option<monarr_db::InodeWatch>,
+}
+
+#[cfg(not(unix))]
+struct VerifiedInstalledProof;
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StageStamp {
     dev: u64,
     ino: u64,
@@ -154,14 +165,37 @@ impl StageStamp {
 
 impl StagedDigest {
     #[cfg(unix)]
-    fn matches(self, prepared: &PreparedFile) -> bool {
+    fn watch_clean(&self) -> bool {
+        self.watch.as_ref().is_none_or(monarr_db::InodeWatch::clean)
+    }
+
+    #[cfg(unix)]
+    fn has_clean_watch(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(monarr_db::InodeWatch::clean)
+    }
+
+    #[cfg(unix)]
+    fn matches_ref(&self, prepared: &PreparedFile) -> bool {
         self.sha256 == prepared.sha256
+            && (self.stamp.dev, self.stamp.ino, self.stamp.len)
+                == (
+                    prepared.staged.dev,
+                    prepared.staged.ino,
+                    prepared.staged.size_bytes,
+                )
             && self.stamp.matches_path(&prepared.temporary)
-            && self.watch.clean()
+            && self.watch_clean()
+    }
+
+    #[cfg(all(test, unix))]
+    fn matches(self, prepared: &PreparedFile) -> bool {
+        self.matches_ref(prepared)
     }
 
     #[cfg(not(unix))]
-    fn matches(self, _: &PreparedFile) -> bool {
+    fn matches_ref(&self, _: &PreparedFile) -> bool {
         false
     }
 }
@@ -220,7 +254,7 @@ fn preparation_digest(path: &Path) -> Result<(String, Option<StagedDigest>)> {
         let (sha256, proof) = preparation_digest_open(path, &file)?;
         Ok((
             sha256,
-            proof.filter(|p| p.stamp.precise() && p.watch.clean()),
+            proof.filter(|p| p.stamp.precise() && p.watch_clean()),
         ))
     }
     #[cfg(not(unix))]
@@ -239,7 +273,7 @@ fn preparation_digest_open(path: &Path, file: &File) -> Result<(String, Option<S
     if stamp != StageStamp::read(&file.metadata()?) || !stamp.matches_path(path) {
         return Err(conflict(path));
     }
-    let proof = watch.map(|watch| StagedDigest {
+    let proof = Some(StagedDigest {
         stamp,
         sha256: sha256.clone(),
         watch,
@@ -413,8 +447,10 @@ impl VerifiedCompanion {
             return Err(conflict(&self.path));
         }
         match proof {
-            Some(p) if !p.watch.clean() => Err(conflict(&self.path)),
-            Some(p) if p.stamp.precise() => Ok(CompanionEvidence::Watched(p)),
+            Some(p) if !p.watch_clean() => Err(conflict(&self.path)),
+            Some(p) if p.has_clean_watch() && p.stamp.precise() => {
+                Ok(CompanionEvidence::Watched(p))
+            }
             _ => Ok(CompanionEvidence::Rehash),
         }
     }
@@ -432,7 +468,7 @@ impl VerifiedCompanion {
             #[cfg(unix)]
             CompanionEvidence::Watched(proof) => {
                 self.check_name()?;
-                if !proof.stamp.matches_path(&self.path) || !proof.watch.clean() {
+                if !proof.stamp.matches_path(&self.path) || !proof.has_clean_watch() {
                     return Err(conflict(&self.path));
                 }
                 CompanionEvidence::Watched(proof)
@@ -464,6 +500,27 @@ impl PreparedFile {
         .map(|(prepared, _)| prepared)
     }
 
+    /// Stage a torrent-backed file: hardlinks first, and falls back to a verified
+    /// copy ONLY when `allow_cross_mount_copy` is `true` and `link` fails with `EXDEV`.
+    pub fn prepare_for_torrent(
+        source: &Path,
+        destination: &Path,
+        expected: &FileIdentity,
+        allow_cross_mount_copy: bool,
+        source_roots: &[PathBuf],
+        dest_roots: &[PathBuf],
+    ) -> Result<(Self, Option<StagedDigest>)> {
+        Self::prepare_inner(
+            source,
+            destination,
+            expected,
+            ImportMode::Hardlink,
+            allow_cross_mount_copy,
+            source_roots,
+            dest_roots,
+        )
+    }
+
     /// Return an optional, single-use proof for the staged inode. Copies still
     /// need independent digests of the input and the freshly written output.
     pub fn prepare_with_digest(
@@ -471,6 +528,26 @@ impl PreparedFile {
         destination: &Path,
         expected: &FileIdentity,
         mode: ImportMode,
+        source_roots: &[PathBuf],
+        dest_roots: &[PathBuf],
+    ) -> Result<(Self, Option<StagedDigest>)> {
+        Self::prepare_inner(
+            source,
+            destination,
+            expected,
+            mode,
+            false,
+            source_roots,
+            dest_roots,
+        )
+    }
+
+    fn prepare_inner(
+        source: &Path,
+        destination: &Path,
+        expected: &FileIdentity,
+        mode: ImportMode,
+        exdev_copy_fallback: bool,
         source_roots: &[PathBuf],
         dest_roots: &[PathBuf],
     ) -> Result<(Self, Option<StagedDigest>)> {
@@ -492,9 +569,15 @@ impl PreparedFile {
         };
         let (mut guard, inline_source_sha256) = match mode {
             ImportMode::Hardlink | ImportMode::HardlinkOrCopy | ImportMode::Move => {
-                match fs::hard_link(source, &temporary) {
+                match StorageEngine::try_hard_link(source, &temporary) {
                     Ok(()) => (TempFileGuard::new(temporary.clone()), None),
-                    Err(e) if mode == ImportMode::Hardlink => return Err(e.into()),
+                    Err(e) if mode == ImportMode::Hardlink => {
+                        if exdev_copy_fallback && StorageEngine::is_cross_device_error(&e) {
+                            copy()?
+                        } else {
+                            return Err(e.into());
+                        }
+                    }
                     Err(_) if mode == ImportMode::HardlinkOrCopy => {
                         StorageEngine::reflink_or_copy_to_new_temp_and_sync_with_source_digest(
                             source,
@@ -746,9 +829,11 @@ impl PreparedFile {
         self.finish_install()
     }
 
-    /// Capture the required post-install digest through the database's bounded
-    /// verifier. The returned revision is for the immediately following commit.
-    /// Neither a staged proof nor a saved receipt can replace that read.
+    /// Install the staged video and construct its post-install [`monarr_db::MediaRevision`].
+    /// Reuses an intact `StagedDigest` with zero redundant 50 GiB disk re-reads when
+    /// `InodeWatch` / `fstat` `(dev, ino, size, mtime)` confirms the published inode
+    /// is unchanged across atomic installation, falling back to a full `capture_file_revision`
+    /// read whenever `proof` is absent or any file metadata changed.
     pub async fn publish_video_checked(
         &self,
         source_roots: &[PathBuf],
@@ -773,17 +858,36 @@ impl PreparedFile {
             None
         };
         let info_hash = file.source_info_hash.clone();
-        let installed = tokio::task::spawn_blocking(move || {
+        let db_for_adopt = db.clone();
+        let file_for_adopt = file.clone();
+        let (installed, adopted_revision) = tokio::task::spawn_blocking(move || {
             let _permit = fallback_permit;
             monarr_core::with_byte_verify_transfer_hash(info_hash.as_deref(), || {
-                prepared.install_checked(&src, &dst, proof, authorize)?;
+                let verified_proof = prepared.install_checked(&src, &dst, proof, authorize)?;
                 prepared.installed()?;
-                Ok::<_, MonarrError>(prepared)
+                #[cfg(unix)]
+                let adopted = verified_proof.and_then(|vp| {
+                    db_for_adopt.adopt_staged_file_revision(
+                        &file_for_adopt,
+                        &vp.sha256,
+                        vp.expected_stat,
+                        vp.content_watch.as_ref(),
+                    )
+                });
+                #[cfg(not(unix))]
+                let adopted: Option<monarr_db::MediaRevision> = {
+                    let _ = (&db_for_adopt, &file_for_adopt, verified_proof);
+                    None
+                };
+                Ok::<_, MonarrError>((prepared, adopted))
             })
         })
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))??;
-        let revision = db.capture_file_revision(file).await?;
+        let revision = match adopted_revision {
+            Some(rev) => rev,
+            None => db.capture_file_revision(file).await?,
+        };
         if revision.sha256() != self.sha256 {
             return Err(conflict(&self.destination));
         }
@@ -802,7 +906,7 @@ impl PreparedFile {
         dest_roots: &[PathBuf],
         proof: Option<StagedDigest>,
         authorize: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<VerifiedInstalledProof>> {
         self.validate(source_roots, dest_roots)?;
         self.check_source()?;
         check_spelling(&self.destination, true)?;
@@ -810,12 +914,56 @@ impl PreparedFile {
         authorize()?;
         if !self.destination.try_exists()? {
             self.check(&self.temporary)?;
-            if !proof.is_some_and(|p| p.matches(self)) && digest(&self.temporary)? != self.sha256 {
-                return Err(conflict(&self.temporary));
+            #[cfg(unix)]
+            {
+                if let Some(p) = proof {
+                    let temp_file = StorageEngine::open_source_for_read(&self.temporary, true)?;
+                    let content_watch = monarr_db::InodeWatch::start_content(&temp_file);
+                    let open_matches = temp_file
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && StageStamp::read(&meta) == p.stamp);
+                    if open_matches && p.matches_ref(self) {
+                        self.install_temporary_to_destination(dest_roots)?;
+                        let expected_stat =
+                            (p.stamp.dev, p.stamp.ino, p.stamp.len, p.stamp.modified);
+                        let post_ok = temp_file.metadata().is_ok_and(|meta| {
+                            meta.is_file()
+                                && (
+                                    meta.dev(),
+                                    meta.ino(),
+                                    meta.len(),
+                                    (meta.mtime(), meta.mtime_nsec()),
+                                ) == expected_stat
+                        }) && content_watch
+                            .as_ref()
+                            .is_none_or(monarr_db::InodeWatch::clean);
+                        if post_ok {
+                            return Ok(Some(VerifiedInstalledProof {
+                                sha256: p.sha256,
+                                expected_stat,
+                                _temp_file: temp_file,
+                                content_watch,
+                            }));
+                        }
+                        return Ok(None);
+                    }
+                }
+                if digest(&self.temporary)? != self.sha256 {
+                    return Err(conflict(&self.temporary));
+                }
+                self.install_temporary_to_destination(dest_roots)?;
+                return Ok(None);
             }
-            self.install_temporary_to_destination(dest_roots)?;
+            #[cfg(not(unix))]
+            {
+                let _ = proof;
+                if digest(&self.temporary)? != self.sha256 {
+                    return Err(conflict(&self.temporary));
+                }
+                self.install_temporary_to_destination(dest_roots)?;
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn finish_install(&self) -> Result<()> {
@@ -1088,15 +1236,15 @@ mod tests {
         let file = monarr_db::MediaFileEntry::discovered("movie", dst.clone(), &src.metadata()?);
         let proof = || -> Result<StagedDigest> {
             let f = StorageEngine::open_source_for_read(&staged.temporary, true)?;
-            let watch =
-                monarr_db::InodeWatch::start(&f).ok_or_else(|| conflict(&staged.temporary))?;
+            let watch = monarr_db::InodeWatch::start(&f);
             Ok(StagedDigest {
                 stamp: StageStamp::read(&f.metadata()?),
                 sha256: staged.sha256.clone(),
                 watch,
             })
         };
-        let stamp = proof()?.stamp;
+        let pre_tamper_proof = proof()?;
+        let stamp = pre_tamper_proof.stamp;
         assert_eq!(stamp.precise(), stamp.changed.1 > 0);
         assert!(matches!(
             staged
@@ -1119,10 +1267,19 @@ mod tests {
             .write(true)
             .open(&src)?
             .set_modified(modified)?;
-        // Live watch invalidates any proof captured before the tamper immediately.
+        // Live watch and ctime stamp invalidate any proof captured before the tamper immediately.
         if let Some(p) = initial_proof {
             assert!(!p.matches(&staged));
         }
+        assert!(
+            staged
+                .publish_video_checked(&[], &[], Some(pre_tamper_proof), || Ok(()), &db, &file)
+                .await
+                .is_err(),
+            "TOCTOU mutation after preparation must invalidate StagedDigest and fail closed"
+        );
+        assert!(!dst.exists());
+
         // Restart cannot use the transient proof. Restored mtime is insufficient
         // to authorize installation from a tampered temporary.
         let restored = PreparedFile::from_receipt(
@@ -1136,14 +1293,15 @@ mod tests {
             .is_err());
         assert!(!dst.exists());
 
-        // Simulate an undetectable pre-install metadata collision. The destination
-        // must still be hashed independently and no revision may be returned.
-        assert!(proof()?.matches(&staged));
+        // Pre-placed tampered destination (e.g. crash replay after external tamper)
+        // skips StagedDigest adoption and must still fail full post-install byte verification.
+        fs::hard_link(&src, &dst)?;
         assert!(staged
             .publish_video_checked(&[], &[], Some(proof()?), || Ok(()), &db, &file)
             .await
             .is_err());
-        assert_eq!(fs::read(&dst)?, b"tampered");
+        fs::remove_file(&dst)?;
+
         fs::write(&src, b"original")?;
         File::options()
             .write(true)
@@ -1385,17 +1543,24 @@ mod tests {
             "watched hardlink must return StagedDigest immediately without 2s settle delay"
         );
         read_test_hooks::measure(&staged_hl.temporary);
+        // Exhaust all standalone byte_verify permits while publishing with a valid
+        // StagedDigest to prove publish_video_checked does NOT fall back to a second
+        // full-file read in capture_file_revision!
         let db = Database::open_in_memory()?;
+        let _p1 = db.acquire_byte_verify_permit(true).await?;
+        let _p2 = db.acquire_byte_verify_permit(true).await?;
         let file_hl =
             monarr_db::MediaFileEntry::discovered("movie-hl", dst_hl.clone(), &src_hl.metadata()?);
         let rev_hl = staged_hl
             .publish_video_checked(&[], &[], proof_hl, || Ok(()), &db, &file_hl)
             .await?;
+        drop((_p1, _p2));
         assert_eq!(rev_hl.sha256(), staged_hl.sha256);
+        rev_hl.check_current(&file_hl)?;
         assert_eq!(
             read_test_hooks::measure(&staged_hl.temporary),
             0,
-            "install_checked must reuse watched StagedDigest instead of re-reading temporary"
+            "publish_video_checked must reuse watched StagedDigest with zero extra disk reads"
         );
 
         // 2. Copy mode: copy_to_new_temp_and_sync_with_source_digest hashes source inline
@@ -1458,6 +1623,40 @@ mod tests {
             .await?;
         assert_eq!(rev_rf.sha256(), rev_cp.sha256());
         assert_eq!(fs::read(&dst_rf)?, payload);
+
+        // 4. Split-mount torrent staging (`prepare_for_torrent`): rejects EXDEV when
+        // `allow_cross_mount_copy` is false, and performs a verified copy reusing
+        // StagedDigest when `allow_cross_mount_copy` is true.
+        let src_ex = dir.path().join("download_exdev_torrent.mkv");
+        let dst_ex = dir.path().join("library/movie_exdev_torrent.mkv");
+        fs::write(&src_ex, &payload)?;
+        let id_ex = StorageEngine::inspect_file(&src_ex)?;
+        crate::TEST_EXDEV_SOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(src_ex.clone());
+        let res_disabled =
+            PreparedFile::prepare_for_torrent(&src_ex, &dst_ex, &id_ex, false, &[], &[]);
+        let res_enabled =
+            PreparedFile::prepare_for_torrent(&src_ex, &dst_ex, &id_ex, true, &[], &[]);
+        crate::TEST_EXDEV_SOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&src_ex);
+        assert!(res_disabled.is_err());
+        let (staged_ex, proof_ex) = res_enabled?;
+        assert_ne!(staged_ex.original.ino, staged_ex.staged.ino);
+        let file_ex = monarr_db::MediaFileEntry::discovered(
+            "movie-ex",
+            dst_ex.clone(),
+            &staged_ex.temporary.metadata()?,
+        );
+        let rev_ex = staged_ex
+            .publish_video_checked(&[], &[], proof_ex, || Ok(()), &db, &file_ex)
+            .await?;
+        assert_eq!(rev_ex.sha256(), staged_ex.sha256);
+        assert_eq!(fs::read(&dst_ex)?, payload);
+        assert_eq!(fs::read(&src_ex)?, payload);
         Ok(())
     }
 }

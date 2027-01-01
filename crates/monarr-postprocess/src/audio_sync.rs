@@ -10,36 +10,103 @@ use std::path::Path;
 
 const FRAME_MS: i64 = 50;
 const FRAMES_PER_SECOND: usize = 1000 / FRAME_MS as usize;
+const MAX_MINOR_OVERLAP_MS: i64 = 2_000;
+const MERGE_SHORT_CUE_GAP_MS: i64 = 100;
 #[cfg(test)]
 const FRAME_BYTES: usize = 8000 * 2 / FRAMES_PER_SECOND;
 
-fn timeline(srt: &str) -> Result<Vec<Timestamp>> {
+/// Parse and repair subtitle cues for audio sync:
+/// returns `(raw_clamped_cues_for_rendering, merged_disjoint_cues_for_scoring)`.
+fn prepare_timelines(srt: &str) -> Result<(Vec<Timestamp>, Vec<Timestamp>)> {
     if srt.len() > 1024 * 1024 || srt.lines().count() > 8 * MAX_CUES {
         return Err(MonarrError::Policy(
             "audio sync subtitle limit exceeded".into(),
         ));
     }
-    let times = timestamps(srt)?;
-    // Prefix scoring counts each frame once. Overlapping cues, too few
-    // pauses and very short intervals produce unreliable energy matches.
-    if times.len() < 10
-        || times
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|cue| cue[1].ms - cue[0].ms < 200)
-        || times[1..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|gap| gap[1].ms < gap[0].ms)
-        || pauses(&times) < 4
-    {
+    let mut clamped = timestamps(srt)?;
+    if clamped.len() < 10 {
         return Err(MonarrError::Parse(
             "audio sync requires distinct, complete and ordered subtitle cues".into(),
         ));
     }
-    Ok(times)
+
+    // Clamp minor timestamp overlaps (`cue[i].end > cue[i+1].start` up to 2s) while
+    // rejecting severely unordered or overlapping cues.
+    let cue_count = clamped.len() / 2;
+    for i in 0..cue_count.saturating_sub(1) {
+        let start = clamped[2 * i].ms;
+        let end = clamped[2 * i + 1].ms;
+        let next_start = clamped[2 * (i + 1)].ms;
+        if next_start < start || end - next_start > MAX_MINOR_OVERLAP_MS {
+            return Err(MonarrError::Parse(
+                "audio sync requires distinct, complete and ordered subtitle cues".into(),
+            ));
+        }
+        if end > next_start {
+            if next_start > start {
+                clamped[2 * i + 1].ms = next_start;
+            } else {
+                let split = (start + 1).min(MAX_TIME);
+                clamped[2 * i + 1].ms = split;
+                if clamped[2 * (i + 1) + 1].ms > split {
+                    clamped[2 * (i + 1)].ms = split;
+                }
+            }
+        }
+    }
+
+    // Merge touching or `<200ms` ultra-short cues across syllable micro-gaps (`<= 100ms`)
+    // so prefix energy scoring never double-counts frames or rejects valid real-world SRTs.
+    let mut merged: Vec<[Timestamp; 2]> = Vec::with_capacity(cue_count);
+    for pair in clamped.as_chunks::<2>().0 {
+        let cur_short = pair[1].ms - pair[0].ms < 200;
+        if let Some(prev) = merged.last_mut() {
+            let prev_short = prev[1].ms - prev[0].ms < 200;
+            let gap = pair[0].ms - prev[1].ms;
+            if gap < 0 || ((prev_short || cur_short) && gap <= MERGE_SHORT_CUE_GAP_MS) {
+                if pair[1].ms > prev[1].ms {
+                    prev[1] = pair[1].clone();
+                }
+                continue;
+            }
+        }
+        merged.push([pair[0].clone(), pair[1].clone()]);
+    }
+
+    // If plenty of `>= 200ms` dialogue cues exist, filter isolated `< 200ms` flashes from
+    // onset/scoring intervals while preserving them in `clamped` for final SRT rendering.
+    let filtered: Vec<Timestamp> = merged
+        .iter()
+        .filter(|cue| cue[1].ms - cue[0].ms >= 200)
+        .flat_map(|cue| [cue[0].clone(), cue[1].clone()])
+        .collect();
+    let scoring = if filtered.len() >= 10 && pauses(&filtered) >= 4 {
+        filtered
+    } else {
+        // Compact tracks where one of the dialogue cues itself is `< 200ms`:
+        // pad its scoring window to up to 200ms without crossing the next cue.
+        for i in 0..merged.len() {
+            let s = merged[i][0].ms;
+            let e = merged[i][1].ms;
+            if e - s < 200 {
+                let cap = merged.get(i + 1).map_or(MAX_TIME, |next| next[0].ms);
+                merged[i][1].ms = (s + 200).min(cap).max(e);
+            }
+        }
+        merged.into_iter().flatten().collect()
+    };
+
+    if scoring.len() < 10 || pauses(&scoring) < 4 {
+        return Err(MonarrError::Parse(
+            "audio sync requires distinct, complete and ordered subtitle cues".into(),
+        ));
+    }
+    Ok((clamped, scoring))
+}
+
+#[cfg(test)]
+fn timeline(srt: &str) -> Result<Vec<Timestamp>> {
+    Ok(prepare_timelines(srt)?.1)
 }
 
 fn pauses(times: &[Timestamp]) -> usize {
@@ -92,12 +159,15 @@ fn active_prefix(energies: &[u32]) -> Result<Vec<u32>> {
 
 fn frames(times: &[Timestamp], fit: Fit) -> Vec<(i64, i64)> {
     let frame = |ms| (fit.apply(ms) + FRAME_MS / 2) / FRAME_MS;
-    times
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|cue| (frame(cue[0].ms), frame(cue[1].ms)))
-        .collect()
+    let mut out = Vec::with_capacity(times.len() / 2);
+    let mut prev_end = i64::MIN;
+    for cue in times.as_chunks::<2>().0 {
+        let start = frame(cue[0].ms).max(prev_end);
+        let end = frame(cue[1].ms).max(start);
+        prev_end = end;
+        out.push((start, end));
+    }
+    out
 }
 
 fn duration(intervals: &[(i64, i64)]) -> i64 {
@@ -240,14 +310,17 @@ pub(crate) async fn align(
     max_offset_ms: i64,
     stream_index: u32,
 ) -> Result<(String, i64, f64)> {
-    let times = timeline(srt)?;
+    let (render_times, scoring_times) = prepare_timelines(srt)?;
     let max_offset_ms = max_offset_ms.clamp(0, SEARCH_MS);
-    let seconds = (times[times.len() - 1].ms + max_offset_ms + 999).min(MAX_TIME) / 1000;
+    let last_ms = render_times[render_times.len() - 1]
+        .ms
+        .max(scoring_times[scoring_times.len() - 1].ms);
+    let seconds = (last_ms + max_offset_ms + 999).min(MAX_TIME) / 1000;
     let energies = decode(video, seconds, stream_index).await?;
     let active = active_prefix(&energies)?;
     let speech = speech_intervals(&active);
     let aligned = if let Some(split) =
-        crate::sync_timeline::align_sections(srt, &times, &speech, max_offset_ms)?
+        crate::sync_timeline::align_sections(srt, &render_times, &speech, max_offset_ms)?
     {
         let corrected = timestamps(&split.0)?;
         if corrected.last().unwrap().ms > energies.len() as i64 * FRAME_MS {
@@ -255,9 +328,9 @@ pub(crate) async fn align(
         }
         split
     } else {
-        let fit = estimate_active(&times, &active, max_offset_ms).await?;
-        crate::sync_timeline::guard_global(&times, &speech, fit)?;
-        render(srt, &times, fit, max_offset_ms)?
+        let fit = estimate_active(&scoring_times, &active, max_offset_ms).await?;
+        crate::sync_timeline::guard_global(&scoring_times, &speech, fit)?;
+        render(srt, &render_times, fit, max_offset_ms)?
     };
     if aligned.0.len() > 1024 * 1024 {
         return Err(MonarrError::Policy(
@@ -702,5 +775,76 @@ pub(crate) mod tests {
         assert!(result.error.unwrap().contains("changed during sync"));
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), edited);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn aligns_sub_200ms_and_slightly_overlapping_srt_cues_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("OverlapShort.wav");
+        let sidecar = dir.path().join("OverlapShort.en.srt");
+        // Cue 1 slightly overlaps Cue 1b (`04,120 > 04,000`), Cue 1b is `< 200ms` (`140ms`),
+        // and Cue 3b is an isolated `< 100ms` (`80ms`) exclamation flash.
+        let messy_srt = "\
+1\n00:00:03,000 --> 00:00:04,120\nHello\n\n\
+2\n00:00:04,000 --> 00:00:04,140\nthere!\n\n\
+3\n00:00:06,000 --> 00:00:08,180\nHow are you?\n\n\
+4\n00:00:08,000 --> 00:00:08,150\nhm?\n\n\
+5\n00:00:10,000 --> 00:00:11,000\nGood.\n\n\
+6\n00:00:12,500 --> 00:00:12,580\nOh!\n\n\
+7\n00:00:15,000 --> 00:00:17,000\nAnd you?\n\n\
+8\n00:00:19,000 --> 00:00:20,000\nFine.\n";
+
+        write_bursts(&audio, &activity(1250));
+        std::fs::write(&sidecar, messy_srt).unwrap();
+
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let engine = SubtitleSyncEngine::new(
+            admission,
+            budget,
+            &SubtitlesModuleConfig {
+                allow_audio_sync: true,
+                ..Default::default()
+            },
+        )
+        .with_mode(SyncMode::RustAudioOnly);
+
+        let outcome = engine.sync_sidecar(&audio, &sidecar, None).await;
+        assert!(
+            outcome.synced,
+            "expected messy SRT to align cleanly: {outcome:?}"
+        );
+        assert_eq!(outcome.sync_offset_ms, Some(1250));
+
+        let aligned = std::fs::read_to_string(&sidecar).unwrap();
+        // Every original cue line (including `<200ms` cues) is preserved, and all overlaps are repaired.
+        for text in [
+            "Hello",
+            "there!",
+            "How are you?",
+            "hm?",
+            "Good.",
+            "Oh!",
+            "And you?",
+            "Fine.",
+        ] {
+            assert!(
+                aligned.contains(text),
+                "missing cue text '{text}' in:\n{aligned}"
+            );
+        }
+        let parsed = timestamps(&aligned).unwrap();
+        assert_eq!(parsed.len(), 16);
+        for cue in parsed.as_chunks::<2>().0 {
+            assert!(cue[1].ms > cue[0].ms, "cue must have positive duration");
+        }
+        for gap in parsed[1..].as_chunks::<2>().0 {
+            assert!(
+                gap[1].ms >= gap[0].ms,
+                "rendered SRT must clamp minor overlaps: prev_end={} > next_start={}",
+                gap[0].ms,
+                gap[1].ms
+            );
+        }
     }
 }

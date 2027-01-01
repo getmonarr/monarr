@@ -1,6 +1,6 @@
 use crate::{collect_rows, Database, ProtectedInodeRaw};
 use monarr_core::{ByteVerificationAdmission, ByteVerifyPermit, InodeStats, MonarrError, Result};
-use rusqlite::{params, Connection};
+use rusqlite::Connection;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -876,17 +876,154 @@ impl Database {
     }
 
     pub async fn backup_into(&self, dest: &Path) -> Result<()> {
-        self.backup_into_with(dest, |conn, tmp_str| {
-            conn.execute("VACUUM INTO ?1", params![tmp_str])
-                .map(|_| ())
-                .map_err(|e| MonarrError::Database(format!("VACUUM INTO failed: {e}")))
+        const BACKUP_PAGES_PER_STEP: std::os::raw::c_int = 128;
+
+        self.stage_backup_into(dest, |db, tmp_path, actor_guard| async move {
+            let open_path = tmp_path.clone();
+            let dst_conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+                {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    opts.open(&open_path)?;
+                }
+                let dst = Connection::open(&open_path).map_err(|e| {
+                    MonarrError::Database(format!("open staged backup failed: {e}"))
+                })?;
+                dst.execute_batch(
+                    "PRAGMA locking_mode = EXCLUSIVE;
+                     PRAGMA journal_mode = OFF;
+                     PRAGMA synchronous = OFF;",
+                )
+                .map_err(|e| {
+                    MonarrError::Database(format!("configure staged backup failed: {e}"))
+                })?;
+                Ok(dst)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("backup open join failed: {e}")))??;
+
+            let shutdown = Arc::clone(&db.actor.shutdown);
+            let dst_conn = db
+                .with_conn_background(move |src_conn| {
+                    let _keep_stage_alive = actor_guard;
+                    let mut dst_conn = dst_conn;
+                    {
+                        let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)
+                            .map_err(|e| {
+                                MonarrError::Database(format!("online backup init failed: {e}"))
+                            })?;
+                        let mut busy_retries = 0u32;
+                        loop {
+                            if shutdown.requested() {
+                                return Err(MonarrError::Database(
+                                    "online backup aborted during shutdown".into(),
+                                ));
+                            }
+                            match backup.step(BACKUP_PAGES_PER_STEP).map_err(|e| {
+                                MonarrError::Database(format!("online backup step failed: {e}"))
+                            })? {
+                                rusqlite::backup::StepResult::Done => break,
+                                rusqlite::backup::StepResult::More => {
+                                    busy_retries = 0;
+                                    std::thread::yield_now();
+                                }
+                                rusqlite::backup::StepResult::Busy
+                                | rusqlite::backup::StepResult::Locked => {
+                                    busy_retries = busy_retries.saturating_add(1);
+                                    if busy_retries > 250 {
+                                        return Err(MonarrError::Database(
+                                            "online backup contended beyond retry budget".into(),
+                                        ));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                _ => {
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                    }
+                    Ok(dst_conn)
+                })
+                .await?;
+
+            let verify_path = tmp_path;
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                dst_conn.close().map_err(|(_, e)| {
+                    MonarrError::Database(format!("closing staged backup failed: {e}"))
+                })?;
+                let meta = std::fs::symlink_metadata(&verify_path)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(MonarrError::Database(format!(
+                        "refusing non-regular staged backup '{}'",
+                        verify_path.display()
+                    )));
+                }
+                let ro_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let verify = Connection::open_with_flags(&verify_path, ro_flags).map_err(|e| {
+                    MonarrError::Database(format!("verify staged backup open failed: {e}"))
+                })?;
+                Self::register_sqlite_functions(&verify)?;
+                let check: String = verify
+                    .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
+                    .map_err(|e| {
+                        MonarrError::Database(format!("verify staged backup quick_check: {e}"))
+                    })?;
+                if !check.eq_ignore_ascii_case("ok") {
+                    return Err(MonarrError::Database(format!(
+                        "staged backup failed quick_check: {check}"
+                    )));
+                }
+                let _schema_rows: i64 = verify
+                    .query_row("SELECT count(*) FROM sqlite_schema;", [], |r| r.get(0))
+                    .map_err(|e| {
+                        MonarrError::Database(format!("verify staged backup schema: {e}"))
+                    })?;
+                verify.close().map_err(|(_, e)| {
+                    MonarrError::Database(format!("closing verified backup failed: {e}"))
+                })?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(format!("backup verify join failed: {e}")))?
         })
         .await
     }
 
-    pub(crate) async fn backup_into_with<F>(&self, dest: &Path, vacuum_fn: F) -> Result<()>
+    #[cfg(test)]
+    pub(crate) async fn backup_into_with<F>(&self, dest: &Path, backup_fn: F) -> Result<()>
     where
         F: FnOnce(&mut Connection, String) -> Result<()> + Send + 'static,
+    {
+        self.stage_backup_into(dest, |db, tmp_path, actor_guard| async move {
+            let tmp_str = tmp_path
+                .to_str()
+                .ok_or_else(|| {
+                    MonarrError::Database(format!(
+                        "backup staging path '{}' is not valid UTF-8",
+                        tmp_path.display()
+                    ))
+                })?
+                .to_owned();
+            db.with_conn_background(move |conn| {
+                let _keep_stage_alive = actor_guard;
+                backup_fn(conn, tmp_str)
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn stage_backup_into<F, Fut>(&self, dest: &Path, run_stage: F) -> Result<()>
+    where
+        F: FnOnce(Self, PathBuf, Arc<StagingDirGuard>) -> Fut,
+        Fut: Future<Output = Result<()>>,
     {
         match tokio::fs::symlink_metadata(dest).await {
             Ok(meta) => {
@@ -942,22 +1079,6 @@ impl Database {
             }
         }
 
-        struct StagingDirGuard {
-            path: std::sync::Mutex<Option<PathBuf>>,
-        }
-        impl StagingDirGuard {
-            fn disarm(&self) -> Option<PathBuf> {
-                self.path.lock().unwrap_or_else(|e| e.into_inner()).take()
-            }
-        }
-        impl Drop for StagingDirGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.disarm() {
-                    let _ = std::fs::remove_dir_all(p);
-                }
-            }
-        }
-
         let staging_dir = parent.join(format!(".monarr-bak-stage-{}", Uuid::new_v4().simple()));
         {
             let mut builder = tokio::fs::DirBuilder::new();
@@ -978,23 +1099,16 @@ impl Database {
         });
 
         let tmp_path = staging_dir.join("snapshot.db");
-        let tmp_str = tmp_path
-            .to_str()
-            .ok_or_else(|| {
-                MonarrError::Database(format!(
-                    "backup staging path '{}' is not valid UTF-8",
-                    tmp_path.display()
-                ))
-            })?
-            .to_owned();
+        let _ = tmp_path.to_str().ok_or_else(|| {
+            MonarrError::Database(format!(
+                "backup staging path '{}' is not valid UTF-8",
+                tmp_path.display()
+            ))
+        })?;
         // Hold a clone inside the actor closure so cancelling the awaiting future
-        // cannot delete staging_dir while SQLite is still writing VACUUM INTO.
+        // cannot delete staging_dir while SQLite is still writing the staged snapshot.
         let actor_guard = Arc::clone(&guard);
-        self.with_conn(move |conn| {
-            let _keep_stage_alive = actor_guard;
-            vacuum_fn(conn, tmp_str)
-        })
-        .await?;
+        run_stage(self.clone(), tmp_path.clone(), actor_guard).await?;
 
         #[cfg(unix)]
         {
@@ -1037,9 +1151,28 @@ impl Database {
     }
 }
 
+struct StagingDirGuard {
+    path: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl StagingDirGuard {
+    fn disarm(&self) -> Option<PathBuf> {
+        self.path.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.disarm() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     fn db_err(err: rusqlite::Error) -> MonarrError {
         MonarrError::Database(err.to_string())
@@ -1246,5 +1379,89 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stepped_backup_into_preserves_exclusive_locking_zero_shm_and_opens_cleanly(
+    ) -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db_path = tmp.path().join("monarr.db");
+        let shm_path = tmp.path().join("monarr.db-shm");
+        let backup_dir = tmp.path().join("backups");
+        let backup_path = backup_dir.join("online-snapshot.db");
+
+        let db = Database::open(&db_path)?;
+
+        // Seed >256 pages (>1 MiB) of uncheckpointed WAL rows so Backup::step(128)
+        // exercises multiple stepped batches while WAL frames remain uncheckpointed.
+        db.with_conn(|conn| {
+            let mode: String = conn
+                .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            assert_eq!(mode.to_ascii_lowercase(), "exclusive");
+
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let blob = "x".repeat(4096);
+            for i in 0..320 {
+                tx.execute(
+                    "INSERT INTO kv_settings (key, value_json, updated_at)
+                     VALUES (?1, ?2, '2027-01-01T00:00:00Z')",
+                    params![
+                        format!("stepped.backup.row.{i:04}"),
+                        serde_json::to_string(&blob).unwrap()
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+        assert!(!shm_path.exists(), "source DB must never materialize -shm");
+
+        db.backup_into(&backup_path).await?;
+
+        // Source DB MUST remain in PRAGMA locking_mode = EXCLUSIVE with zero -shm file.
+        let post_mode: String = db
+            .with_conn(|conn| {
+                conn.query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                    .map_err(db_err)
+            })
+            .await?;
+        assert_eq!(post_mode.to_ascii_lowercase(), "exclusive");
+        assert!(
+            !shm_path.exists(),
+            "online stepped backup must leave zero -shm files on live DB"
+        );
+        for suffix in ["-shm", "-wal", "-journal"] {
+            assert!(
+                !backup_dir
+                    .join(format!("online-snapshot.db{suffix}"))
+                    .exists(),
+                "backup destination must not leave {suffix} sidecar"
+            );
+        }
+
+        // Verify the backup opens cleanly read-only, passes integrity_check, and has all 320 rows.
+        let reopened =
+            Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_err)?;
+        Database::register_sqlite_functions(&reopened)?;
+        let integrity: String = reopened
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .map_err(db_err)?;
+        assert_eq!(integrity.to_ascii_lowercase(), "ok");
+        let count: i64 = reopened
+            .query_row(
+                "SELECT count(*) FROM kv_settings WHERE key LIKE 'stepped.backup.row.%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        assert_eq!(count, 320);
+
+        db.close_for_shutdown().await?;
+        assert!(!shm_path.exists());
+        Ok(())
     }
 }

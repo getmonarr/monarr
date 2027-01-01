@@ -21,6 +21,65 @@ fn setting(key: &str, fallback: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback.into())
 }
+
+const DOCKER_SOCKET_CANDIDATES: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+
+/// Inspect candidate Docker socket paths quietly (`debug`-only when absent or non-socket)
+/// and return a supplementary group GID only when a real Unix socket with a distinct
+/// non-root group is mounted.
+fn supplementary_docker_socket_gid(candidates: &[&Path], target_gid: u32) -> Option<u32> {
+    use std::os::unix::fs::FileTypeExt;
+
+    for sock in candidates {
+        match fs::metadata(sock) {
+            Ok(m) if m.file_type().is_socket() => {
+                let sock_gid = m.gid();
+                if sock_gid != 0 && sock_gid != target_gid {
+                    return Some(sock_gid);
+                }
+                return None;
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    path = %sock.display(),
+                    "ignoring non-socket path at Docker socket candidate"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(
+                    path = %sock.display(),
+                    "Docker socket not mounted; running in standard non-Docker-socket mode"
+                );
+            }
+            Err(e) => {
+                tracing::debug!(
+                    path = %sock.display(),
+                    error = %e,
+                    "skipping inaccessible Docker socket candidate"
+                );
+            }
+        }
+    }
+    None
+}
+
+fn normalize_container_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args.first().is_some_and(|v| {
+        v == "monarr"
+            || Path::new(v)
+                .file_name()
+                .is_some_and(|name| name == "monarr")
+    }) {
+        args.remove(0);
+        if args.first().is_some_and(|v| v == "container-init") {
+            args.remove(0);
+        }
+    }
+    if args.is_empty() {
+        args.push("serve".into());
+    }
+    args
+}
 fn reject_link(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Ok(m) => ensure!(!m.is_symlink(), "refusing symlink at {}", path.display()),
@@ -187,12 +246,11 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
         if !uid.is_root() || gid.as_raw() != 0 {
             #[cfg(target_os = "linux")]
             {
-                use std::os::unix::fs::FileTypeExt;
+                let sock_paths: Vec<&Path> =
+                    DOCKER_SOCKET_CANDIDATES.iter().map(Path::new).collect();
                 let mut groups = Vec::new();
-                if let Ok(m) = fs::metadata("/run/docker.sock") {
-                    if m.file_type().is_socket() && m.gid() != 0 && m.gid() != gid.as_raw() {
-                        groups.push(Gid::from_raw(m.gid()));
-                    }
+                if let Some(sock_gid) = supplementary_docker_socket_gid(&sock_paths, gid.as_raw()) {
+                    groups.push(Gid::from_raw(sock_gid));
                 }
                 unistd::setgroups(&groups)?;
                 unistd::setgid(gid)?;
@@ -203,15 +261,14 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
                 );
             }
             #[cfg(not(target_os = "linux"))]
-            anyhow::bail!("container identity changes require Linux");
+            {
+                let _ = supplementary_docker_socket_gid;
+                let _ = DOCKER_SOCKET_CANDIDATES;
+                anyhow::bail!("container identity changes require Linux");
+            }
         }
     }
-    if args.first().is_some_and(|v| v == "monarr") {
-        args.remove(0);
-    }
-    if args.is_empty() {
-        args.push("serve".into());
-    }
+    args = normalize_container_args(args);
     let first = args[0].to_string_lossy();
     use clap::CommandFactory;
     let monarr = first.starts_with('-')
@@ -279,4 +336,64 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
         .env("MONARR_BIND", bind)
         .exec()
         .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn absent_or_non_socket_docker_sock_returns_none_quietly_and_real_socket_detects_gid() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_var = dir.path().join("var_run_docker.sock");
+        let missing_run = dir.path().join("run_docker.sock");
+        assert_eq!(
+            supplementary_docker_socket_gid(&[&missing_var, &missing_run], 1000),
+            None
+        );
+
+        // Regular file or directory at candidate path must be ignored quietly.
+        let fake_file = dir.path().join("regular.sock");
+        fs::write(&fake_file, b"not a socket").unwrap();
+        assert_eq!(supplementary_docker_socket_gid(&[&fake_file], 1000), None);
+
+        // Real Unix domain socket: returns None when target_gid matches socket gid,
+        // and Some(gid) when socket gid is non-zero and distinct from target_gid.
+        let sock_path = dir.path().join("docker.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_gid = fs::metadata(&sock_path).unwrap().gid();
+        assert_eq!(
+            supplementary_docker_socket_gid(&[&missing_var, &sock_path], sock_gid),
+            None
+        );
+        if sock_gid != 0 {
+            assert_eq!(
+                supplementary_docker_socket_gid(&[&missing_var, &sock_path], sock_gid + 1),
+                Some(sock_gid)
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_container_args_handles_default_serve_and_binary_prefixes() {
+        let to_os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(normalize_container_args(to_os(&[])), to_os(&["serve"]));
+        assert_eq!(
+            normalize_container_args(to_os(&["serve"])),
+            to_os(&["serve"])
+        );
+        assert_eq!(
+            normalize_container_args(to_os(&["/monarr", "serve"])),
+            to_os(&["serve"])
+        );
+        assert_eq!(
+            normalize_container_args(to_os(&["/monarr", "container-init", "serve"])),
+            to_os(&["serve"])
+        );
+        assert_eq!(
+            normalize_container_args(to_os(&["healthcheck"])),
+            to_os(&["healthcheck"])
+        );
+    }
 }

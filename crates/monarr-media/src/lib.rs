@@ -601,6 +601,9 @@ impl MediaManager {
         let http = monarr_kernel::HttpClientPool::shared()
             .no_redirect_ssrf()
             .clone();
+        if cfg.allow_cross_mount_torrent_copy {
+            storage.set_allow_cross_mount_torrent_copy(true);
+        }
         let tmdb_init = cfg.tmdb_api_key.clone();
         let (cfg_watch, _) = tokio::sync::watch::channel(0u64);
         Self {
@@ -738,9 +741,26 @@ impl MediaManager {
 
     pub fn update_media_config(&self, next: MediaConfig) {
         let next_tmdb = next.tmdb_api_key.clone();
+        if next.allow_cross_mount_torrent_copy {
+            self.storage.set_allow_cross_mount_torrent_copy(true);
+        }
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = next;
         *self.tmdb_api_key.write().unwrap_or_else(|e| e.into_inner()) = next_tmdb;
         self.cfg_watch.send_modify(|gen| *gen = gen.wrapping_add(1));
+    }
+
+    #[must_use]
+    pub fn allow_cross_mount_torrent_copy(&self) -> bool {
+        self.media_cfg().allow_cross_mount_torrent_copy
+            || self.storage.allow_cross_mount_torrent_copy()
+    }
+
+    pub fn set_allow_cross_mount_torrent_copy(&self, allow: bool) {
+        self.storage.set_allow_cross_mount_torrent_copy(allow);
+        self.cfg
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_cross_mount_torrent_copy = allow;
     }
 
     pub(crate) fn subscribe_media_cfg(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -1131,21 +1151,24 @@ impl MediaManager {
 
     // The manager's configured mode is a general library preference. Known
     // torrent payloads must retain their original inode regardless of that
-    // preference. An explicit low-level storage Copy still fails closed.
-    fn catalog_staging_mode(
+    // preference unless `allow_cross_mount_torrent_copy` is opted in and `link`
+    // encounters `EXDEV` across mount boundaries.
+    fn catalog_staging_mode_with_cross_mount(
         origin: monarr_storage::ImportOrigin,
         mode: ImportMode,
+        allow_cross_mount_torrent_copy: bool,
     ) -> Result<ImportMode> {
         if origin == monarr_storage::ImportOrigin::Torrent
             && matches!(mode, ImportMode::Copy | ImportMode::Reflink)
         {
             warn!(
                 configured_mode = ?mode,
-                "using a strict hardlink for torrent publication to preserve seeding"
+                allow_cross_mount_torrent_copy,
+                "using hardlink-first staging for torrent publication to preserve seeding"
             );
             return Ok(ImportMode::Hardlink);
         }
-        origin.staging_mode(mode)
+        origin.staging_mode_with_cross_mount(mode, allow_cross_mount_torrent_copy)
     }
 
     pub(crate) async fn import_file_confined(
@@ -1162,13 +1185,17 @@ impl MediaManager {
         self.storage
             .ensure_public_paths(&[source_path, dest_path])
             .await?;
+        let allow_cross_mount = self.allow_cross_mount_torrent_copy();
+        if allow_cross_mount {
+            self.storage.set_allow_cross_mount_torrent_copy(true);
+        }
         let mode = self.effective_import_mode(source_path, source_info_hash.as_deref());
         let mode = if matches!(mode, ImportMode::Copy | ImportMode::Reflink) {
             let origin = self
                 .storage
                 .import_origin(source_path, source_info_hash.as_deref())
                 .await?;
-            Self::catalog_staging_mode(origin, mode)?
+            Self::catalog_staging_mode_with_cross_mount(origin, mode, allow_cross_mount)?
         } else {
             mode
         };

@@ -1502,7 +1502,7 @@ impl Database {
 
     pub async fn prune_watch_events_older_than(&self, cutoff: DateTime<Utc>) -> Result<usize> {
         let cutoff_s = cutoff.to_rfc3339();
-        self.with_conn(move |conn| {
+        self.with_conn_background(move |conn| {
             let n = conn
                 .execute(
                     "DELETE FROM watch_events WHERE julianday(watched_at) < julianday(?1)",

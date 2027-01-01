@@ -639,6 +639,83 @@ impl Database {
         .await
     }
 
+    /// Adopt an already-computed SHA-256 digest from an atomic staging publication
+    /// with zero redundant disk byte reads when `O_NOFOLLOW` `fstat`/`lstat` confirms
+    /// `(dev, ino, size, mtime)` is unchanged across installation and any active
+    /// `content_watch` remains clean. Returns `None` on any metadata drift or race so
+    /// the caller falls back to a full `capture_file_revision` read.
+    pub fn adopt_staged_file_revision(
+        &self,
+        file: &MediaFileEntry,
+        sha256_hex: &str,
+        expected_stat: (u64, u64, u64, (i64, i64)),
+        content_watch: Option<&InodeWatch>,
+    ) -> Option<Revision> {
+        if sha256_hex.len() != 64 {
+            return None;
+        }
+        let mut digest = Vec::with_capacity(32);
+        for chunk in sha256_hex.as_bytes().as_chunks::<2>().0 {
+            let s = std::str::from_utf8(chunk).ok()?;
+            digest.push(u8::from_str_radix(s, 16).ok()?);
+        }
+        if content_watch.is_some_and(|w| !w.clean()) {
+            return None;
+        }
+        let named_before = file.path.symlink_metadata().ok()?;
+        if !named_before.is_file() || !matches_entry(&named_before, file) {
+            return None;
+        }
+        let token = stamp(&named_before);
+        let handle = open_regular(file)?;
+        let opened = handle.metadata().ok()?;
+        let named_after = file.path.symlink_metadata().ok()?;
+        if !matches_entry(&opened, file)
+            || !matches_entry(&named_after, file)
+            || stamp(&opened) != token
+            || stamp(&named_after) != token
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let actual = (
+                opened.dev(),
+                opened.ino(),
+                opened.len(),
+                (opened.mtime(), opened.mtime_nsec()),
+            );
+            if actual != expected_stat {
+                return None;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = expected_stat;
+            return None;
+        }
+        let watch = precise_identity(&opened)
+            .then(|| recent::Watch::start(&handle))
+            .flatten();
+        if content_watch.is_some_and(|w| !w.clean()) {
+            return None;
+        }
+        let recheck_opened = handle.metadata().ok()?;
+        let recheck_named = file.path.symlink_metadata().ok()?;
+        if stamp(&recheck_opened) != token || stamp(&recheck_named) != token {
+            return None;
+        }
+        let revision = Revision { digest, token };
+        if let Some(watch) = watch {
+            if !watch.clean() {
+                return None;
+            }
+            self.actor.recent_revisions.remember(&revision, watch);
+        }
+        Some(revision)
+    }
+
     async fn load_file_baseline(&self, file_id: &str) -> Result<Option<Revision>> {
         let id = file_id.to_owned();
         self.with_conn_background(move |conn| {

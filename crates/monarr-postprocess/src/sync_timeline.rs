@@ -47,6 +47,7 @@ impl Fit {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Timestamp {
     pub(super) ms: i64,
     span: Range<usize>,
@@ -120,7 +121,7 @@ fn parse_timestamps(srt: &str) -> Result<Vec<Timestamp>> {
                 let first = timestamp(left.trim(), pos + left.len() - left.trim_start().len())?;
                 let token = right.split_whitespace().next().ok_or_else(invalid)?;
                 let last = timestamp(token, pos + raw.len() - right.trim_start().len())?;
-                if first.ms < previous || last.ms - first.ms < 100 || right.contains("-->") {
+                if first.ms < previous || last.ms <= first.ms || right.contains("-->") {
                     return Err(invalid());
                 }
                 previous = first.ms;
@@ -281,9 +282,7 @@ fn replace_times(
     max_offset_ms: i64,
     corrected: impl Fn(usize, i64) -> i64,
 ) -> Result<String> {
-    let mut out = String::with_capacity(target_srt.len());
-    let vtt = is_webvtt(target_srt);
-    let mut cursor = 0;
+    let mut aligned_ms = Vec::with_capacity(times.len());
     for (index, t) in times.iter().enumerate() {
         let aligned = corrected(index, t.ms);
         if !(0..=MAX_TIME).contains(&aligned) || (aligned - t.ms).abs() > max_offset_ms {
@@ -291,6 +290,36 @@ fn replace_times(
                 "sync exceeds timestamp or shift limits".into(),
             ));
         }
+        aligned_ms.push(aligned);
+    }
+    let cue_count = aligned_ms.len() / 2;
+    for cue_idx in 0..cue_count {
+        let start = aligned_ms[2 * cue_idx];
+        let mut end = aligned_ms[2 * cue_idx + 1];
+        if end <= start {
+            end = (start + 1).min(MAX_TIME);
+            aligned_ms[2 * cue_idx + 1] = end;
+        }
+        if cue_idx + 1 < cue_count {
+            let next_start = aligned_ms[2 * (cue_idx + 1)];
+            if end > next_start {
+                if next_start > start {
+                    aligned_ms[2 * cue_idx + 1] = next_start;
+                } else {
+                    let clamped_end = (start + 1).min(MAX_TIME);
+                    aligned_ms[2 * cue_idx + 1] = clamped_end;
+                    if aligned_ms[2 * (cue_idx + 1) + 1] > clamped_end {
+                        aligned_ms[2 * (cue_idx + 1)] = clamped_end;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(target_srt.len());
+    let vtt = is_webvtt(target_srt);
+    let mut cursor = 0;
+    for (t, aligned) in times.iter().zip(aligned_ms) {
         if aligned != t.ms {
             out.push_str(&target_srt[cursor..t.span.start]);
             let mut stamp = format_srt_timestamp_ms(aligned);
