@@ -5,13 +5,9 @@ use serde_json::Value;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::Output;
-#[cfg(any(test, feature = "reference-tools"))]
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
-#[cfg(any(test, feature = "reference-tools"))]
 use tokio::io::{AsyncRead, AsyncReadExt};
-#[cfg(any(test, feature = "reference-tools"))]
 use tokio::process::Command;
 
 pub mod audio;
@@ -34,6 +30,7 @@ pub mod publish;
 mod standalone;
 pub mod transcode;
 pub mod transport;
+pub mod trickplay;
 pub mod verify;
 mod video;
 mod vorbis;
@@ -47,7 +44,6 @@ pub use middle_frame::{
     verify_audio_middle_frame, MiddleFrameCodec, MiddleFrameError, MiddleFrameProof,
 };
 
-#[cfg(any(test, feature = "reference-tools"))]
 const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "PATH",
     "LANG",
@@ -57,10 +53,8 @@ const SAFE_CHILD_ENV_KEYS: &[&str] = &[
     "DYLD_FALLBACK_LIBRARY_PATH",
 ];
 
-#[cfg(any(test, feature = "reference-tools"))]
 const SAFE_FFPROBE_FORMAT_WHITELIST: &str = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,mpeg,mpegts,mpegps,flv,ogg,flac,mp3,wav,aac,ac3,eac3,dts,truehd,aiff,ape,wv,tta,mxf,rm,ogv";
 
-#[cfg(any(test, feature = "reference-tools"))]
 /// Build a `tokio::process::Command` for external media tools with the daemon environment
 /// cleared and only minimal non-secret runtime variables forwarded (`LC_ALL=C`, plus `PATH`,
 /// `LANG`, `TMPDIR`, and dynamic-loader library paths when set).
@@ -76,7 +70,6 @@ pub(crate) fn sanitized_command(bin: &Path) -> Command {
     cmd
 }
 
-#[cfg(any(test, feature = "reference-tools"))]
 /// Explicitly terminate and reap a child process on timeout, pipe-limit overflow, or read error.
 pub(crate) async fn kill_and_reap(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
@@ -186,13 +179,14 @@ impl Default for Mp4Timing {
 }
 
 impl Mp4Timing {
-    pub async fn for_ffprobe(_bin: &Path) -> Self {
-        Self::default()
+    pub async fn for_ffprobe(bin: &Path) -> Self {
+        if bin.as_os_str().is_empty() {
+            Self::default()
+        } else {
+            Self::reference_timing(bin).await
+        }
     }
-}
 
-#[cfg(test)]
-impl Mp4Timing {
     fn from_banner(stdout: &[u8]) -> Option<Self> {
         let banner = std::str::from_utf8(stdout).ok()?.lines().next()?;
         let release = banner
@@ -367,7 +361,6 @@ pub enum ProbeError {
     Timeout(u64),
 }
 
-#[cfg(any(test, feature = "reference-tools"))]
 async fn bounded_read(
     input: impl AsyncRead + Unpin,
     name: &'static str,
@@ -409,13 +402,37 @@ fn color_field(stream: &mut Value, name: &str, code: u64) {
     stream[name] = Value::from(value);
 }
 
-fn metadata_report(mut file: File) -> Result<Value, ProbeError> {
+fn is_known_native_magic(head: &[u8], file_len: u64) -> bool {
+    if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) && matroska_declared_truncation(head, file_len) {
+        return true;
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        let declared = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]])) + 8;
+        if declared != file_len {
+            return true;
+        }
+    }
+    false
+}
+
+fn metadata_report(file: File) -> Result<Value, ProbeError> {
+    metadata_report_with_timing(file, Mp4Timing::default())
+}
+
+fn metadata_report_with_timing(mut file: File, timing: Mp4Timing) -> Result<Value, ProbeError> {
     file.rewind()?;
     let len = file.metadata()?.len();
-    let mut report = match audio_report(file.try_clone()?, Mp4Timing::default())? {
+    let mut report = match audio_report(file.try_clone()?, timing)? {
         Some(report) => report,
         None => {
             let mut header = probe_verified_header(&mut file)?;
+            if is_known_native_magic(&header.prefix, len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated container header",
+                )
+                .into());
+            }
             let complete = header.partial.is_some()
                 && if header.prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
                     header
@@ -455,19 +472,26 @@ fn metadata_report(mut file: File) -> Result<Value, ProbeError> {
     Ok(report)
 }
 
-/// Compatibility boundary for existing JSON consumers. No executable is launched.
-pub async fn ffprobe(_bin: &Path, path: &Path, profile: Profile) -> Result<Output, ProbeError> {
-    let path = path.to_owned();
+/// Probe media metadata natively first; when native container inspection declines
+/// (`ErrorKind::Unsupported`) and a non-empty `bin` path is supplied, invoke the
+/// configured `ffprobe` binary (`bin`) under strict environment and format isolation.
+pub async fn ffprobe(bin: &Path, path: &Path, profile: Profile) -> Result<Output, ProbeError> {
+    let timing = if bin.as_os_str().is_empty() {
+        Mp4Timing::default()
+    } else {
+        Mp4Timing::for_ffprobe(bin).await
+    };
+    let path_owned = path.to_owned();
     let seconds = match profile {
         Profile::Metadata => 10,
         Profile::Integrity => 15,
         Profile::Transcode => 30,
     };
     let task = tokio::task::spawn_blocking(move || {
-        let file = regular_file_nofollow(&path)?.ok_or_else(|| {
+        let file = regular_file_nofollow(&path_owned)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink media path")
         })?;
-        let report = metadata_report(file)?;
+        let report = metadata_report_with_timing(file, timing)?;
         let stdout = serde_json::to_vec(&report).map_err(io::Error::other)?;
         if stdout.len() > 512 * 1024 {
             return Err(ProbeError::Limit("metadata", 512 * 1024));
@@ -478,18 +502,22 @@ pub async fn ffprobe(_bin: &Path, path: &Path, profile: Profile) -> Result<Outpu
             stderr: Vec::new(),
         })
     });
-    tokio::time::timeout(Duration::from_secs(seconds), task)
+    let native_res = tokio::time::timeout(Duration::from_secs(seconds), task)
         .await
         .map_err(|_| ProbeError::Timeout(seconds))?
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    match native_res {
+        Ok(out) => Ok(out),
+        Err(ProbeError::Io(ref io_err))
+            if io_err.kind() == io::ErrorKind::Unsupported && !bin.as_os_str().is_empty() =>
+        {
+            run_external_ffprobe(bin, path, profile).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
-#[cfg(any(test, feature = "reference-tools"))]
-/// Drain both pipes concurrently under a single deadline, using a cleared minimal child
-/// environment (`sanitized_command`), pre-spawn non-symlink regular-file verification
-/// (rejecting FIFOs/devices/symlinks immediately), `-format_whitelist` (excluding `hls`,
-/// `dash`, `concat`, `image2`, etc.), and explicit kill+reap on timeout or output overflow.
-pub async fn reference_probe(
+async fn run_external_ffprobe(
     bin: &Path,
     path: &Path,
     profile: Profile,
@@ -569,6 +597,19 @@ pub async fn reference_probe(
             Err(ProbeError::Timeout(timeout_secs))
         }
     }
+}
+
+#[cfg(any(test, feature = "reference-tools"))]
+/// Drain both pipes concurrently under a single deadline, using a cleared minimal child
+/// environment (`sanitized_command`), pre-spawn non-symlink regular-file verification
+/// (rejecting FIFOs/devices/symlinks immediately), `-format_whitelist` (excluding `hls`,
+/// `dash`, `concat`, `image2`, etc.), and explicit kill+reap on timeout or output overflow.
+pub async fn reference_probe(
+    bin: &Path,
+    path: &Path,
+    profile: Profile,
+) -> Result<Output, ProbeError> {
+    run_external_ffprobe(bin, path, profile).await
 }
 
 #[cfg(test)]
@@ -736,6 +777,24 @@ mod tests {
         assert!(audio_part::inspect_audio_part(&never, &never, &media)
             .await
             .is_err());
+
+        // Configured custom ffprobe binary path is honored by `ffprobe(bin, ...)` on non-native containers (e.g. MPEG-TS).
+        let ts_file = dir.path().join("capture.ts");
+        std::fs::write(&ts_file, [0x47u8; 188]).unwrap();
+        let custom_bin = dir.path().join("custom_opt_ffprobe");
+        std::fs::write(
+            &custom_bin,
+            "#!/bin/sh\nif [ \"$*\" = \"-version\" ]; then echo 'ffprobe version 6.1.2 Copyright'; exit 0; fi\necho \"$*\" > \"$0.invoked\"\nprintf '{\"format\":{\"format_name\":\"mpegts\",\"duration\":\"12.0\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":1920,\"height\":1080}]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&custom_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let custom_out = ffprobe(&custom_bin, &ts_file, Profile::Metadata)
+            .await
+            .expect("custom ffprobe binary path must be honored");
+        assert!(custom_out.status.success());
+        assert!(custom_bin.with_extension("invoked").exists());
+        let parsed: Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+        assert_eq!(parsed["format"]["format_name"], "mpegts");
     }
 }
 

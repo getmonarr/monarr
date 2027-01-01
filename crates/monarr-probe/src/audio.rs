@@ -84,6 +84,49 @@ pub(crate) struct AudioDecoder {
     pub(crate) samples: u64,
 }
 
+fn has_dts_core_sync(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && matches!(
+            &bytes[..4],
+            [0x7f, 0xfe, 0x80, 0x01]
+                | [0xfe, 0x7f, 0x01, 0x80]
+                | [0x1f, 0xff, 0xe8, 0x00]
+                | [0xff, 0x1f, 0x00, 0xe8]
+        )
+}
+
+pub(crate) fn downmix_interleaved_i16_to_stereo(plane: &[u8], n: usize) -> Result<Vec<i16>> {
+    ensure!(
+        n > 0 && plane.len().is_multiple_of(2 * n),
+        "bad interleaved PCM"
+    );
+    let ch = plane.len() / (2 * n);
+    ensure!((1..=8).contains(&ch), "unsupported channel layout");
+    let mut stereo = Vec::with_capacity(n * 2);
+    for s in plane.chunks_exact(ch * 2) {
+        let get = |i: usize| f64::from(i16::from_le_bytes([s[2 * i], s[2 * i + 1]]));
+        let (l, r) = match ch {
+            1 => (get(0), get(0)),
+            2 => (get(0), get(1)),
+            3 => mix(get(0), get(1), get(2), 0., 0.),
+            4 => mix(get(0), get(1), get(2), get(3), get(3)),
+            5 => mix(get(0), get(1), get(2), get(3), get(4)),
+            6 => mix(get(0), get(1), get(2), get(4), get(5)),
+            7 => mix(
+                get(0),
+                get(1),
+                get(2),
+                get(5) + 0.5 * get(4),
+                get(6) + 0.5 * get(4),
+            ),
+            8 => mix(get(0), get(1), get(2), get(4) + get(6), get(5) + get(7)),
+            _ => bail!("unsupported surround layout"),
+        };
+        stereo.extend_from_slice(&[l.round() as i16, r.round() as i16]);
+    }
+    Ok(stereo)
+}
+
 impl AudioDecoder {
     fn dolby(rate: u32) -> Result<Self> {
         let mut params = CodecParameters::audio(CodecId::new("ac3"));
@@ -122,7 +165,9 @@ impl AudioDecoder {
         let (codec, layout) = match (track.codec_id(), track.codec().map(|c| c.0).as_ref()) {
             (Some("A_AC3"), _) | (_, Some(b"ac-3")) => ("ac3", Layout::Dolby),
             (Some("A_EAC3"), _) | (_, Some(b"ec-3")) => ("eac3", Layout::Dolby),
-            (Some("A_DTS"), _) | (_, Some(b"dtsc")) => ("dts", Layout::Dts),
+            (Some("A_DTS"), _) | (_, Some(b"dtsc" | b"dtsh" | b"dtsl" | b"dtse")) => {
+                ("dts", Layout::Dts)
+            }
             (Some("A_AAC" | "A_AAC/MPEG4/LC"), _) | (_, Some(b"mp4a")) => ("aac", Layout::Aac),
             (Some("A_OPUS"), _) | (_, Some(b"Opus")) => ("opus", Layout::Opus),
             (Some("A_FLAC" | "A_MPEG/L3" | "A_PCM/INT/LIT"), _) => ("matroska", Layout::Matroska),
@@ -189,7 +234,7 @@ impl AudioDecoder {
         })
     }
 
-    pub(crate) fn send(&mut self, bytes: Vec<u8>, pts: i64) -> Result<()> {
+    pub(crate) fn send(&mut self, mut bytes: Vec<u8>, pts: i64) -> Result<()> {
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_AUDIO_PACKET as usize,
             "invalid audio packet size"
@@ -219,12 +264,19 @@ impl AudioDecoder {
                 }
             }
             Layout::Dts => {
+                ensure!(has_dts_core_sync(&bytes), "missing DTS core sync word");
                 let header = oxideav_dts::parse_frame_header(&bytes)?;
+                let core_size = usize::from(header.frame_size_bytes);
                 ensure!(
                     header.sample_rate_hz() == Some(self.rate)
-                        && usize::from(header.frame_size_bytes) == bytes.len(),
+                        && core_size >= 96
+                        && bytes.len() >= core_size,
                     "unsupported DTS extension or sample rate"
                 );
+                // Extract the embedded Coherent Acoustics core from DTS-HD MA / HRA frames.
+                if bytes.len() > core_size {
+                    bytes.truncate(core_size);
+                }
                 ensure!(matches!(header.amode, 0..=9), "unsupported DTS layout");
                 self.dts_mode = Some(header.amode);
             }
@@ -363,22 +415,7 @@ impl AudioDecoder {
             let [plane] = audio.data.as_slice() else {
                 bail!("expected interleaved PCM")
             };
-            ensure!(plane.len().is_multiple_of(2 * n), "bad interleaved PCM");
-            let ch = plane.len() / (2 * n);
-            ensure!((1..=8).contains(&ch), "unsupported channel layout");
-            for s in plane.chunks_exact(ch * 2) {
-                let get = |i: usize| f64::from(i16::from_le_bytes([s[2 * i], s[2 * i + 1]]));
-                let (l, r) = match ch {
-                    1 => (get(0), get(0)),
-                    2 => (get(0), get(1)),
-                    3 => mix(get(0), get(1), get(2), 0., 0.),
-                    4 => mix(get(0), get(1), get(2), get(3), get(3)),
-                    5 => mix(get(0), get(1), get(2), get(3), get(4)),
-                    6 => mix(get(0), get(1), get(2), get(4), get(5)),
-                    _ => bail!("unsupported surround layout"),
-                };
-                stereo.extend_from_slice(&[l.round() as i16, r.round() as i16]);
-            }
+            stereo = downmix_interleaved_i16_to_stereo(plane, n)?;
         }
         self.frames += 1;
         self.samples += u64::from(audio.samples);
@@ -760,5 +797,117 @@ impl DolbyAac {
             out.push(self.aac.adts(&unit)?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_i16_le(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn downmix_6_1_and_7_1_surround_to_stereo_preserves_channels_and_omits_lfe() {
+        // 6.1 WAVE order: FL, FR, FC, LFE, BC, SL, SR
+        let frame_6_1: [i16; 7] = [4000, -2000, 2000, 30000, 1000, 2000, -1000];
+        let stereo_6_1 = downmix_interleaved_i16_to_stereo(&pack_i16_le(&frame_6_1), 1).unwrap();
+        let (exp_l6, exp_r6) = mix(4000., -2000., 2000., 2000. + 500., -1000. + 500.);
+        assert_eq!(
+            stereo_6_1,
+            vec![exp_l6.round() as i16, exp_r6.round() as i16]
+        );
+
+        // 7.1 WAVE order: FL, FR, FC, LFE, BL, BR, SL, SR
+        let frame_7_1: [i16; 8] = [3000, 1000, 2000, 32000, 1500, -500, 1000, 2500];
+        let stereo_7_1 = downmix_interleaved_i16_to_stereo(&pack_i16_le(&frame_7_1), 1).unwrap();
+        let (exp_l7, exp_r7) = mix(3000., 1000., 2000., 1500. + 1000., -500. + 2500.);
+        assert_eq!(
+            stereo_7_1,
+            vec![exp_l7.round() as i16, exp_r7.round() as i16]
+        );
+    }
+
+    #[test]
+    fn dts_hd_core_slicing_extracts_coherent_acoustics_core_and_rejects_short_packets() {
+        // Construct a minimal valid big-endian Coherent Acoustics DTS core header (48 kHz, stereo, 96-byte core).
+        // Sync: 0x7FFE8001 (32b), ftype=1 (1b), short=31 (5b), cpf=0 (1b), nblks=7 (7b -> 256 samples),
+        // fsize=95 (14b -> 96 bytes), amode=2 (6b -> stereo), sfreq=13 (4b -> 48000 Hz), rate=24 (5b),
+        // fixedbit=0 (1b)...
+        let mut core = vec![0u8; 96];
+        core[0..4].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01]);
+        // Pack bits after 32-bit sync:
+        // ftype(1)=1, deficit(5)=31, cpf(1)=0, nblks(7)=7, fsize(14)=95, amode(6)=2, sfreq(4)=13, rate(5)=24
+        let mut bits: u64 = 0;
+        let mut push = |val: u64, n: u32, cur: &mut u32| {
+            *cur -= n;
+            bits |= (val & ((1u64 << n) - 1)) << *cur;
+        };
+        let mut rem = 64u32;
+        push(1, 1, &mut rem); // ftype
+        push(31, 5, &mut rem); // deficit_sample_count
+        push(0, 1, &mut rem); // crc_present
+        push(7, 7, &mut rem); // npcmblocks - 1 (>= 5)
+        push(95, 14, &mut rem); // frame_size_bytes - 1 (96 bytes)
+        push(2, 6, &mut rem); // amode = stereo
+        push(13, 4, &mut rem); // sfreq = 48000 Hz
+        push(24, 5, &mut rem); // rate
+        core[4..12].copy_from_slice(&bits.to_be_bytes());
+
+        let hdr = oxideav_dts::parse_frame_header(&core).expect("valid DTS core header");
+        assert_eq!(hdr.frame_size_bytes, 96);
+        assert_eq!(hdr.sample_rate_hz(), Some(48_000));
+
+        // Append a simulated DTS-HD MA substream (`0x64582025` + payload) so frame.len() > core_size.
+        let mut dtshd = core.clone();
+        dtshd.extend_from_slice(&[0x64, 0x58, 0x20, 0x25, 0xaa, 0xbb, 0xcc, 0xdd]);
+
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct RecordingDecoder {
+            seen: Arc<AtomicUsize>,
+            id: CodecId,
+        }
+        impl Decoder for RecordingDecoder {
+            fn codec_id(&self) -> &CodecId {
+                &self.id
+            }
+            fn send_packet(&mut self, pkt: &Packet) -> oxideav_core::Result<()> {
+                self.seen.store(pkt.data.len(), Ordering::SeqCst);
+                Ok(())
+            }
+            fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
+                Err(oxideav_core::Error::NeedMore)
+            }
+            fn flush(&mut self) -> oxideav_core::Result<()> {
+                Ok(())
+            }
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mut dec = AudioDecoder {
+            inner: Backend::Audio(Box::new(RecordingDecoder {
+                seen: Arc::clone(&seen),
+                id: CodecId::new("dts"),
+            })),
+            layout: Layout::Dts,
+            rate: 48_000,
+            dts_mode: None,
+            frames: 0,
+            samples: 0,
+        };
+        dec.send(dtshd, 0)
+            .expect("DTS-HD packet should slice cleanly to DTS core");
+        assert_eq!(seen.load(Ordering::SeqCst), 96);
+        assert_eq!(dec.dts_mode, Some(2));
+
+        // Truncated packet (< core_size) must still be rejected.
+        assert!(dec.send(core[..80].to_vec(), 0).is_err());
+        // Missing DTS sync word must be rejected.
+        let mut bad_sync = core;
+        bad_sync[0] = 0x00;
+        assert!(dec.send(bad_sync, 0).is_err());
     }
 }

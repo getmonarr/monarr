@@ -116,6 +116,7 @@ pub struct HlsStartOutcome {
     pub session_id: String,
     pub session_dir: PathBuf,
     pub position_secs: f64,
+    pub actual_start_secs: f64,
     pub reused: bool,
 }
 
@@ -141,6 +142,7 @@ pub struct HlsSessionInfo {
     pub owner_uid: String,
     pub media_file_id: String,
     pub position_secs: f64,
+    pub actual_start_secs: f64,
     pub running: bool,
 }
 
@@ -324,6 +326,7 @@ struct HlsSession {
     media_file_id: String,
     event_id: String,
     position_secs: f64,
+    actual_start_secs: f64,
     latest_progress: Option<WatchProgressRow>,
     /// Verified revision read by the encoder. Never exposed to viewers.
     revision: Option<String>,
@@ -742,23 +745,65 @@ impl HlsSessionManager {
         }
     }
 
+    async fn acquire_hls_remux_permit(
+        &self,
+    ) -> std::result::Result<Option<AdmissionPermit>, HlsError> {
+        let Some(admission) = &self.inner.admission else {
+            return Ok(None);
+        };
+        let cap = admission.memory_budget().hls_remux_slot_permits();
+        match tokio::time::timeout(
+            DEFAULT_ADMISSION_WAIT_TIMEOUT,
+            admission.acquire_hls_remux(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            Ok(Err(monarr_core::MonarrError::RateLimited { .. })) | Err(_) => {
+                Err(HlsError::CapacityExceeded { max: cap })
+            }
+            Ok(Err(err)) => Err(HlsError::Io(err.to_string())),
+        }
+    }
+
     async fn spawn_session_dir_and_child(
         &self,
         mut input: Option<std::fs::File>,
-        permit: Option<AdmissionPermit>,
+        requested_pos_secs: f64,
         native: Option<(crate::fragmented::Request, f64)>,
         build_args: impl FnOnce(&Path) -> Vec<String>,
-    ) -> std::result::Result<(String, PathBuf, ActiveChild), HlsError> {
-        let prepared = if self.inner.ffmpeg_prefix_args.is_empty() {
+    ) -> std::result::Result<(String, PathBuf, f64, ActiveChild), HlsError> {
+        let (prepared, mut permit) = if self.inner.ffmpeg_prefix_args.is_empty() {
             if let (Some(file), Some((req, start))) = (&mut input, native) {
-                crate::fragmented::prepare(file, req, start, Some(self.inner.max_session_bytes))
-                    .await
-                    .map_err(|e| HlsError::Io(e.to_string()))?
+                let candidate_permit = if req.encodes_video() {
+                    self.acquire_ffmpeg_permit().await?
+                } else {
+                    self.acquire_hls_remux_permit().await?
+                };
+                match crate::fragmented::prepare(
+                    file,
+                    req,
+                    start,
+                    Some(self.inner.max_session_bytes),
+                )
+                .await
+                .map_err(|e| HlsError::Io(e.to_string()))?
+                {
+                    Some(prep) => (Some(prep), candidate_permit),
+                    None => {
+                        if req.encodes_video() {
+                            (None, candidate_permit)
+                        } else {
+                            drop(candidate_permit);
+                            (None, self.acquire_ffmpeg_permit().await?)
+                        }
+                    }
+                }
             } else {
-                None
+                (None, self.acquire_ffmpeg_permit().await?)
             }
         } else {
-            None
+            (None, self.acquire_ffmpeg_permit().await?)
         };
         let seq = NEXT_HLS_ID.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("monarr-hls-{}-{seq}", std::process::id());
@@ -771,6 +816,7 @@ impl HlsSessionManager {
             .await
             .map_err(|e| HlsError::Io(e.to_string()))?;
         if let Some(prepared) = prepared {
+            let actual_start_secs = prepared.actual_start_secs();
             let task = tokio::spawn(prepared.write_hls(
                 session_dir.clone(),
                 self.inner.max_session_bytes,
@@ -780,11 +826,12 @@ impl HlsSessionManager {
             return Ok((
                 session_id,
                 session_dir,
+                actual_start_secs,
                 ActiveChild {
                     child: Producer::Native(task),
                     stderr_tail: Default::default(),
                     stderr_task: None,
-                    _permit: permit,
+                    _permit: permit.take(),
                 },
             ));
         }
@@ -838,6 +885,7 @@ impl HlsSessionManager {
                 Ok((
                     session_id,
                     session_dir,
+                    requested_pos_secs,
                     ActiveChild {
                         child: Producer::External(child),
                         stderr_tail,
@@ -1029,6 +1077,7 @@ impl HlsSessionManager {
                             session_id: existing.session_id.clone(),
                             session_dir: existing.dir.clone(),
                             position_secs: existing.position_secs,
+                            actual_start_secs: existing.actual_start_secs,
                             reused: true,
                         })),
                         expired,
@@ -1091,11 +1140,10 @@ impl HlsSessionManager {
         }
 
         // Perform admission, directory creation and producer startup outside the sessions mutex.
-        let permit = self.acquire_ffmpeg_permit().await?;
-        let (session_id, session_dir, child) = self
+        let (session_id, session_dir, actual_start_secs, child) = self
             .spawn_session_dir_and_child(
                 input,
-                permit,
+                position_secs,
                 native.map(|req| (req, position_secs)),
                 build_args,
             )
@@ -1107,6 +1155,7 @@ impl HlsSessionManager {
             media_file_id: media_file_id.to_string(),
             event_id: uuid::Uuid::new_v4().to_string(),
             position_secs,
+            actual_start_secs,
             latest_progress: None,
             revision: revision.map(str::to_string),
             variant_key: variant_key.map(str::to_string),
@@ -1150,12 +1199,14 @@ impl HlsSessionManager {
                 {
                     existing.last_accessed = now_commit;
                     let actual_position_secs = existing.position_secs;
+                    let existing_actual_start = existing.actual_start_secs;
                     discarded.push(candidate);
                     (
                         Ok(HlsStartOutcome {
                             session_id: existing.session_id.clone(),
                             session_dir: existing.dir.clone(),
                             position_secs: actual_position_secs,
+                            actual_start_secs: existing_actual_start,
                             reused: true,
                         }),
                         discarded,
@@ -1179,6 +1230,7 @@ impl HlsSessionManager {
                                 session_id,
                                 session_dir,
                                 position_secs,
+                                actual_start_secs,
                                 reused: false,
                             }),
                             discarded,
@@ -1200,6 +1252,7 @@ impl HlsSessionManager {
                         session_id,
                         session_dir,
                         position_secs,
+                        actual_start_secs,
                         reused: false,
                     }),
                     discarded,
@@ -1461,6 +1514,7 @@ impl HlsSessionManager {
                     owner_uid: s.owner_uid.clone(),
                     media_file_id: s.media_file_id.clone(),
                     position_secs: s.position_secs,
+                    actual_start_secs: s.actual_start_secs,
                     running: Self::is_child_alive(&mut s.child),
                 })
                 .collect();
@@ -1499,6 +1553,7 @@ impl HlsSessionManager {
                     owner_uid: s.owner_uid.clone(),
                     media_file_id: s.media_file_id.clone(),
                     position_secs: s.position_secs,
+                    actual_start_secs: s.actual_start_secs,
                     running: Self::is_child_alive(&mut s.child),
                 }),
             };
@@ -1652,20 +1707,10 @@ impl HlsSessionManager {
         }
         let (key, media_file_id, revision, native) = target_info?;
 
-        let permit = match self.acquire_ffmpeg_permit().await {
-            Ok(permit) => permit,
-            Err(err) => {
-                if let Some(sg) = seek_guard.as_mut() {
-                    sg.disarm();
-                }
-                self.abort_seek_locked(&key, session_id).await;
-                return Err(err);
-            }
-        };
-        let (new_sid, new_dir, child) = match self
+        let (new_sid, new_dir, actual_start_secs, child) = match self
             .spawn_session_dir_and_child(
                 input,
-                permit,
+                position_secs,
                 native.map(|req| (req, position_secs)),
                 |out_m3u8| build_args(&media_file_id, position_secs, out_m3u8),
             )
@@ -1687,6 +1732,7 @@ impl HlsSessionManager {
             media_file_id: media_file_id.clone(),
             event_id: String::new(),
             position_secs,
+            actual_start_secs,
             latest_progress: None,
             revision: revision.clone(),
             variant_key: None,
@@ -1732,6 +1778,7 @@ impl HlsSessionManager {
                     owner_uid: owner_uid.to_string(),
                     media_file_id,
                     position_secs,
+                    actual_start_secs,
                     running: true,
                 };
                 (Ok(info), discarded)

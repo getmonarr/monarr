@@ -14,7 +14,7 @@ pub(super) const SDR: ContainerColour = ContainerColour {
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     // Refuse to alter the appearance of an existing offline recipe.
     Preserve,
     // Preserve SDR and map supported HDR in transient AVC streams.
@@ -24,14 +24,176 @@ pub(super) enum Mode {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Transfer {
+pub(crate) enum Transfer {
     Pq,
     Hlg,
 }
 
-pub(super) fn select(track: &Track, mode: Mode) -> Result<Option<Transfer>> {
+/// Verify a `DOVIDecoderConfigurationRecord` (`dvcC`/`dvvC`) describes Dolby Vision
+/// Profile 8.1: single-layer (`el_present_flag == 0`, `bl_present_flag == 1`) with an
+/// HDR10 PQ / BT.2020 backward-compatible base layer (`dv_profile == 8`,
+/// `dv_bl_signal_compatibility_id == 1`).
+fn is_dovi_profile_8_1_record(dovi: &[u8]) -> bool {
+    if dovi.len() < 5 || dovi[0] != 1 {
+        return false;
+    }
+    let dv_profile = (dovi[2] >> 1) & 0x7f;
+    let el_present = (dovi[3] >> 1) & 1;
+    let bl_present = dovi[3] & 1;
+    let bl_compat_id = (dovi[4] >> 4) & 0x0f;
+    dv_profile == 8 && el_present == 0 && bl_present == 1 && bl_compat_id == 1
+}
+
+fn mp4_dovi_profile_8_1(raw_sample_entry: &[u8]) -> Option<bool> {
+    // VisualSampleEntry header is 8-byte box header + 78-byte fixed visual header = 86 bytes.
+    let mut rest = raw_sample_entry.get(86..)?;
+    let mut found = None;
+    while !rest.is_empty() {
+        if rest.len() < 8 {
+            return Some(false);
+        }
+        let sz = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        if sz < 8 || sz > rest.len() {
+            return Some(false);
+        }
+        let tag = &rest[4..8];
+        if matches!(tag, b"dvvC" | b"dvcC") {
+            if found.is_some() || !is_dovi_profile_8_1_record(&rest[8..sz]) {
+                return Some(false);
+            }
+            found = Some(true);
+        }
+        rest = &rest[sz..];
+    }
+    found
+}
+
+fn ebml_vint_id(data: &[u8]) -> Option<(u32, usize)> {
+    let first = *data.first()?;
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || data.len() < len {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[..len] {
+        id = (id << 8) | u32::from(b);
+    }
+    Some((id, len))
+}
+
+fn ebml_vint_len(data: &[u8]) -> Option<(usize, usize)> {
+    let first = *data.first()?;
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || data.len() < len {
+        return None;
+    }
+    let mask = 0xffu8 >> len;
+    let mut val = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    for &b in &data[1..len] {
+        val = (val << 8) | u64::from(b);
+        all_ones &= b == 0xff;
+    }
+    if all_ones {
+        return None;
+    }
+    usize::try_from(val).ok().map(|v| (v, len))
+}
+
+fn mkv_block_addition_is_dovi_8_1(body: &[u8]) -> bool {
+    let mut rest = body;
+    let mut type_ok = false;
+    let mut dovi_ok = false;
+    while !rest.is_empty() {
+        let Some((id, id_len)) = ebml_vint_id(rest) else {
+            return false;
+        };
+        rest = &rest[id_len..];
+        let Some((sz, sz_len)) = ebml_vint_len(rest) else {
+            return false;
+        };
+        rest = &rest[sz_len..];
+        if sz > rest.len() {
+            return false;
+        }
+        let payload = &rest[..sz];
+        rest = &rest[sz..];
+        match id {
+            // BlockAddIDType (`0x41ed`): `"dvvC"` (`0x64767643`) or `"dvcC"` (`0x64766343`).
+            0x41ed => {
+                let mut code = 0u64;
+                if payload.is_empty() || payload.len() > 8 {
+                    return false;
+                }
+                for &b in payload {
+                    code = (code << 8) | u64::from(b);
+                }
+                if !matches!(code, 0x6476_7643 | 0x6476_6343) {
+                    return false;
+                }
+                type_ok = true;
+            }
+            // BlockAddIDExtraData (`0x41ee`): `DOVIDecoderConfigurationRecord`.
+            0x41ee => {
+                if !is_dovi_profile_8_1_record(payload) {
+                    return false;
+                }
+                dovi_ok = true;
+            }
+            _ => {}
+        }
+    }
+    type_ok && dovi_ok
+}
+
+fn validate_auxiliary_layers(track: &Track) -> Result<bool> {
+    let mut is_dovi_8_1 = false;
+
+    if let Some(m) = track.matroska.as_ref() {
+        let mut saw_mapping = false;
+        let mut has_nonzero_max_add = false;
+        for e in &m.extra {
+            if e.id == 0x41e4 {
+                if saw_mapping || !mkv_block_addition_is_dovi_8_1(&e.body) {
+                    bail!("unsupported auxiliary video layers");
+                }
+                saw_mapping = true;
+                is_dovi_8_1 = true;
+            } else if e.id == 0x55ee && (e.body.len() > 8 || e.body.iter().any(|&v| v != 0)) {
+                has_nonzero_max_add = true;
+            }
+        }
+        if has_nonzero_max_add && !saw_mapping {
+            bail!("unsupported auxiliary video layers");
+        }
+    }
+
+    if let Some(entry) = track.sample_entries.first() {
+        let mp4_dovi = mp4_dovi_profile_8_1(&entry.raw);
+        if mp4_dovi == Some(false) {
+            bail!("unsupported auxiliary video layers");
+        }
+        if mp4_dovi == Some(true) {
+            is_dovi_8_1 = true;
+        }
+    }
+
+    if let Some(f) = track.codec() {
+        match &f.0 {
+            b"dva1" | b"dvav" => bail!("unsupported auxiliary video layers"),
+            b"dvhe" | b"dvh1" if !is_dovi_8_1 => bail!("unsupported auxiliary video layers"),
+            _ => {}
+        }
+    }
+
+    Ok(is_dovi_8_1)
+}
+
+pub(crate) fn select(track: &Track, mode: Mode) -> Result<Option<Transfer>> {
     let c = track.colour().unwrap_or_default();
-    if c.primaries != Some(9)
+    let is_dovi_8_1 = validate_auxiliary_layers(track)?;
+    if !is_dovi_8_1
+        && c.primaries != Some(9)
         && !matches!(c.transfer, Some(16 | 18))
         && !matches!(c.matrix, Some(9 | 10 | 14))
     {
@@ -39,28 +201,21 @@ pub(super) fn select(track: &Track, mode: Mode) -> Result<Option<Transfer>> {
         return Ok(None);
     }
     ensure!(mode != Mode::Preserve, "HDR requires tone mapping");
+    // Default missing container ColourRange (`None`) to Limited/TV (`16..235`).
+    let limited_range = !c.full_range.unwrap_or(false);
+    let bt2020_ok = if is_dovi_8_1 {
+        matches!(c.primaries, Some(9) | None) && matches!(c.matrix, Some(9) | None)
+    } else {
+        c.primaries == Some(9) && c.matrix == Some(9)
+    };
     ensure!(
-        c.primaries == Some(9) && c.matrix == Some(9) && c.full_range == Some(false),
+        bt2020_ok && limited_range,
         "expected limited-range BT.2020 non-constant luminance"
-    );
-    // Do not republish auxiliary video layers under an SDR description.
-    ensure!(
-        !track
-            .matroska
-            .as_ref()
-            .is_some_and(|m| m.extra.iter().any(|e| {
-                // A zero MaxBlockAdditionID explicitly declares no additions.
-                e.id == 0x41e4
-                    || (e.id == 0x55ee && (e.body.len() > 8 || e.body.iter().any(|&v| v != 0)))
-            }))
-            && !track
-                .codec()
-                .is_some_and(|f| matches!(&f.0, b"dvhe" | b"dvh1" | b"dva1" | b"dvav")),
-        "unsupported auxiliary video layers"
     );
     match c.transfer {
         Some(16) => Ok(Some(Transfer::Pq)),
-        Some(18) => Ok(Some(Transfer::Hlg)),
+        None if is_dovi_8_1 => Ok(Some(Transfer::Pq)),
+        Some(18) if !is_dovi_8_1 => Ok(Some(Transfer::Hlg)),
         _ => bail!("expected a PQ or HLG transfer"),
     }
 }
@@ -164,7 +319,7 @@ impl Tables {
 
 impl Transfer {
     // The caller has validated the plane sizes and even dimensions.
-    pub(super) fn apply(self, pic: Picture, cancel: &impl Fn() -> bool) -> Result<Picture> {
+    pub(crate) fn apply(self, pic: Picture, cancel: &impl Fn() -> bool) -> Result<Picture> {
         ensure!(matches!(pic.depth, 10 | 12), "expected high bit depth HDR");
         let (w, h) = (pic.width as usize, pic.height as usize);
         let scale = (1 << (pic.depth - 8)) as f32;
@@ -332,6 +487,113 @@ mod tests {
             copy.tone_map = true;
             assert!(convert(input()?, &mut tempfile::tempfile()?, &copy, || false).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dolby_vision_profile_8_1_and_missing_colour_range_tonemap_to_sdr() -> Result<()> {
+        use containr::FourCc;
+
+        let mut f = tempfile::tempfile()?;
+        f.write_all(include_bytes!("../../tests/fixtures/hdr-pq.mp4"))?;
+        let input = Input::open(f)?;
+        let base_track = input.tracks()[0].clone();
+
+        // 1. Missing container ColourRange (`full_range: None`) defaults to Limited/TV (`16..235`).
+        let mut missing_range = base_track.clone();
+        if let Some(ref mut v) = missing_range.sample_entries[0].video {
+            if let Some(ref mut col) = v.colour {
+                col.full_range = None;
+            }
+        }
+        assert!(matches!(
+            select(&missing_range, Mode::Playback)?,
+            Some(Transfer::Pq)
+        ));
+        // Explicit full-range (`Some(true)`) is still rejected.
+        let mut full_range = base_track.clone();
+        if let Some(ref mut v) = full_range.sample_entries[0].video {
+            if let Some(ref mut col) = v.colour {
+                col.full_range = Some(true);
+            }
+        }
+        assert!(select(&full_range, Mode::Playback).is_err());
+
+        // Helper to build a 24-byte `DOVIDecoderConfigurationRecord` (`dvvC` payload).
+        let make_dvvc = |profile: u8, el_present: bool, bl_present: bool, compat_id: u8| {
+            let mut rec = [0u8; 24];
+            rec[0] = 1; // dv_version_major = 1
+            rec[1] = 0; // dv_version_minor = 0
+            rec[2] = (profile & 0x7f) << 1; // dv_profile (7 bits) + top bit of dv_level
+            rec[3] = (1 << 2) | (u8::from(el_present) << 1) | u8::from(bl_present); // rpu=1, el, bl
+            rec[4] = (compat_id & 0x0f) << 4;
+            let mut atom = Vec::with_capacity(32);
+            atom.extend_from_slice(&32u32.to_be_bytes());
+            atom.extend_from_slice(b"dvvC");
+            atom.extend_from_slice(&rec);
+            atom
+        };
+
+        // 2. Dolby Vision Profile 8.1 (`dvh1` + `dvvC` profile=8, el=0, bl=1, compat=1) succeeds!
+        let mut dv81_mp4 = missing_range.clone();
+        dv81_mp4.sample_entries[0].fourcc = FourCc(*b"dvh1");
+        dv81_mp4.sample_entries[0]
+            .raw
+            .extend_from_slice(&make_dvvc(8, false, true, 1));
+        let dv81_len = dv81_mp4.sample_entries[0].raw.len() as u32;
+        dv81_mp4.sample_entries[0].raw[..4].copy_from_slice(&dv81_len.to_be_bytes());
+        assert!(matches!(
+            select(&dv81_mp4, Mode::Playback)?,
+            Some(Transfer::Pq)
+        ));
+        assert!(matches!(
+            select(&dv81_mp4, Mode::ToSdr)?,
+            Some(Transfer::Pq)
+        ));
+
+        // 3. Dolby Vision Profile 5 (`compat=0`) and Profile 7 dual-layer (`el=1`) remain rejected!
+        for bad_atom in [
+            make_dvvc(5, false, true, 0),
+            make_dvvc(7, true, true, 1),
+            make_dvvc(8, true, true, 1),
+        ] {
+            let mut bad_track = missing_range.clone();
+            bad_track.sample_entries[0].fourcc = FourCc(*b"dvh1");
+            bad_track.sample_entries[0].raw.extend_from_slice(&bad_atom);
+            let sz = bad_track.sample_entries[0].raw.len() as u32;
+            bad_track.sample_entries[0].raw[..4].copy_from_slice(&sz.to_be_bytes());
+            assert!(select(&bad_track, Mode::Playback).is_err());
+        }
+
+        // 4. Matroska `BlockAdditionMapping` (`0x41e4`) with DV Profile 8.1 `dvvC` succeeds!
+        let mut f_mkv = tempfile::tempfile()?;
+        f_mkv.write_all(include_bytes!("../../tests/fixtures/hdr-hlg.mkv"))?;
+        let mkv_input = Input::open(f_mkv)?;
+        let mut dv81_mkv = mkv_input.tracks()[0].clone();
+        if let Some(ref mut m) = dv81_mkv.matroska {
+            if let Some(ref mut v) = m.video {
+                if let Some(ref mut col) = v.colour {
+                    col.transfer = Some(16); // PQ
+                    col.full_range = None; // missing ColourRange
+                }
+            }
+            let dvvc_payload = &make_dvvc(8, false, true, 1)[8..];
+            let mut mapping = Vec::new();
+            // 0x41ed (BlockAddIDType) + size 4 + "dvvC"
+            mapping.extend_from_slice(&[0x41, 0xed, 0x84]);
+            mapping.extend_from_slice(b"dvvC");
+            // 0x41ee (BlockAddIDExtraData) + size 24 + DOVIDecoderConfigurationRecord
+            mapping.extend_from_slice(&[0x41, 0xee, 0x80 | 24]);
+            mapping.extend_from_slice(dvvc_payload);
+            m.extra.push(containr::matroska::RawElement {
+                id: 0x41e4,
+                body: mapping,
+            });
+        }
+        assert!(matches!(
+            select(&dv81_mkv, Mode::Playback)?,
+            Some(Transfer::Pq)
+        ));
         Ok(())
     }
 }

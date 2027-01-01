@@ -20,13 +20,16 @@ pub const BYTE_VERIFY_BUFFER_BYTES: u64 = 1024 * 1024;
 pub enum AdmissionTier {
     Heavy,
     Medium,
+    HlsRemux,
     ByteVerify,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdmissionKind {
-    /// Playback, live TV or recording.
+    /// Playback, live TV or recording (CPU/GPU FFmpeg video transcode).
     Ffmpeg,
+    /// Zero-copy / native fragmented packet-copy HLS remux (decoupled from 1-permit FFmpeg).
+    HlsRemux,
     /// Library conversion shares FFmpeg capacity at background priority.
     OfflineTranscode,
     Ytdlp,
@@ -45,8 +48,9 @@ pub enum AdmissionKind {
 }
 
 impl AdmissionKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Ffmpeg,
+        Self::HlsRemux,
         Self::OfflineTranscode,
         Self::Ytdlp,
         Self::UsenetProcessing,
@@ -66,6 +70,7 @@ impl AdmissionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ffmpeg => "ffmpeg",
+            Self::HlsRemux => "hls_remux",
             Self::OfflineTranscode => "offline_transcode",
             Self::Ytdlp => "ytdlp",
             Self::UsenetProcessing => "usenet_processing",
@@ -102,7 +107,9 @@ impl AdmissionKind {
             Self::SubtitleOcrOrTranscode => 28 * MIB,
             Self::Ytdlp => 20 * MIB,
             Self::Argon2Kdf => 19 * MIB,
-            Self::TorrentVerify | Self::OverlayRender | Self::LiveTvEpgImport => 16 * MIB,
+            Self::HlsRemux | Self::TorrentVerify | Self::OverlayRender | Self::LiveTvEpgImport => {
+                16 * MIB
+            }
             Self::ImageDecode => 12 * MIB,
             Self::PolicySync | Self::DiskProbe | Self::InodeWalk | Self::DbMaintenance => 8 * MIB,
             Self::ByteVerify => BYTE_VERIFY_BUFFER_BYTES,
@@ -126,12 +133,13 @@ impl AdmissionKind {
             Self::DbMaintenance => 12,
             Self::LiveTvEpgImport => 13,
             Self::ByteVerify => 14,
+            Self::HlsRemux => 15,
         }
     }
 
     fn priority(self) -> Priority {
         match self {
-            Self::Ffmpeg => Priority::Playback,
+            Self::Ffmpeg | Self::HlsRemux => Priority::Playback,
             Self::TorrentVerify | Self::PolicySync => Priority::Tracker,
             Self::Argon2Kdf => Priority::Interactive,
             Self::Ytdlp | Self::UsenetProcessing => Priority::Transfer,
@@ -153,6 +161,7 @@ impl AdmissionKind {
             | Self::Ytdlp
             | Self::UsenetProcessing
             | Self::SubtitleOcrOrTranscode => AdmissionTier::Heavy,
+            Self::HlsRemux => AdmissionTier::HlsRemux,
             Self::OverlayRender
             | Self::TorrentVerify
             | Self::ImageDecode
@@ -167,8 +176,8 @@ impl AdmissionKind {
     }
 }
 
-const CLASS_SLOT_COUNT: usize = 16;
-const UNSPECIFIED_CLASS_IDX: usize = 15;
+const CLASS_SLOT_COUNT: usize = 17;
+const UNSPECIFIED_CLASS_IDX: usize = 16;
 
 /// Wait, rejection, pressure, and recovery counters for a single admission work class.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -244,13 +253,16 @@ impl Drop for PermitStatsGuard {
 pub struct AdmissionSnapshot {
     pub heavy_capacity: usize,
     pub medium_capacity: usize,
+    pub hls_remux_capacity: usize,
     pub byte_verify_capacity: usize,
     pub heavy_waiting: usize,
     pub medium_waiting: usize,
+    pub hls_remux_waiting: usize,
     pub byte_verify_waiting: usize,
     pub memory_pressure: MemoryPressureLevel,
     pub heavy_available: usize,
     pub medium_available: usize,
+    pub hls_remux_available: usize,
     pub byte_verify_available: usize,
     pub ffmpeg_available: usize,
     pub overlay_render_available: usize,
@@ -881,6 +893,7 @@ pub struct SharedAdmissionController {
 struct SharedAdmissionInner {
     heavy: TierGate,
     medium: TierGate,
+    hls_remux_tier: TierGate,
     byte_verify: TierGate,
     monitor: MemoryPressureMonitor,
     memory_pool: MemoryReservationPool,
@@ -892,6 +905,7 @@ struct SharedAdmissionInner {
     hard_pressure_events: AtomicU64,
     pressure_recoveries: AtomicU64,
     ffmpeg: Arc<Semaphore>,
+    hls_remux: Arc<Semaphore>,
     overlay_render: Arc<Semaphore>,
     torrent_verify: Arc<Semaphore>,
     image_decode: Arc<Semaphore>,
@@ -957,6 +971,7 @@ impl SharedAdmissionController {
             budget.medium_slot_permits.clamp(1, 2)
         };
         let medium_permits = budget.medium_slot_permits;
+        let hls_remux_permits = budget.hls_remux_slot_permits();
         let byte_verify_permits = 2;
         let max_waiters = budget.max_queue_waiters();
         let reserved_waiters = budget.reserved_queue_waiters();
@@ -971,6 +986,11 @@ impl SharedAdmissionController {
                     reserved_waiters,
                 ),
                 medium: TierGate::with_queue_bounds(medium_permits, max_waiters, reserved_waiters),
+                hls_remux_tier: TierGate::with_queue_bounds(
+                    hls_remux_permits,
+                    max_waiters,
+                    reserved_waiters,
+                ),
                 byte_verify: TierGate::with_queue_bounds(
                     byte_verify_permits,
                     max_waiters,
@@ -986,6 +1006,7 @@ impl SharedAdmissionController {
                 hard_pressure_events: AtomicU64::new(0),
                 pressure_recoveries: AtomicU64::new(0),
                 ffmpeg: Arc::new(Semaphore::new(1)),
+                hls_remux: Arc::new(Semaphore::new(hls_remux_permits)),
                 overlay_render: Arc::new(Semaphore::new(1)),
                 torrent_verify: Arc::new(Semaphore::new(medium_permits)),
                 image_decode: Arc::new(Semaphore::new(medium_permits)),
@@ -1049,10 +1070,15 @@ impl SharedAdmissionController {
         Arc::clone(&self.inner.byte_verify.slots)
     }
 
+    pub fn hls_remux_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.inner.hls_remux_tier.slots)
+    }
+
     fn gate(&self, tier: AdmissionTier) -> &TierGate {
         match tier {
             AdmissionTier::Heavy => &self.inner.heavy,
             AdmissionTier::Medium => &self.inner.medium,
+            AdmissionTier::HlsRemux => &self.inner.hls_remux_tier,
             AdmissionTier::ByteVerify => &self.inner.byte_verify,
         }
     }
@@ -1274,6 +1300,10 @@ impl SharedAdmissionController {
         self.acquire(AdmissionKind::Ffmpeg).await
     }
 
+    pub async fn acquire_hls_remux(&self) -> Result<AdmissionPermit> {
+        self.acquire(AdmissionKind::HlsRemux).await
+    }
+
     pub async fn acquire_offline_transcode(&self) -> Result<AdmissionPermit> {
         self.acquire(AdmissionKind::OfflineTranscode).await
     }
@@ -1354,11 +1384,17 @@ impl SharedAdmissionController {
         AdmissionSnapshot {
             heavy_capacity: self.inner.heavy.capacity,
             medium_capacity: self.inner.medium.capacity,
+            hls_remux_capacity: self.inner.hls_remux_tier.capacity,
             byte_verify_capacity: self.inner.byte_verify.capacity,
             memory_pressure,
             heavy_waiting: lock_recover(&self.inner.heavy.pending, "heavy admission queue").len(),
             medium_waiting: lock_recover(&self.inner.medium.pending, "medium admission queue")
                 .len(),
+            hls_remux_waiting: lock_recover(
+                &self.inner.hls_remux_tier.pending,
+                "hls_remux admission queue",
+            )
+            .len(),
             byte_verify_waiting: lock_recover(
                 &self.inner.byte_verify.pending,
                 "byte_verify admission queue",
@@ -1366,6 +1402,7 @@ impl SharedAdmissionController {
             .len(),
             heavy_available: self.inner.heavy.slots.available_permits(),
             medium_available: self.inner.medium.slots.available_permits(),
+            hls_remux_available: self.inner.hls_remux_tier.slots.available_permits(),
             byte_verify_available: self.inner.byte_verify.slots.available_permits(),
             ffmpeg_available: self.inner.ffmpeg.available_permits(),
             overlay_render_available: self.inner.overlay_render.available_permits(),
@@ -1405,6 +1442,7 @@ impl SharedAdmissionController {
             AdmissionKind::Ffmpeg | AdmissionKind::OfflineTranscode => {
                 Some(Arc::clone(&self.inner.ffmpeg))
             }
+            AdmissionKind::HlsRemux => Some(Arc::clone(&self.inner.hls_remux)),
             AdmissionKind::OverlayRender => Some(Arc::clone(&self.inner.overlay_render)),
             AdmissionKind::TorrentVerify => Some(Arc::clone(&self.inner.torrent_verify)),
             AdmissionKind::ImageDecode => Some(Arc::clone(&self.inner.image_decode)),
@@ -1701,6 +1739,10 @@ mod tests {
         assert_eq!(
             s.medium_available, s.medium_capacity,
             "medium_available leaked"
+        );
+        assert_eq!(
+            s.hls_remux_available, s.hls_remux_capacity,
+            "hls_remux_available leaked"
         );
         assert_eq!(
             s.byte_verify_available, s.byte_verify_capacity,
@@ -2247,5 +2289,36 @@ mod tests {
         assert!(joined.is_ok(), "TierGate::acquire lost a wakeup and hung");
         assert_eq!(gate.pending.lock().unwrap().len(), 0);
         assert_all_released(&ctrl);
+    }
+
+    #[tokio::test]
+    async fn hls_remux_decoupled_from_ffmpeg_heavy_slot_with_bounded_concurrency() {
+        for (limit, expected_cap) in [(Some(256 * MIB), 2usize), (Some(1024 * MIB), 4usize)] {
+            let budget = ContainerMemoryBudget::from_cgroup_limit(limit);
+            assert_eq!(budget.hls_remux_slot_permits(), expected_cap);
+            let ctrl = SharedAdmissionController::new(&budget);
+
+            // Occupy the 1-permit Heavy/Ffmpeg slot (simulating a CPU video transcode or background job).
+            let heavy_ffmpeg = ctrl.acquire_ffmpeg().await.unwrap();
+            assert_eq!(ctrl.snapshot().ffmpeg_available, 0);
+            assert_eq!(ctrl.snapshot().heavy_available, 0);
+
+            // Multiple concurrent 0%-CPU HlsRemux streams proceed immediately without stalling behind Ffmpeg.
+            let mut remux_permits = Vec::with_capacity(expected_cap);
+            for _ in 0..expected_cap {
+                let p = tokio::time::timeout(Duration::from_millis(50), ctrl.acquire_hls_remux())
+                    .await
+                    .expect("HlsRemux must not block behind Ffmpeg")
+                    .unwrap();
+                remux_permits.push(p);
+            }
+            assert_eq!(ctrl.snapshot().hls_remux_available, 0);
+            assert_eq!(ctrl.snapshot().by_class["hls_remux"].active, expected_cap);
+            assert!(ctrl.try_acquire(AdmissionKind::HlsRemux).is_none());
+
+            drop(remux_permits);
+            drop(heavy_ffmpeg);
+            assert_all_released(&ctrl);
+        }
     }
 }

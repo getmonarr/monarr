@@ -418,6 +418,16 @@ impl ContainerMemoryBudget {
             8
         }
     }
+
+    /// Bounded concurrency for 0%-CPU native packet-copy/remux HLS streams, decoupled
+    /// from the 1-permit `Heavy`/`Ffmpeg` video-transcode semaphore.
+    pub fn hls_remux_slot_permits(&self) -> usize {
+        if self.constrained_256m {
+            2
+        } else {
+            4
+        }
+    }
 }
 
 impl Default for ContainerMemoryBudget {

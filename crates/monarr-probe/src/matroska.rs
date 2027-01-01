@@ -82,11 +82,24 @@ fn canonical_rate(ns: u64) -> Option<String> {
     None
 }
 
-fn stream(body: &[u8], index: usize) -> Option<Value> {
-    let children = fields(body)?;
+enum TrackParse {
+    Stream(Value),
+    Skip,
+    Malformed,
+}
+
+fn stream(body: &[u8], index: usize) -> TrackParse {
+    let Some(children) = fields(body) else {
+        return TrackParse::Malformed;
+    };
     let field = |id| children.iter().find(|(key, _)| *key == id).map(|(_, b)| *b);
-    let kind = uint(field(0x83)?)?;
-    let codec = match (kind, text(field(0x86)?)?) {
+    let Some(kind) = field(0x83).and_then(uint) else {
+        return TrackParse::Malformed;
+    };
+    let Some(codec_id) = field(0x86).and_then(text) else {
+        return TrackParse::Malformed;
+    };
+    let codec = match (kind, codec_id) {
         (1, "V_MPEG4/ISO/AVC") => "h264",
         (1, "V_MPEGH/ISO/HEVC") => "hevc",
         (1, "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP") => "mpeg4",
@@ -94,7 +107,7 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
         (1, "V_VP8") => "vp8",
         (1, "V_VP9") => "vp9",
         (1, "V_AV1") => "av1",
-        (2, "A_AAC") => "aac",
+        (2, "A_AAC" | "A_AAC/MPEG4/LC") => "aac",
         (2, "A_OPUS") => "opus",
         (2, "A_AC3") => "ac3",
         (2, "A_EAC3") => "eac3",
@@ -104,14 +117,20 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
         (2, "A_VORBIS") => "vorbis",
         (2, "A_MPEG/L3") => "mp3",
         (2, "A_PCM/INT/LIT") => {
-            let (_, bits) = fields(field(0xe1)?)?
-                .into_iter()
-                .find(|(id, _)| *id == 0x6264)?;
-            match uint(bits)? {
+            let Some(audio_fields) = field(0xe1).and_then(fields) else {
+                return TrackParse::Malformed;
+            };
+            let Some((_, bits_raw)) = audio_fields.into_iter().find(|(id, _)| *id == 0x6264) else {
+                return TrackParse::Malformed;
+            };
+            let Some(bits) = uint(bits_raw) else {
+                return TrackParse::Malformed;
+            };
+            match bits {
                 16 => "pcm_s16le",
                 24 => "pcm_s24le",
                 32 => "pcm_s32le",
-                _ => return None,
+                _ => return TrackParse::Skip,
             }
         }
         (17, "S_TEXT/UTF8") => "subrip",
@@ -120,7 +139,7 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
         (17, "S_TEXT/WEBVTT") => "webvtt",
         (17, "S_HDMV/PGS") => "hdmv_pgs_subtitle",
         (17, "S_VOBSUB") => "dvd_subtitle",
-        _ => return None,
+        _ => return TrackParse::Skip,
     };
     let kind_name = match kind {
         1 => "video",
@@ -146,22 +165,33 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
         report["tags"]["title"] = json!(title);
     }
     if kind == 1 {
-        for (id, value) in fields(field(0xe0)?)? {
+        let Some(video_fields) = field(0xe0).and_then(fields) else {
+            return TrackParse::Malformed;
+        };
+        for (id, value) in video_fields {
             if id == 0x55b0 {
-                for (key, data) in fields(value)? {
+                let Some(color_fields) = fields(value) else {
+                    return TrackParse::Malformed;
+                };
+                for (key, data) in color_fields {
+                    let Some(code) = uint(data) else {
+                        return TrackParse::Malformed;
+                    };
                     match key {
-                        0x55ba => super::color_field(&mut report, "color_transfer", uint(data)?),
-                        0x55bb => super::color_field(&mut report, "color_primaries", uint(data)?),
-                        0x55b1 => super::color_field(&mut report, "color_space", uint(data)?),
-                        0x55b2 => report["bits_per_raw_sample"] = json!(uint(data)?.to_string()),
+                        0x55ba => super::color_field(&mut report, "color_transfer", code),
+                        0x55bb => super::color_field(&mut report, "color_primaries", code),
+                        0x55b1 => super::color_field(&mut report, "color_space", code),
+                        0x55b2 => report["bits_per_raw_sample"] = json!(code.to_string()),
                         _ => {}
                     }
                 }
             }
             if matches!(id, 0xb0 | 0xba) {
-                let pixels = u32::try_from(uint(value)?).ok()?;
+                let Some(pixels) = uint(value).and_then(|v| u32::try_from(v).ok()) else {
+                    return TrackParse::Malformed;
+                };
                 if pixels == 0 {
-                    return None;
+                    return TrackParse::Malformed;
                 }
                 report[if id == 0xb0 { "width" } else { "height" }] = json!(pixels);
             }
@@ -170,11 +200,19 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
             report["r_frame_rate"] = json!(rate);
         }
     } else if kind == 2 {
-        for (id, value) in fields(field(0xe1)?)? {
+        let Some(audio_fields) = field(0xe1).and_then(fields) else {
+            return TrackParse::Malformed;
+        };
+        for (id, value) in audio_fields {
             if id == 0x9f {
-                report["channels"] = json!(u8::try_from(uint(value)?).ok()?);
+                let Some(ch) = uint(value).and_then(|v| u8::try_from(v).ok()) else {
+                    return TrackParse::Malformed;
+                };
+                report["channels"] = json!(ch);
             } else if id == 0xb5 || id == 0x78b5 {
-                let rate = positive_float(value)?;
+                let Some(rate) = positive_float(value) else {
+                    return TrackParse::Malformed;
+                };
                 if rate <= 768000. && rate.fract() == 0. {
                     report["sample_rate"] = json!((rate as u32).to_string());
                 }
@@ -186,7 +224,7 @@ fn stream(body: &[u8], index: usize) -> Option<Value> {
             report["sample_rate"] = json!("48000");
         }
     }
-    Some(report)
+    TrackParse::Stream(report)
 }
 
 /// True only if a mandatory EBML header or a finite Matroska/WebM Segment
@@ -266,13 +304,27 @@ pub(super) fn metadata(head: &[u8], file_len: u64) -> Option<Value> {
                 }
             }
             0x1654ae6b => {
+                let mut track_idx = 0usize;
+                let mut skipped_any = false;
                 for (id, entry) in fields(body)? {
                     if id == 0xae {
-                        if streams.len() >= 64 {
+                        if track_idx >= 64 {
                             return None;
                         }
-                        streams.push(stream(entry, streams.len())?);
+                        match stream(entry, track_idx) {
+                            TrackParse::Stream(s) => streams.push(s),
+                            TrackParse::Skip => skipped_any = true,
+                            TrackParse::Malformed => return None,
+                        }
+                        track_idx += 1;
                     }
+                }
+                if skipped_any
+                    && !streams
+                        .iter()
+                        .any(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio")))
+                {
+                    return None;
                 }
                 break;
             }
@@ -590,4 +642,79 @@ fn add_attachments(doc: &mut Value, bytes: &[u8]) -> Option<()> {
         streams.push(json!({"index":streams.len(),"codec_type":"attachment","codec_name":codec,"extradata_size":size,"tags":{"filename":name,"mimetype":mime}}));
     }
     Some(())
+}
+
+#[test]
+fn matroska_metadata_skips_auxiliary_and_unknown_tracks_when_valid_av_exists() {
+    fn ebml_el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 127);
+        let mut out = Vec::with_capacity(id.len() + 1 + payload.len());
+        out.extend_from_slice(id);
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let ebml_hdr = ebml_el(
+        &[0x1a, 0x45, 0xdf, 0xa3],
+        &ebml_el(&[0x42, 0x82], b"matroska"),
+    );
+    // Track 0: unknown auxiliary metadata track (TrackType = 0x21, CodecID = D_WEBVTT/METADATA)
+    let aux_track = ebml_el(
+        &[0xae],
+        &[
+            ebml_el(&[0x83], &[0x21]),
+            ebml_el(&[0x86], b"D_WEBVTT/METADATA"),
+        ]
+        .concat(),
+    );
+    // Track 1: unknown DVB subtitle track (TrackType = 0x11, CodecID = S_DVBSUB)
+    let dvb_sub = ebml_el(
+        &[0xae],
+        &[ebml_el(&[0x83], &[0x11]), ebml_el(&[0x86], b"S_DVBSUB")].concat(),
+    );
+    // Track 2: valid H.264 video track (1920x1080)
+    let video_settings = ebml_el(
+        &[0xe0],
+        &[
+            ebml_el(&[0xb0], &1920u16.to_be_bytes()),
+            ebml_el(&[0xba], &1080u16.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let vid_track = ebml_el(
+        &[0xae],
+        &[
+            ebml_el(&[0x83], &[0x01]),
+            ebml_el(&[0x86], b"V_MPEG4/ISO/AVC"),
+            video_settings,
+        ]
+        .concat(),
+    );
+    // Track 3: valid SRT subtitle track (container track index must stay 3!)
+    let srt_track = ebml_el(
+        &[0xae],
+        &[ebml_el(&[0x83], &[0x11]), ebml_el(&[0x86], b"S_TEXT/UTF8")].concat(),
+    );
+    let tracks_el = ebml_el(
+        &[0x16, 0x54, 0xae, 0x6b],
+        &[aux_track, dvb_sub, vid_track, srt_track].concat(),
+    );
+    let seg = [
+        vec![0x18, 0x53, 0x80, 0x67],
+        (0x1000_0000 | (tracks_el.len() as u32))
+            .to_be_bytes()
+            .to_vec(),
+        tracks_el,
+    ]
+    .concat();
+    let doc = [ebml_hdr, seg].concat();
+
+    let parsed = metadata(&doc, doc.len() as u64).expect("valid AV tracks should parse");
+    let streams = parsed["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[0]["codec_name"], "h264");
+    assert_eq!(streams[0]["index"], 2);
+    assert_eq!(streams[1]["codec_name"], "subrip");
+    assert_eq!(streams[1]["index"], 3);
 }

@@ -135,6 +135,13 @@ impl FastAvcDecoder {
         emit: &mut impl FnMut(Picture) -> Result<()>,
     ) -> Result<()> {
         match nal.nal_unit_type {
+            NalUnitType::Sps => {
+                let Some(sps) = parse_sps_fast(&nal.rbsp)? else {
+                    bail!("unsupported in-band SPS for FastAvcDecoder");
+                };
+                self.sps_table.insert(sps.seq_parameter_set_id, sps);
+                Ok(())
+            }
             NalUnitType::Pps => {
                 let Some(pps) = parse_pps_fast(&nal.rbsp)? else {
                     bail!("unsupported in-band PPS for FastAvcDecoder");

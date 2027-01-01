@@ -1062,6 +1062,7 @@ impl StreamHub {
     ) {
         let mut tracker = FailoverTracker::new();
         let mut seq_counter = 0u64;
+        let mut force_ignore_cooldown = false;
         let drain_grace = Duration::from_secs(self.cfg.drain_grace_secs.max(1));
 
         'supervisor: loop {
@@ -1093,7 +1094,8 @@ impl StreamHub {
                     }
                 };
 
-            let Some(candidate) = tracker.pick_next_candidate(&candidates, false) else {
+            let ignore_cd = std::mem::replace(&mut force_ignore_cooldown, false);
+            let Some(candidate) = tracker.pick_next_candidate(&candidates, ignore_cd) else {
                 session.set_state(FailoverState::Exhausted);
                 self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
                     channel_id: channel.id.clone(),
@@ -1123,10 +1125,9 @@ impl StreamHub {
 
             // Acquire per-provider Semaphore slot non-blockingly so an exhausted provider
             // immediately fails over to an alternate provider without oversubscription on resize.
-            let Some(provider_permit) = self.try_acquire_provider_permit(
-                &source.id,
-                usize::try_from(source.max_connections.max(1)).unwrap_or(1),
-            ) else {
+            let max_conns = usize::try_from(source.max_connections.max(1)).unwrap_or(1);
+            let Some(provider_permit) = self.try_acquire_provider_permit(&source.id, max_conns)
+            else {
                 warn!(
                     channel = %channel.id,
                     source = %source.id,
@@ -1155,6 +1156,18 @@ impl StreamHub {
                         reason: "provider_slots_full".into(),
                         at: Utc::now(),
                     });
+                } else if max_conns == 1 {
+                    if let Some(backoff) = tracker.begin_same_provider_retry() {
+                        force_ignore_cooldown = true;
+                        tokio::select! {
+                            cmd = ctrl_rx.recv() => {
+                                if matches!(cmd, Some(SessionControlCmd::Shutdown)) {
+                                    break 'supervisor;
+                                }
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                    }
                 }
                 continue;
             };
@@ -1399,7 +1412,9 @@ impl StreamHub {
                 }
             };
 
-            // IMMEDIATELY release provider Semaphore permit before cooldown / failover!
+            // Cancel any remaining upstream pump tasks and IMMEDIATELY release the
+            // provider Semaphore permit before cooldown, backoff, or failover!
+            attempt_cancel.cancel();
             drop(provider_permit);
             session.bitrate_bps.store(0, Ordering::Relaxed);
 
@@ -1486,6 +1501,28 @@ impl StreamHub {
                     reason: fail_reason,
                     at: Utc::now(),
                 });
+            } else if let Some(backoff) = tracker.begin_same_provider_retry() {
+                force_ignore_cooldown = true;
+                info!(
+                    channel = %channel.id,
+                    stream = %candidate.stream.id,
+                    retry = tracker.same_provider_retries,
+                    backoff_ms = backoff.as_millis() as u64,
+                    reason = %fail_reason,
+                    "retrying Live TV reconnect on same provider after releasing upstream slot"
+                );
+                tokio::select! {
+                    cmd = ctrl_rx.recv() => {
+                        match cmd {
+                            Some(SessionControlCmd::Shutdown) => break 'supervisor,
+                            Some(SessionControlCmd::Reconnect) => {
+                                tracker.reset_for_reconnect();
+                            }
+                            Some(SessionControlCmd::ForceFailover) | None => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             }
         }
 
