@@ -427,7 +427,6 @@ async fn dvr_recording_registers_verified_file_and_plays_range_hls_progress_seek
     // 2. Build runtime with live-tv, mediaserver, and web enabled (loopback only).
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.web.auth_token = Some(SecretString::new("dvr-player-secret"));
     cfg.media.movie_root = movie_root.clone();
     cfg.media.tv_root = tv_root.clone();
@@ -995,7 +994,6 @@ async fn unregistered_dvr_capture_fails_closed_on_media_routes_without_leaking_c
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.web.auth_token = Some(SecretString::new("dvr-reg-secret"));
     cfg.media.movie_root = movie_root.clone();
     cfg.media.tv_root = tv_root.clone();
@@ -1154,7 +1152,6 @@ async fn supervised_playback_panic_drains_sessions_and_shuts_down_runtime_before
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.web.auth_token = Some(SecretString::new("dvr-cleanup-secret"));
     cfg.media.movie_root = movie_root.clone();
     cfg.media.tv_root = tv_root.clone();

@@ -711,15 +711,17 @@ mod tests {
 
     #[test]
     fn validate_checks_trusted_proxy_cidrs() {
-        let mut cfg = EdgeConfig::default();
-        cfg.trusted_proxy_cidrs = vec![
-            "127.0.0.1".to_string(),
-            "10.0.0.0/8".to_string(),
-            "172.16.0.1/32".to_string(),
-            "::1".to_string(),
-            "fd00::/8".to_string(),
-            "::1/128".to_string(),
-        ];
+        let cfg = EdgeConfig {
+            trusted_proxy_cidrs: vec![
+                "127.0.0.1".to_string(),
+                "10.0.0.0/8".to_string(),
+                "172.16.0.1/32".to_string(),
+                "::1".to_string(),
+                "fd00::/8".to_string(),
+                "::1/128".to_string(),
+            ],
+            ..EdgeConfig::default()
+        };
         assert!(cfg.validate().is_ok());
 
         for bad in [
@@ -733,8 +735,10 @@ mod tests {
             "10.0.0.0/8/16",
             "10.0.0.1 /24",
         ] {
-            let mut bad_cfg = EdgeConfig::default();
-            bad_cfg.trusted_proxy_cidrs = vec![bad.to_string()];
+            let bad_cfg = EdgeConfig {
+                trusted_proxy_cidrs: vec![bad.to_string()],
+                ..EdgeConfig::default()
+            };
             assert!(
                 bad_cfg.validate().is_err(),
                 "expected invalid CIDR '{bad}' to be rejected"
@@ -748,8 +752,10 @@ mod tests {
         cfg.timeouts.body_idle_timeout_secs = 0;
         assert!(cfg.validate().is_err());
 
-        let mut cfg = EdgeConfig::default();
-        cfg.http_redirect_bind = Some("127.0.0.1:8088".to_string());
+        let mut cfg = EdgeConfig {
+            http_redirect_bind: Some("127.0.0.1:8088".to_string()),
+            ..EdgeConfig::default()
+        };
         cfg.tls.acme.enabled = true;
         cfg.tls.acme.agree_tos = true;
         cfg.tls.acme.domains = vec!["monarr.example.com".to_string()];

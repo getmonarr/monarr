@@ -665,15 +665,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
 
 pub(crate) fn validate_config_patch_urls(patch: &Value) -> std::result::Result<(), String> {
     if let Some(web) = patch.get("web").and_then(Value::as_object) {
-        if let Some(v) = web.get("assistant_url") {
-            validate_outbound_service_url("web.assistant_url", v)?;
-        }
         if let Some(v) = web.get("tv_gateway_url") {
             validate_outbound_service_url("web.tv_gateway_url", v)?;
         }
-    }
-    if let Some(v) = patch.get("assistant_url") {
-        validate_outbound_service_url("assistant_url", v)?;
     }
     if let Some(v) = patch.get("tv_gateway_url") {
         validate_outbound_service_url("tv_gateway_url", v)?;
@@ -1597,10 +1591,7 @@ mod metrics_tests {
             mcp: None,
             events: EventBus::new(16),
         };
-        let web_tel = Arc::new(crate::WebTelemetryState::with_runtime(
-            state.events.clone(),
-            String::new(),
-        ));
+        let web_tel = Arc::new(crate::WebTelemetryState::with_runtime(state.events.clone()));
         let app = crate::build_router_with_telemetry_live_config_and_livetv(
             state,
             None,

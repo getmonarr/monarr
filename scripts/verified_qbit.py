@@ -152,7 +152,7 @@ def readonly_inspect(instance, transfers):
         results = _inventory("info", h)
         require(isinstance(results, list) and len(results) == 1, "ambiguous_client_row")
         raw = results[0]
-        at = datetime.fromisoformat(t["added_at"])
+        at = datetime.fromisoformat(t["added_at"].replace("Z", "+00:00"))
         require(raw["hash"].lower() == h and (raw.get("infohash_v2") or None) == t.get("info_hash_v2")
                 and (not raw.get("infohash_v1") or raw["infohash_v1"].lower() == h)
                 and type(raw["added_on"]) is int and raw["added_on"] > 0 and at.tzinfo

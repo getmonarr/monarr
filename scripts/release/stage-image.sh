@@ -21,7 +21,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BUILD_RUNTIME_BASE=0
 RUNTIME_BASE="${MONARR_RUNTIME_BASE:-monarr:runtime-20261228}"
-RUNTIME_BUNDLE_DIR=""
 MONARR_USENET_SANDBOX="${MONARR_USENET_SANDBOX:-false}"
 case "$MONARR_USENET_SANDBOX" in true|false) ;; *) echo "MONARR_USENET_SANDBOX must be true or false" >&2; exit 1 ;; esac
 MONARR_FFMPEG="${MONARR_FFMPEG:-true}"
@@ -41,8 +40,7 @@ Usage:
   scripts/release/stage-image.sh --bundle-dir <dir> [--host <ssh-host>] [--deploy-root <dir>] [--runtime-base <tag>]
 
   # Build and flatten a 1-layer monarr:runtime-YYYYMMDD base image:
-  scripts/release/stage-image.sh --build-runtime-base --runtime-base monarr:runtime-YYYYMMDD \
-    [--runtime-bundle <dir>] [--host <ssh-host>]
+  scripts/release/stage-image.sh --build-runtime-base --runtime-base monarr:runtime-YYYYMMDD [--host <ssh-host>]
 
 Options:
   --bundle-dir <dir>         Release bundle directory emitted by scripts/release/build.sh
@@ -53,7 +51,6 @@ Options:
   --deploy-root <dir>        Remote Monarr private directory (default: /var/lib/monarr)
   --min-free-mb <mib>        Minimum required Docker filesystem free space in MiB (default: 1024)
   --build-runtime-base       Build and single-layer-flatten docker/mediacenter/Dockerfile.runtime
-  --runtime-bundle <dir>     Optional directory with APR or GGML models and SHA256SUMS
   -h, --help                 Show this help text
 EOF
 }
@@ -92,10 +89,6 @@ while [ "$#" -gt 0 ]; do
       BUILD_RUNTIME_BASE=1
       shift
       ;;
-    --runtime-bundle)
-      RUNTIME_BUNDLE_DIR="$2"
-      shift 2
-      ;;
     -h|--help)
       usage
       exit 0
@@ -116,10 +109,6 @@ if [ "$BUILD_RUNTIME_BASE" -eq 1 ]; then
   TMP_CTX="$(mktemp -d)"
   trap 'rm -rf "$TMP_CTX"' EXIT
   cp "${REPO_ROOT}/docker/mediacenter/Dockerfile.runtime" "${TMP_CTX}/Dockerfile"
-  mkdir -p "${TMP_CTX}/runtime-bundle"
-  if [ -n "$RUNTIME_BUNDLE_DIR" ]; then
-    cp -pR "${RUNTIME_BUNDLE_DIR}/." "${TMP_CTX}/runtime-bundle/"
-  fi
 
   FLATTEN_SCRIPT='
 set -eu
@@ -150,7 +139,7 @@ trap '\''cleanup_raw; rm -rf "$work"'\'' EXIT
 # Single-layer flatten via docker export | docker import to eliminate multi-layer BuildKit
 # COPY --from zeroing on ZFS zvols and guarantee len .RootFS.Layers == 1.
 docker export "$cid" | docker import \
-  --change "ENV MONARR_FFMPEG=${ffmpeg} MONARR_WHISPER_MODELS=/opt/monarr-models MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0" \
+  --change "ENV MONARR_FFMPEG=${ffmpeg} MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0" \
   --change "EXPOSE 8787" \
   --change "STOPSIGNAL SIGTERM" \
   --change '\''ENTRYPOINT ["/monarr"]'\'' \
@@ -162,11 +151,11 @@ runtime_id="$(docker image inspect "$runtime_tag" --format '\''{{.Id}}'\'')"
 echo "RUNTIME_BASE_READY tag=${runtime_tag} id=${runtime_id} layers=1"
 '
   if [ -n "$SSH_HOST" ]; then
-    COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile runtime-bundle | \
+    COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile | \
       ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$SSH_HOST" \
         "sh -ec $(printf '%q' "$FLATTEN_SCRIPT") -- $(printf '%q ' "$RUNTIME_BASE" "$MONARR_USENET_SANDBOX" "$MONARR_FFMPEG")"
   else
-    COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile runtime-bundle | \
+    COPYFILE_DISABLE=1 tar -czf - -C "$TMP_CTX" Dockerfile | \
       sh -ec "$FLATTEN_SCRIPT" -- "$RUNTIME_BASE" "$MONARR_USENET_SANDBOX" "$MONARR_FFMPEG"
   fi
   exit 0
@@ -294,10 +283,6 @@ docker run --rm --network none --pull=never --read-only --cap-drop ALL --securit
   elif command -v ffmpeg >/dev/null 2>&1; then
     echo "FFmpeg present in a native-only image" >&2
     exit 1
-  fi
-  if [ -n "${MONARR_WHISPER_MODELS:-}" ] && [ -f "${MONARR_WHISPER_MODELS}/SHA256SUMS" ]; then
-    cd "$MONARR_WHISPER_MODELS"
-    sha256sum -c SHA256SUMS >/dev/null
   fi
   for retired in ffprobe yt-dlp deno whisper-cli alass alass-cli ffsubsync calibredb bsdtar par2; do
     if command -v "$retired" >/dev/null 2>&1; then

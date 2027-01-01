@@ -557,7 +557,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.indexers = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let valid_rev = "0123456789abcdef".repeat(4);
@@ -609,7 +608,6 @@ mod tests {
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.indexers = true;
         cfg.modules.music_catalog = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();

@@ -395,8 +395,8 @@ gh attestation verify "${ARCHIVE:?Set ARCHIVE to your tarball}" \
 
         <div class="builder-toolbar" role="region" aria-label="Cargo build profile presets">
           <div class="preset-group">
-            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (27 modules · 31 flags)</button>
-            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (22 modules · 26 flags)</button>
+            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (27 modules · 30 flags)</button>
+            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (21 modules · 24 flags)</button>
             <button type="button" class="preset-btn" data-profile-preset="qbit-mcp" aria-pressed="false">Clients + MCP (2)</button>
             <button type="button" class="preset-btn" data-profile-preset="custom" aria-pressed="false">Custom</button>
           </div>
@@ -504,7 +504,7 @@ gh attestation verify "${ARCHIVE:?Set ARCHIVE to your tarball}" \
           </article>
         </div>
 
-        <p class="builder-note">The count shows modules in the build. Enable them separately in <code>monarr.toml</code>. The full preset also includes the edge proxy, speech, torrent creation and reader checks. Custom builds list only the selected features and their dependencies. Without <code>web</code>, use Cargo or adapt the Compose health check.</p>
+        <p class="builder-note">The count shows modules in the build. Enable them separately in <code>monarr.toml</code>. The full preset also includes the edge proxy, torrent creation and reader checks. Custom builds list only the selected features and their dependencies. Without <code>web</code>, use Cargo or adapt the Compose health check.</p>
         <div class="builder-outputs">
           <div class="code-block">
             <div class="code-header">

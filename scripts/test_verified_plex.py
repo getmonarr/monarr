@@ -91,7 +91,8 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual(self.run_apply(limit=1), ["added"])
         self.assertEqual(self.run_apply(), ["confirmed", "added"])
         self.assertEqual(self.run_apply(), ["confirmed", "confirmed"])
-        for (uri, query), key, kind, rating in zip(self.api.calls, "12", "14", "34", strict=True):
+        self.assertEqual(len(self.api.calls), 2)
+        for (uri, query), key, kind, rating in zip(self.api.calls, "12", "14", "34"):
             self.assertEqual(uri, f"/library/sections/{key}/all")
             self.assertEqual(query, {"id": [rating], "type": [kind], "label[0].tag.tag": [p.LABEL]})
         episode["updatedAt"] += 1

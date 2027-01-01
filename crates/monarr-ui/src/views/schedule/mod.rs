@@ -206,7 +206,7 @@ fn any_global_overlay_open(
         || app.qbit_drawer_open.get_untracked()
         || app.qbit_cats_open.get_untracked()
         || app.help_ctx.get_untracked().is_some()
-        || app.pr_merge_target.get_untracked().is_some()
+        || app.incident_target.get_untracked().is_some()
         || app.more_open.get_untracked()
         || radar_drawer_open.get_untracked()
         || sources_pop_open.get_untracked()

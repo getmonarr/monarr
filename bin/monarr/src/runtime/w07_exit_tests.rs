@@ -145,7 +145,6 @@ fn test_runtime_cfg(root: &std::path::Path) -> MonarrConfig {
     let mut cfg = MonarrConfig::default();
     cfg.general.data_dir = root.to_path_buf();
     cfg.general.db_path = Some(root.join("monarr.db"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.web = false;
     cfg
 }

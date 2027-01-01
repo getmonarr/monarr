@@ -11,13 +11,10 @@ mod fallback_tests;
 mod feed_search;
 mod official_channels;
 pub use super::youtube_identity::{is_valid_channel_id, official_channels};
-mod listening;
 mod publication;
 #[cfg(test)]
 mod recovery_tests;
 mod sidecar_publication;
-pub use listening::SpeechReview;
-mod spoken;
 mod wanted;
 use crate::domains::feeds::{poll_inventory, FeedsDomain, YouTubeAtomEntry};
 use crate::domains::{youtube_native_extractor, youtube_native_muxer, youtube_qr};
@@ -3884,7 +3881,6 @@ impl YouTubeEngine {
             video_url,
             monitored,
             None,
-            None,
             check_local,
         )
         .await
@@ -3892,7 +3888,6 @@ impl YouTubeEngine {
 
     /// A scheduler-selected automatic channel and language are one decision.
     /// Never silently fall back to manual links if either changes during a wait.
-    #[allow(clippy::too_many_arguments)]
     pub async fn grab_wanted_with_source_check<F, Fut>(
         &self,
         catalog_item_id: &str,
@@ -3900,7 +3895,6 @@ impl YouTubeEngine {
         video_url: &str,
         monitored: bool,
         expected: Option<(&str, &str)>,
-        review: Option<SpeechReview>,
         check_local: F,
     ) -> Result<Value>
     where
@@ -3977,12 +3971,6 @@ impl YouTubeEngine {
             &item.root_path,
         )
         .await?;
-        let mut reviewed = None;
-        if review.is_some() && !matches!(&recovery, publication::Recovery::Fresh) {
-            return Err(MonarrError::Policy(
-                "An episode receipt already exists.".into(),
-            ));
-        }
         let (produced_file, printed_meta, recovered_dest, monitored_source) = match recovery {
             publication::Recovery::Fresh => {
                 let require_monitoring = monitored || item.kind == MediaKind::Tv;
@@ -4020,23 +4008,6 @@ impl YouTubeEngine {
                     None => wanted::MonitoredSource::Manual { channel_id: owner },
                 });
                 let audio = wanted::required_audio(&item, source.as_ref())?;
-                let verify_speech = spoken_russian_verification_enabled()
-                    && audio == Some("ru")
-                    && require_monitoring
-                    && matches!(source.as_ref(), Some(wanted::MonitoredSource::Manual{channel_id})
-                    if target_node.as_ref().is_some_and(|n| {
-                        let r=&n.domain_meta["edition_upload"];
-                        r["video_id"] == video_id && r["channel_id"].as_str()==Some(channel_id.as_str())
-                            && r["title"]==n.title && r["duration"].as_u64().is_some_and(|s|(300..=1800).contains(&s))
-                    }));
-                if let Some(request) = &review {
-                    if !verify_speech {
-                        return Err(MonarrError::Policy(
-                            "The reviewed Russian edition changed.".into(),
-                        ));
-                    }
-                    request.consume(&item, target_node.as_ref(), &video_id)?;
-                }
                 if require_monitoring {
                     if native_available {
                         check_local().await?;
@@ -4110,13 +4081,13 @@ impl YouTubeEngine {
                         &staging_dir,
                         timeout_secs,
                         transfer.clone(),
-                        audio.filter(|_| !verify_speech),
+                        audio,
                     );
                     tokio::pin!(download);
                     loop {
                         tokio::select! {
                             result = &mut download => break result,
-                            _ = tokio::time::sleep(Duration::from_secs(5)), if expected.is_some() || verify_speech => {
+                            _ = tokio::time::sleep(Duration::from_secs(5)), if expected.is_some() => {
                                 if let Err(err) = check_local().await {
                                     transfer.cancel();
                                     let _ = download.await;
@@ -4146,32 +4117,6 @@ impl YouTubeEngine {
                         )));
                     }
                 };
-                if verify_speech {
-                    let verification = spoken::verify_russian(
-                        Path::new(&cfg.ffmpeg_bin),
-                        &produced_file,
-                        review.as_ref(),
-                    );
-                    tokio::pin!(verification);
-                    let verified = loop {
-                        tokio::select! {
-                            result=&mut verification=>break result,
-                            _=cancel.cancelled()=>break Err(MonarrError::Policy("Speech check cancelled.".into())),
-                            _=tokio::time::sleep(Duration::from_secs(5))=>{
-                                if let Err(e)=check_local().await {break Err(e)}
-                            }
-                        }
-                    };
-                    match verified {
-                        Ok(file) if file.is_some() == review.is_some() => reviewed = file,
-                        other => {
-                            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-                            return Err(other.err().unwrap_or_else(|| {
-                                MonarrError::Policy("Missing audio review evidence.".into())
-                            }));
-                        }
-                    }
-                }
                 (produced_file, printed_meta, None, source)
             }
             publication::Recovery::Pending {
@@ -4225,7 +4170,7 @@ impl YouTubeEngine {
                 &spec,
                 recovered_dest.as_deref(),
                 monitored_source.as_ref(),
-                reviewed.as_ref(),
+                None,
                 async {
                     if monitored {
                         check_local().await?;
@@ -7118,19 +7063,6 @@ fn native_format_selector(
     selector
         .supports_output(audio_only)
         .then_some((selector, audio_only))
-}
-
-fn spoken_russian_verification_enabled() -> bool {
-    if let Ok(raw) = std::env::var("MONARR_YOUTUBE_VERIFY_RUSSIAN_SPEECH") {
-        let trimmed = raw.trim();
-        if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-            return false;
-        }
-        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
-            return true;
-        }
-    }
-    cfg!(test)
 }
 
 fn configure_clean_yt_helper_command(cmd: &mut Command) {

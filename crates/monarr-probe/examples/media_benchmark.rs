@@ -303,12 +303,14 @@ fn stereo(bin: &Path, dir: &Path, input: &str) -> Result<Vec<f32>> {
         "-i", input, "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
     ]))?;
     ensure!(
-        out.stdout.len() % 8 == 0 && (95_000..=100_000).contains(&(out.stdout.len() / 8)),
+        out.stdout.len().is_multiple_of(8) && (95_000..=100_000).contains(&(out.stdout.len() / 8)),
         "unexpected stereo duration"
     );
     Ok(out
         .stdout
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|p| {
             let l = f32::from_le_bytes([p[0], p[1], p[2], p[3]]);
             let r = f32::from_le_bytes([p[4], p[5], p[6], p[7]]);

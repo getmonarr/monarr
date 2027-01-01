@@ -1,8 +1,5 @@
 use super::*;
 
-mod series;
-pub(super) use series::whole_show;
-
 pub(super) fn job_status(app: AppState, job: &Value, tick: RwSignal<u64>) -> AnyView {
     let status = s_field(job, &["status"]);
     if status.is_empty() {
@@ -123,26 +120,6 @@ fn language_field(
     }))
 }
 
-fn model_name(key: &str) -> String {
-    let (family, quant) = key.split_once("-q").unwrap_or((key, ""));
-    let name = match family {
-        "tiny" => "Tiny",
-        "base" => "Base",
-        "small" => "Small",
-        "medium" => "Medium",
-        "large-v1" => "Large v1",
-        "large-v2" => "Large v2",
-        "large-v3" => "Large v3",
-        "large-v3-turbo" => "Large v3 Turbo",
-        _ => return key.to_owned(),
-    };
-    if quant.is_empty() {
-        name.into()
-    } else {
-        format!("{name} · Q{quant}")
-    }
-}
-
 pub(super) fn actions(
     app: AppState,
     item: StoredValue<String>,
@@ -168,11 +145,7 @@ pub(super) fn actions(
         )
     });
     let ready_yt = b_field(&tools, &["youtube"]);
-    let ready_local = b_field(&tools, &["whisper"]);
-    let models = str_list(&tools, "models");
-    let model = dom::sig_str(models.first().map(String::as_str).unwrap_or("base"));
     let lang = dom::sig_str("en");
-    let audio = dom::sig_str("1");
     let video = dom::sig_str(links.first().map(String::as_str).unwrap_or(""));
     let automatic = dom::sig_bool(false);
     let available = dom::sig_null();
@@ -182,11 +155,10 @@ pub(super) fn actions(
         if busy.get_untracked() {
             return;
         }
-        let track = audio.get_untracked().parse::<u32>().unwrap_or(0);
         let body = json!({
             "action":action,"catalog_item_id":item.get_value(),"media_file_id":file.get_untracked(),
             "language":lang.get_untracked().trim().to_ascii_lowercase(),"video_id":video.get_untracked(),
-            "automatic":automatic.get_untracked(),"model":model.get_untracked(),"audio_track":track
+            "automatic":automatic.get_untracked()
         });
         busy.set(true);
         issue.set(String::new());
@@ -303,35 +275,6 @@ pub(super) fn actions(
             Box::new(move || queue("youtube_captions")),
         ));
     }
-    let mut local = vec![k::div_text("card-title", "Generate from audio".into())];
-    if !ready_local {
-        let issue = tools["whisper_issue"].as_str().unwrap_or(
-            "Set MONARR_WHISPER_MODELS to a server folder containing multilingual APR v2 or GGML weights.",
-        );
-        local.push(k::div_text("field-hint", issue.to_owned()));
-    } else {
-        local.push(k::div_text("field-hint","Choose the spoken language above. Whisper transcribes one audio track locally. Larger models take more memory and time.".into()));
-        local.push(k::div_text("field-hint", "Whisper model".into()));
-        local.push(dom::select_sig(
-            "sub-video",
-            models
-                .into_iter()
-                .map(|key| {
-                    let name = model_name(&key);
-                    (key, name)
-                })
-                .collect(),
-            model,
-        ));
-        local.push(k::input("Audio track number", "number", "1", audio));
-        local.push(k::btn_dis(
-            "btn sm",
-            "Generate subtitles",
-            Box::new(move || active || busy.get() || !app.is_module_running("media-subtitles")),
-            "Transcribe this video and save a new SRT",
-            Box::new(move || queue("transcribe_audio")),
-        ));
-    }
     k::div(
         "card sub-file",
         vec![
@@ -341,15 +284,12 @@ pub(super) fn actions(
                 "These actions apply to the selected video only. Existing subtitle files are kept."
                     .into(),
             ),
-            if ready_yt || ready_local {
+            if ready_yt {
                 language_picker(languages, lang, true)
             } else {
                 sk::empty()
             },
-            k::div(
-                "sub-choices",
-                vec![k::div("stack", youtube), k::div("stack", local)],
-            ),
+            k::div("stack", youtube),
             k::dyn_v(Box::new(move || {
                 if issue.get().is_empty() {
                     sk::empty()

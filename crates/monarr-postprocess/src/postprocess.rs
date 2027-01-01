@@ -12,8 +12,8 @@ use crate::subtitle_module::{dedupe_wanted_slots, merge_sidecar_rows, subtitle_f
 use crate::subtitles::{
     canonical_sidecar_filename, clean_ocr_errors, decode_subtitle_bytes_to_utf8,
     discover_all_sidecars, file_mediainfo_fingerprint, normalize_lang_code, parse_sidecar_filename,
-    probe_embedded_tracks_cached, probe_embedded_tracks_for_search, read_subtitle_bytes_bounded,
-    retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags, validate_sidecar_target_path,
+    probe_embedded_tracks_for_search, read_subtitle_bytes_bounded, retime_srt_fps,
+    shift_srt_timestamps, strip_sdh_hi_tags, validate_sidecar_target_path,
     validate_subtitle_content, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
 use crate::sync_tracks::Selection;
@@ -4341,41 +4341,6 @@ impl SubtitlePostProcessHandler {
         }
 
         if captions::is_caption_job(&job.detail_json) {
-            // Serialize the check and publication too. A second claim must
-            // observe subtitles written while it was waiting for Whisper.
-            let _transcript = if job.detail_json["action"] == "transcribe_audio" {
-                Some(tokio::select! {
-                    _ = ctx.cancel.cancelled() => return Self::claim_lost_outcome(),
-                    lock = captions::ONE_TRANSCRIPT.lock() => lock,
-                })
-            } else {
-                None
-            };
-            if job.detail_json["series"] == true {
-                if !ctx.is_claim_active().await {
-                    return Self::claim_lost_outcome();
-                }
-                match captions::series::already_covered(
-                    &ctx.db,
-                    media_file_id,
-                    &ctx_data.video_path,
-                    job.detail_json["language"].as_str().unwrap_or_default(),
-                )
-                .await
-                {
-                    Ok(true) => {
-                        return JobOutcome::Succeeded {
-                            result_json: json!({"skipped": "already_subtitled"}),
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        return JobOutcome::Blocked {
-                            reason: e.to_string(),
-                        }
-                    }
-                }
-            }
             return self
                 .execute_manual_upload(ctx, job, media_file_id, &ctx_data, false)
                 .await;
@@ -6337,10 +6302,6 @@ impl PostProcessJobHandler for SubtitlePostProcessHandler {
             // full movie verification inside execute(). Provider timeouts still
             // apply independently and the worker renews the lease throughout.
             self.default_timeout() + Duration::from_secs(4 * 60 * 60)
-        } else if job.detail_json["action"] == "transcribe_audio" {
-            // The two worker slots can share one Whisper slot. Include time
-            // spent waiting behind the other transcript plus publication.
-            Duration::from_secs(2 * (900 + 14_400) + 600)
         } else {
             self.default_timeout()
         }
@@ -6665,47 +6626,17 @@ Copy that, standing by.
         assert_eq!(j0.result_json["handled_kind"], "kometa_overlay_render");
     }
 
-    // A private child keeps the synthetic model directory and fallback decoder
-    // out of other tests. No network request or real model is needed.
-    #[cfg(all(unix, feature = "native-speech"))]
+    #[cfg(unix)]
     #[test]
     fn caption_jobs_use_only_the_selected_source_and_protect_tracks() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
-        let audio = dir.path().join("audio");
-        std::fs::write(
-            &audio,
-            r#"#!/bin/sh
-case " $* " in *" 0:a:1 "*) echo decoded > speech.wav;; *) exit 1;; esac
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&audio, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut header = [
-            0x67676d6c_u32,
-            51865,
-            1500,
-            512,
-            8,
-            6,
-            448,
-            512,
-            8,
-            6,
-            80,
-            1,
-        ]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
-        header.resize(64, 0);
-        std::fs::write(dir.path().join("ggml-base.bin"), header).unwrap();
-        let result=std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact","postprocess::tests::subtitle_handler_supports_manual_upload_sync_from_track_id_and_blacklist"])
-            .env("MONARR_TEST_CAPTIONS","1")
-            .env("MONARR_CAPTION_FFMPEG",audio)
-            .env_remove("MONARR_WHISPER_CLI")
-            .env("MONARR_WHISPER_MODELS",dir.path()).output().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "postprocess::tests::subtitle_handler_supports_manual_upload_sync_from_track_id_and_blacklist",
+            ])
+            .env("MONARR_TEST_CAPTIONS", "1")
+            .output()
+            .unwrap();
         let output = String::from_utf8_lossy(&result.stdout);
         assert!(
             result.status.success() && output.contains("1 passed"),
@@ -6730,7 +6661,7 @@ case " $* " in *" 0:a:1 "*) echo decoded > speech.wav;; *) exit 1;; esac
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("subs.db")).unwrap();
         let now = Utc::now();
-        let video_path = dir.path().join("Severance.S02E01.mkv");
+        let video_path = dir.path().join("Severance.S02E01.wav");
         write_sync_fixture(&video_path);
         let original_video = std::fs::read(&video_path).unwrap();
 
@@ -6824,135 +6755,48 @@ case " $* " in *" 0:a:1 "*) echo decoded > speech.wav;; *) exit 1;; esac
         if std::env::var_os("MONARR_TEST_CAPTIONS").is_some() {
             let cancel = CancellationToken::new();
             let yt = json!({"action":"youtube_captions","video_id":"abcdefghijk","language":"es"});
-            let local =
-                json!({"action":"transcribe_audio","audio_track":2,"model":"base","language":"fr"});
             let admission =
                 SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(None));
             let info = captions::languages(&db, &admission, "tv-1", "mf-tv-1", &yt)
                 .await
                 .unwrap();
             assert_eq!(info["creator"], json!(["es"]));
-            for (input, provider, content) in [
-                (yt, "youtube_creator", "Hola"),
-                (local, "whisper", "Bonjour"),
-            ] {
-                assert!(captions::prepare(&db, "wrong", "mf-tv-1", &input)
-                    .await
-                    .is_err());
-                let mut job = EnqueuePostprocessJob::new(
-                    provider,
-                    "subtitles",
-                    PostProcessJobKind::SubtitleFetch,
-                    false,
-                );
-                job.catalog_item_id = Some("tv-1".into());
-                job.media_file_id = Some("mf-tv-1".into());
-                job.detail_json = captions::prepare(&db, "tv-1", "mf-tv-1", &input)
-                    .await
-                    .unwrap();
-                worker.enqueue(&job).await.unwrap();
-                assert!(worker.process_once(&cancel).await.unwrap());
-                let result = crate::worker::get_postprocess_job(&db, provider)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    result.status,
-                    PostProcessJobStatus::Succeeded,
-                    "{:?}",
-                    result.last_error
-                );
-                assert_eq!(result.result_json["provider"], provider);
-                assert!(
-                    std::fs::read_to_string(result.result_json["path"].as_str().unwrap())
-                        .unwrap()
-                        .contains(content)
-                );
-                assert!(captions::prepare(&db, "tv-1", "mf-tv-1", &input)
-                    .await
-                    .is_err());
-            }
-            assert_eq!(std::fs::read(&video_path).unwrap(), original_video);
-            // The child has real queue/worker semantics and isolated fake tools.
-            // Add a second season, a special, and one unavailable file.
-            for name in ["S02E02", "S03E01", "S00E01", "S03E02"] {
-                let path = dir.path().join(format!("Series.{name}.mkv"));
-                std::fs::write(&path, b"sample").unwrap();
-                db.insert_media_file(&MediaFileEntry {
-                    id: name.to_string(),
-                    ..MediaFileEntry::discovered(
-                        "tv-1",
-                        path.clone(),
-                        &std::fs::metadata(&path).unwrap(),
-                    )
-                })
-                .await
-                .unwrap();
-                if name == "S03E02" {
-                    std::fs::remove_file(path).unwrap();
-                }
-            }
-            let preview = json!({"action":"transcribe_show","audio_track":2,
-                "model":"base","language":"fr","dry_run":true});
-            let review = captions::transcribe_show(&db, "tv-1", &preview)
-                .await
-                .unwrap();
-            assert_eq!(review["eligible"], 3);
-            assert_eq!(review["unavailable"], 1);
-            assert_eq!(review["existing"], 1);
-            assert_eq!(review["unchecked"], 3);
-            assert!(!worker.process_once(&cancel).await.unwrap());
-            let mut confirm = preview.clone();
-            confirm["dry_run"] = json!(false);
-            confirm["selection"] = review["selection"].clone();
-            assert!(captions::transcribe_show(&db, "tv-1", &confirm)
+            assert!(captions::prepare(&db, "wrong", "mf-tv-1", &yt)
                 .await
                 .is_err());
-            confirm["confirm"] = json!(true);
-            let prior = dir.path().join("Series.S02E02.fr.srt");
-            std::fs::write(&prior, b"prior").unwrap();
-            assert!(captions::transcribe_show(&db, "tv-1", &confirm)
-                .await
-                .is_err());
-            assert!(!worker.process_once(&cancel).await.unwrap());
-            let review = captions::transcribe_show(&db, "tv-1", &preview)
-                .await
-                .unwrap();
-            confirm["selection"] = review["selection"].clone();
-            let (a, b) = tokio::join!(
-                captions::transcribe_show(&db, "tv-1", &confirm),
-                captions::transcribe_show(&db, "tv-1", &confirm)
-            );
-            assert_ne!(a.is_ok(), b.is_ok());
-            assert_eq!(a.or(b).unwrap()["queued"], 2);
-            let review = captions::transcribe_show(&db, "tv-1", &preview)
-                .await
-                .unwrap();
-            assert_eq!(review["pending"], 2);
-            assert_eq!(review["eligible"], 0);
-            let mut duplicate = EnqueuePostprocessJob::new(
-                "manual-duplicate",
+            let mut job = EnqueuePostprocessJob::new(
+                "youtube_creator",
                 "subtitles",
                 PostProcessJobKind::SubtitleFetch,
                 false,
             );
-            duplicate.catalog_item_id = Some("tv-1".into());
-            duplicate.media_file_id = Some("S03E01".into());
-            duplicate.detail_json = json!({"action":"transcribe_audio","language":"fr"});
-            assert!(worker.enqueue(&duplicate).await.is_err());
-            let late = dir.path().join("Series.S03E01.fr.srt");
-            std::fs::write(&late, b"late").unwrap();
-            for _ in 0..2 {
-                assert!(worker.process_once(&cancel).await.unwrap());
-            }
-            assert!(!worker.process_once(&cancel).await.unwrap());
-            assert_eq!(std::fs::read(prior).unwrap(), b"prior");
-            assert_eq!(std::fs::read(late).unwrap(), b"late");
-            assert!(
-                std::fs::read_to_string(dir.path().join("Series.S00E01.fr.srt"))
-                    .unwrap()
-                    .contains("Bonjour")
+            job.catalog_item_id = Some("tv-1".into());
+            job.media_file_id = Some("mf-tv-1".into());
+            job.detail_json = captions::prepare(&db, "tv-1", "mf-tv-1", &yt)
+                .await
+                .unwrap();
+            worker.enqueue(&job).await.unwrap();
+            assert!(worker.process_once(&cancel).await.unwrap());
+            let result = crate::worker::get_postprocess_job(&db, "youtube_creator")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.status,
+                PostProcessJobStatus::Succeeded,
+                "{:?}",
+                result.last_error
             );
+            assert_eq!(result.result_json["provider"], "youtube_creator");
+            assert!(
+                std::fs::read_to_string(result.result_json["path"].as_str().unwrap())
+                    .unwrap()
+                    .contains("Hola")
+            );
+            assert!(captions::prepare(&db, "tv-1", "mf-tv-1", &yt)
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&video_path).unwrap(), original_video);
             return;
         }
 

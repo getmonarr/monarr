@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Pull-based Mac verification, zero-HIL auto-merge, and gated NAS deployer for Monarr Assistant PRs.
+"""Pull-based Mac local check runner and gated NAS deployer for Monarr.
 
-Polls `GET /api/v1/assistant/incidents` on Monarr:
-1. Checks out any `pr_open` or `remediated` PR at its exact `head_sha` in an isolated
-   temporary git worktree, runs scoped tests (`cargo`, `node --check`, Python `unittest`),
-   and posts a SHA-pinned verification attestation to
-   `POST /api/v1/assistant/incidents/{id}/verification` (with `auto_merge=True` when
-   `--auto-merge` is enabled so `monarr-assistant` immediately squash-merges and syncs
-   `/home/agent/repo` on `nas-host`).
+1. Runs scoped local checks (`--verify-local`, `--check-wasm-cap`, `--run-client-checks`)
+   across Rust, JS, and Python test suites.
 2. Production auto-deploy is DISABLED by default (`--no-auto-deploy` / `MONARR_AUTO_DEPLOY=0`).
    When `--auto-deploy` (`MONARR_AUTO_DEPLOY=1`) is explicitly enabled by the operator,
    verifies live container config/mount and `compiled_modules == 26` parity fail-closed,
@@ -47,8 +42,6 @@ NAS_MONARR_DATA_DIR = "/var/lib/monarr/data"
 DEFAULT_RUNTIME_BASE = "monarr:runtime-20261228"
 EXPECTED_PROD_COMPILED_MODULES = len(module_gate.BASELINE)
 MIN_CONTAINER_MEMORY_BYTES = 1024 * 1024 * 1024  # 1 GiB minimum when a memory limit is configured
-NAS_ASSISTANT_BUILD_DIR = "/var/lib/monarr-assistant/build"
-NAS_ASSISTANT_HOME_DIR = "/var/lib/monarr-assistant/home"
 RELEASE_REQUIRED_SCRIPTS = (
     "build.sh",
     "stage-image.sh",
@@ -234,40 +227,6 @@ def _is_cargo_test_cmd(cmd):
     return len(cmd) >= 2 and cmd[0] == "cargo" and cmd[1] == "test"
 
 
-def build_assistant_curl_script(endpoints, assistant_token=""):
-    """Build a POSIX shell script to POST to local monarr-assistant endpoints with Bearer auth."""
-    token = (assistant_token or "").strip()
-    lines = ["set -e"]
-    if token:
-        lines.append(f"ASSISTANT_AUTH_TOKEN={shlex.quote(token)}")
-    else:
-        lines.append('ASSISTANT_AUTH_TOKEN="${ASSISTANT_AUTH_TOKEN:-}"')
-        lines.append(
-            f'if [ -z "$ASSISTANT_AUTH_TOKEN" ] && [ -f {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")} ]; then '
-            f'ASSISTANT_AUTH_TOKEN="$(tr -d "\\r\\n" < {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")})"; fi'
-        )
-    for ep in endpoints:
-        path = ep if ep.startswith("/") else f"/{ep}"
-        url = f"http://127.0.0.1:8788{path}"
-        lines.append(
-            'if [ -n "$ASSISTANT_AUTH_TOKEN" ]; then '
-            f'curl -fsS --max-time 15 -X POST -H "Authorization: Bearer $ASSISTANT_AUTH_TOKEN" {shlex.quote(url)}; '
-            "else "
-            'echo "ERROR: ASSISTANT_AUTH_TOKEN is required for monarr-assistant calls" >&2; exit 1; '
-            "fi"
-        )
-    return "\n".join(lines) + "\n"
-
-
-def call_assistant_over_ssh(nas_host, endpoints, assistant_token="", timeout=30):
-    script = build_assistant_curl_script(endpoints, assistant_token=assistant_token)
-    return run_cmd(
-        ["/usr/bin/ssh", "-o", "ConnectTimeout=5", nas_host, "sh", "-s"],
-        timeout=timeout,
-        input_text=script,
-    )
-
-
 def detect_pr_changed_files(wt_dir, base_ref="origin/main"):
     """Return all files modified across the PR commit range (`merge-base..HEAD`)."""
     rc_mb, mb_out, _ = run_cmd(["git", "merge-base", base_ref, "HEAD"], cwd=wt_dir, timeout=15)
@@ -366,7 +325,6 @@ def determine_checks(changed_files):
     run_transition_web_tests = False
     run_qbit_client_checks = False
     run_nas_feature_check = False
-    run_assistant_py = False
     run_verifier_py = False
     run_docs_parity_py = False
     run_unraid_xml = False
@@ -451,8 +409,6 @@ def determine_checks(changed_files):
             if p == "bin/monarr/src/transition.rs":
                 run_transition_checks = True
                 run_transition_web_tests = True
-        elif p.startswith("docker/assistant/"):
-            run_assistant_py = True
         if p.endswith((".rs", ".toml", ".lock", ".js", ".mjs", ".cjs", ".py", ".yml", ".yaml", ".sh")):
             run_secret_scan = True
 
@@ -498,11 +454,6 @@ def determine_checks(changed_files):
         )
     if run_xtask_tests:
         add_cmd("cargo test -p xtask", ["cargo", "test", "-p", "xtask"])
-    if run_assistant_py:
-        add_cmd(
-            "python unittest",
-            [sys.executable, "-m", "unittest", "discover", "-s", "docker/assistant", "-p", "test_*.py", "-v"],
-        )
     if run_verifier_py:
         add_cmd(
             "python py_compile monarr_pr_verifier.py",
@@ -610,209 +561,12 @@ def determine_checks(changed_files):
     return commands
 
 
-def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
-    inc_id = inc.get("id")
-    head_sha = (inc.get("head_sha") or (inc.get("repair") or {}).get("head_sha") or "").strip()
-    pr_num = inc.get("pr_number")
-    if not inc_id or not head_sha or not pr_num:
-        return None
-
-    log_json("info", "verify_start", incident_id=inc_id, pr_number=pr_num, head_sha=head_sha[:12])
-    api_request(
-        monarr_url,
-        f"/api/v1/assistant/incidents/{inc_id}/verification",
-        method="POST",
-        api_key=api_key,
-        payload={
-            "head_sha": head_sha,
-            "status": "running",
-            "runner": os.uname().nodename,
-            "summary": f"Verification started on {os.uname().nodename}",
-            "tests_run": [],
-        },
-    )
-
-    tmpdir = tempfile.mkdtemp(prefix=f"monarr-verify-pr{pr_num}-")
-    wt_dir = os.path.join(tmpdir, "wt")
-    ver_resp = None
-    try:
-        run_cmd(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60)
-        rc_f, _, err_f = run_cmd(["git", "fetch", "origin", f"pull/{pr_num}/head"], cwd=repo_dir, timeout=60)
-        if rc_f != 0:
-            raise RuntimeError(f"git fetch pull/{pr_num}/head failed: {err_f}")
-
-        rc_w, _, err_w = run_cmd(["git", "worktree", "add", "--detach", wt_dir, head_sha], cwd=repo_dir, timeout=45)
-        if rc_w != 0:
-            raise RuntimeError(f"git worktree add {head_sha} failed: {err_w}")
-
-        rc_h, actual_sha, _ = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt_dir, timeout=10)
-        if rc_h != 0 or actual_sha.strip() != head_sha:
-            raise RuntimeError(f"Checked out SHA {actual_sha.strip()} != expected {head_sha}")
-
-        # Prefer authoritative git range diff (merge-base..HEAD) across all PR commits;
-        # fall back to API metadata only if git diff yields nothing.
-        changed_files = detect_pr_changed_files(wt_dir, base_ref="origin/main") or (
-            inc.get("changed_files") or []
-        )
-
-        checks = determine_checks(changed_files)
-        tests_run = []
-        logs = []
-        all_ok = True
-
-        for label, cmd in checks:
-            tests_run.append(label)
-            is_test = _is_cargo_test_cmd(cmd)
-            env_patch = build_subprocess_env(
-                repo_dir,
-                is_wasm=_is_wasm_cmd(cmd),
-                strip_proxies=is_test,
-                is_cargo_test=is_test,
-            )
-            rc, out, err = run_cmd(cmd, cwd=wt_dir, env=env_patch, timeout=600)
-            logs.append(f"$ {' '.join(cmd)} -> rc={rc}\n{out[-1200:]}\n{err[-800:]}")
-            if rc != 0:
-                all_ok = False
-                break
-
-        status_str = "pass" if all_ok else "fail"
-        summary = (
-            f"All {len(tests_run)} check(s) passed at {head_sha[:12]}"
-            if all_ok
-            else f"Verification failed on {tests_run[-1]} at {head_sha[:12]}"
-        )
-        _, ver_resp = api_request(
-            monarr_url,
-            f"/api/v1/assistant/incidents/{inc_id}/verification",
-            method="POST",
-            api_key=api_key,
-            payload={
-                "head_sha": head_sha,
-                "status": status_str,
-                "auto_merge": bool(auto_merge and all_ok),
-                "runner": os.uname().nodename,
-                "summary": summary,
-                "tests_run": tests_run,
-                "log_excerpt": "\n---\n".join(logs)[-4000:],
-            },
-            timeout=90,
-        )
-        log_json(
-            "info" if all_ok else "warn",
-            "verify_done",
-            incident_id=inc_id,
-            pr_number=pr_num,
-            status=status_str,
-            auto_merge_result=(ver_resp or {}).get("auto_merge"),
-        )
-    except Exception as exc:
-        try:
-            api_request(
-                monarr_url,
-                f"/api/v1/assistant/incidents/{inc_id}/verification",
-                method="POST",
-                api_key=api_key,
-                payload={
-                    "head_sha": head_sha,
-                    "status": "fail",
-                    "runner": os.uname().nodename,
-                    "summary": f"Verifier error: {exc}",
-                    "tests_run": [],
-                    "log_excerpt": str(exc)[:4000],
-                },
-            )
-        except Exception:
-            pass
-        log_json("error", "verify_error", incident_id=inc_id, pr_number=pr_num, error=str(exc))
-    finally:
-        run_cmd(["git", "worktree", "remove", "--force", wt_dir], cwd=repo_dir, timeout=20)
-        run_cmd(["git", "worktree", "prune"], cwd=repo_dir, timeout=15)
-        shutil.rmtree(tmpdir, ignore_errors=True)
-    return ver_resp
-
-
 def _sha_matches(a, b):
     a = (a or "").strip().lower()
     b = (b or "").strip().lower()
     if not a or not b or a == "unknown" or b == "unknown":
         return False
     return a.startswith(b) or b.startswith(a)
-
-
-def deploy_assistant_to_nas(wt_dir, nas_host, monarr_status_url, assistant_token=""):
-    dockerfile = os.path.join(wt_dir, "docker", "assistant", "Dockerfile")
-    server_py = os.path.join(wt_dir, "docker", "assistant", "assistant_server.py")
-    log_json("info", "deploy_assistant_start", nas_host=nas_host)
-    rc, _, err = run_cmd(
-        [
-            "/usr/bin/scp",
-            "-o",
-            "ConnectTimeout=10",
-            dockerfile,
-            server_py,
-            f"{nas_host}:{NAS_ASSISTANT_BUILD_DIR}/",
-        ],
-        timeout=60,
-    )
-    if rc != 0:
-        raise RuntimeError(f"scp assistant files failed: {err}")
-
-    token_clean = (assistant_token or "").strip()
-    token_setup = (
-        f"ASSISTANT_AUTH_TOKEN={shlex.quote(token_clean)}"
-        if token_clean
-        else (
-            f'if [ -f {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")} ]; then '
-            f'ASSISTANT_AUTH_TOKEN="$(tr -d "\\r\\n" < {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")})"; '
-            'else ASSISTANT_AUTH_TOKEN=""; fi'
-        )
-    )
-    remote_script = f"""set -e
-DOCKER={shlex.quote(NAS_DOCKER)}
-{token_setup}
-$DOCKER build -t monarr-assistant:local {shlex.quote(NAS_ASSISTANT_BUILD_DIR)}
-$DOCKER stop -t 15 monarr-assistant 2>/dev/null || true
-$DOCKER rm monarr-assistant 2>/dev/null || true
-if [ -n "$ASSISTANT_AUTH_TOKEN" ]; then
-  $DOCKER run -d --name monarr-assistant \
-    --restart unless-stopped \
-    --network host \
-    --memory 1536m --memory-swap 1536m \
-    --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
-    -e AUTO_MERGE_ENABLED=1 \
-    -e ASSISTANT_AUTH_TOKEN="$ASSISTANT_AUTH_TOKEN" \
-    -e MONARR_STATUS_URL={shlex.quote(monarr_status_url)} \
-    -v {shlex.quote(NAS_ASSISTANT_HOME_DIR)}:/home/agent \
-    monarr-assistant:local
-else
-  $DOCKER run -d --name monarr-assistant \
-    --restart unless-stopped \
-    --network host \
-    --memory 1536m --memory-swap 1536m \
-    --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
-    -e AUTO_MERGE_ENABLED=1 \
-    -e MONARR_STATUS_URL={shlex.quote(monarr_status_url)} \
-    -v {shlex.quote(NAS_ASSISTANT_HOME_DIR)}:/home/agent \
-    monarr-assistant:local
-fi
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS --max-time 3 http://127.0.0.1:8788/healthz >/dev/null 2>&1; then
-    echo "ASSISTANT_HEALTHY"
-    exit 0
-  fi
-  sleep 1
-done
-echo "ASSISTANT_HEALTH_TIMEOUT" >&2
-exit 1
-"""
-    rc2, out2, err2 = run_cmd(
-        ["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, "sh", "-s"],
-        timeout=240,
-        input_text=remote_script,
-    )
-    if rc2 != 0:
-        raise RuntimeError(f"deploy assistant failed: {err2 or out2}")
-    log_json("info", "deploy_assistant_done", nas_host=nas_host)
 
 
 def verify_module_health(monarr_url, api_key, status, expected_modules):
@@ -1153,17 +907,9 @@ def maybe_auto_deploy(
     monarr_url,
     api_key,
     nas_host,
-    assistant_token="",
     deploy_root=NAS_MONARR_DEPLOY_ROOT,
     runtime_base=DEFAULT_RUNTIME_BASE,
 ):
-    _, inc_data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
-    merged_incidents = [
-        inc for inc in (inc_data.get("incidents") or []) if inc.get("status") == "pr_merged"
-    ]
-    if not merged_incidents:
-        return False
-
     _, st_body = api_request(monarr_url, "/api/v1/status", method="GET", api_key=api_key)
     running_sha = str((st_body or {}).get("git_sha") or "").strip()
 
@@ -1177,7 +923,6 @@ def maybe_auto_deploy(
         return False
 
     if _sha_matches(running_sha, target_sha):
-        call_assistant_over_ssh(nas_host, ["/v1/reconcile"], assistant_token=assistant_token, timeout=20)
         return False
 
     if target_sha in _FAILED_DEPLOY_SHAS:
@@ -1193,10 +938,11 @@ def maybe_auto_deploy(
         if rc_d == 0:
             changed_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
 
-    assistant_changed = any(p.startswith("docker/assistant/") for p in changed_files)
     monarr_changed = (not changed_files) or any(
         p.startswith(("bin/", "crates/", "Cargo.toml", "Cargo.lock")) for p in changed_files
     )
+    if not monarr_changed:
+        return False
 
     tmpdir = tempfile.mkdtemp(prefix=f"monarr-deploy-{target_sha[:8]}-")
     wt_dir = os.path.join(tmpdir, "wt")
@@ -1205,37 +951,21 @@ def maybe_auto_deploy(
         if rc_w != 0:
             raise RuntimeError(f"git worktree add {target_sha} failed: {err_w}")
 
-        if assistant_changed:
-            deploy_assistant_to_nas(
-                wt_dir,
-                nas_host,
-                monarr_url.rstrip("/") + "/api/v1/status",
-                assistant_token=assistant_token,
-            )
-        if monarr_changed:
-            deploy_monarr_to_nas(
-                repo_dir,
-                wt_dir,
-                target_sha,
-                nas_host,
-                monarr_url,
-                api_key,
-                deploy_root=deploy_root,
-                runtime_base=runtime_base,
-            )
-
-        call_assistant_over_ssh(
+        deploy_monarr_to_nas(
+            repo_dir,
+            wt_dir,
+            target_sha,
             nas_host,
-            ["/v1/sync-repo", "/v1/reconcile"],
-            assistant_token=assistant_token,
-            timeout=45,
+            monarr_url,
+            api_key,
+            deploy_root=deploy_root,
+            runtime_base=runtime_base,
         )
         log_json(
             "info",
             "auto_deploy_complete",
             target_sha=target_sha[:12],
-            monarr_deployed=monarr_changed,
-            assistant_deployed=assistant_changed,
+            monarr_deployed=True,
         )
         return True
     except Exception as exc:
@@ -1252,46 +982,17 @@ def poll_once(
     repo_dir,
     monarr_url,
     api_key,
-    auto_merge=False,
     auto_deploy=False,
     nas_host="nas-host",
-    assistant_token="",
     deploy_root=NAS_MONARR_DEPLOY_ROOT,
     runtime_base=DEFAULT_RUNTIME_BASE,
 ):
-    _, data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
-    for inc in data.get("incidents") or []:
-        st = inc.get("status")
-        head_sha = (inc.get("head_sha") or (inc.get("repair") or {}).get("head_sha") or "").strip()
-        pr_num = inc.get("pr_number")
-        ver = inc.get("verification") if isinstance(inc.get("verification"), dict) else {}
-        if not pr_num or not head_sha:
-            continue
-        if st in ("pr_open", "remediated") or (
-            st in ("verified_pass", "verified_fail") and ver.get("head_sha") != head_sha
-        ):
-            verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=auto_merge)
-        elif auto_merge and st == "verified_pass" and ver.get("head_sha") == head_sha:
-            try:
-                _, m_res = api_request(
-                    monarr_url,
-                    f"/api/v1/assistant/incidents/{inc['id']}/merge",
-                    method="POST",
-                    api_key=api_key,
-                    payload={"head_sha": head_sha, "auto_merge": True},
-                    timeout=90,
-                )
-                log_json("info", "auto_merge_verified_pass", incident_id=inc["id"], pr_number=pr_num, result=m_res)
-            except Exception as exc:
-                log_json("warn", "auto_merge_verified_pass_failed", incident_id=inc["id"], pr_number=pr_num, error=str(exc))
-
     if auto_deploy:
         maybe_auto_deploy(
             repo_dir,
             monarr_url,
             api_key,
             nas_host,
-            assistant_token=assistant_token,
             deploy_root=deploy_root,
             runtime_base=runtime_base,
         )
@@ -1369,17 +1070,14 @@ def run_client_checks(repo_dir):
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(
-        description="Mac PR verifier, auto-merger & gated scripts/release/ NAS deployer for Monarr Assistant PRs"
+        description="Mac local check runner & gated scripts/release/ NAS deployer for Monarr"
     )
     parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--api-key", default=os.environ.get("MONARR_API_KEY", ""))
-    parser.add_argument("--assistant-auth-token", default=os.environ.get("ASSISTANT_AUTH_TOKEN", ""))
     parser.add_argument("--repo-dir", default=os.environ.get("MONARR_REPO_DIR", os.getcwd()))
     parser.add_argument("--nas-host", default=os.environ.get("MONARR_NAS_HOST", "nas-host"))
     parser.add_argument("--deploy-root", default=os.environ.get("MONARR_DEPLOY_ROOT", NAS_MONARR_DEPLOY_ROOT))
     parser.add_argument("--runtime-base", default=os.environ.get("MONARR_RUNTIME_BASE", DEFAULT_RUNTIME_BASE))
-    parser.add_argument("--auto-merge", action="store_true", default=os.environ.get("MONARR_AUTO_MERGE", "1") == "1")
-    parser.add_argument("--no-auto-merge", dest="auto_merge", action="store_false")
     parser.add_argument(
         "--auto-deploy",
         action="store_true",
@@ -1390,7 +1088,7 @@ def build_arg_parser():
     parser.add_argument("--lock-file", default="/tmp/monarr_pr_verifier.lock")
     parser.add_argument("--interval", type=int, default=45)
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS/assistant")
+    parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS")
     parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
     parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist (incl. globe.min.js) gzipped total <= 2097152 B")
     parser.add_argument("--run-client-checks", "--run-chaos", dest="run_client_checks", action="store_true", help="Run monarr-clients clippy + integration suite directly against --repo-dir")
@@ -1436,9 +1134,7 @@ def main():
         nas_host=args.nas_host,
         deploy_root=args.deploy_root,
         runtime_base=args.runtime_base,
-        auto_merge=args.auto_merge,
         auto_deploy=args.auto_deploy,
-        assistant_auth_configured=bool(args.assistant_auth_token),
         interval=args.interval,
     )
 
@@ -1447,10 +1143,8 @@ def main():
             args.repo_dir,
             args.monarr_url,
             args.api_key,
-            auto_merge=args.auto_merge,
             auto_deploy=args.auto_deploy,
             nas_host=args.nas_host,
-            assistant_token=args.assistant_auth_token,
             deploy_root=args.deploy_root,
             runtime_base=args.runtime_base,
         )
@@ -1462,10 +1156,8 @@ def main():
                 args.repo_dir,
                 args.monarr_url,
                 args.api_key,
-                auto_merge=args.auto_merge,
                 auto_deploy=args.auto_deploy,
                 nas_host=args.nas_host,
-                assistant_token=args.assistant_auth_token,
                 deploy_root=args.deploy_root,
                 runtime_base=args.runtime_base,
             )

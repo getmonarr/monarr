@@ -234,10 +234,10 @@ fn packet_original(
 }
 
 #[test]
-fn speech_opus_mp4_uses_edits_once_across_different_clocks() {
+fn opus_mp4_uses_edits_once_across_different_clocks() {
     use containr::{mp4, EditEntry, EditList, TrackKind};
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("speech.mp4");
+    let path = dir.path().join("sample.mp4");
     let mut mux = mp4::Muxer::new(
         File::create_new(&path).unwrap(),
         mp4::MuxOptions {
@@ -281,7 +281,8 @@ fn speech_opus_mp4_uses_edits_once_across_different_clocks() {
     drop(mux.finish().unwrap());
     let bytes = original_s32(&path, 48_000, 1, 10_000, |_| {}, || false).unwrap();
     assert_eq!(bytes, 27 * 48 * 4);
-    assert_eq!(speech_prefix(&path, 1, || false).unwrap().len(), 27 * 16);
+    let mut wav = tempfile::tempfile().unwrap();
+    assert_eq!(mono_wav(&path, 0, &mut wav, || false).unwrap(), 27 * 16);
 }
 
 enum Sink<'a> {
@@ -391,7 +392,7 @@ fn decode(
             }
             let selected = &tracks[n];
             // Preserve all channels for raw listening receipts. Playback
-            // and speech can use the clock-aware Matroska stereo decoder.
+            // and mono export can use the clock-aware Matroska stereo decoder.
             let block_audio = !matches!(&sink, Sink::Original { .. })
                 && matches!(
                     selected.codec_id(),
@@ -630,29 +631,7 @@ fn decode(
     Ok(count)
 }
 
-/// Decode at most the opening 390 seconds once for local speech verification.
-/// Every classifier window must still be checked against the actual sample count.
-pub fn speech_prefix(path: &Path, seconds: u32, cancel: impl Fn() -> bool) -> Result<Vec<i16>> {
-    if !(1..=390).contains(&seconds) {
-        return Err("invalid speech prefix length".into());
-    }
-    let limit = seconds as usize * 16_000;
-    let mut data = Vec::with_capacity(limit);
-    mono(
-        path,
-        Track::Audio(0),
-        16_000,
-        limit as u64,
-        |v| {
-            data.push(v);
-            Ok(())
-        },
-        cancel,
-    )?;
-    Ok(data)
-}
-
-fn speech_spec() -> hound::WavSpec {
+fn mono_wav_spec() -> hound::WavSpec {
     hound::WavSpec {
         channels: 1,
         sample_rate: 16000,
@@ -661,28 +640,14 @@ fn speech_spec() -> hound::WavSpec {
     }
 }
 
-/// Encode one complete classifier window without creating an audio file.
-pub fn speech_window_wav(samples: &[i16]) -> Result<Vec<u8>> {
-    if samples.len() != 30 * 16_000 {
-        return Err("incomplete speech window".into());
-    }
-    let mut wav = io::Cursor::new(Vec::with_capacity(44 + 2 * samples.len()));
-    let mut writer = hound::WavWriter::new(&mut wav, speech_spec())?;
-    for &v in samples {
-        writer.write_sample(v)?;
-    }
-    writer.finalize()?;
-    Ok(wav.into_inner())
-}
-
-/// Produce Whisper's mono PCM input in a private staging file.
-pub fn speech_wav(
+/// Export 16 kHz mono PCM WAV into a staging file.
+pub fn mono_wav(
     path: &Path,
     track: usize,
     output: &mut File,
     cancel: impl Fn() -> bool,
 ) -> Result<u64> {
-    let mut writer = hound::WavWriter::new(io::BufWriter::new(output), speech_spec())?;
+    let mut writer = hound::WavWriter::new(io::BufWriter::new(output), mono_wav_spec())?;
     const MAX: u64 = 511 * 1024 * 1024 / 2 - 22;
     let samples = mono(
         path,
@@ -693,7 +658,7 @@ pub fn speech_wav(
         cancel,
     )?;
     if samples >= MAX {
-        return Err("speech file too long".into());
+        return Err("wav export too long".into());
     }
     writer.finalize()?;
     Ok(samples)
@@ -1153,10 +1118,3 @@ pub fn copy_with_audio_language(
     target.sync_all()?;
     Ok(true)
 }
-
-mod speech_models;
-pub use speech_models::*;
-
-/// Serialize model loads across captions and YouTube language checks. Both
-/// callers recheck headroom while holding this guard before spawning a worker.
-pub static SPEECH_WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

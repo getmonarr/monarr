@@ -740,12 +740,12 @@ pub(super) fn audio_language_offset(file: &mut File, len: u64) -> Option<u64> {
 }
 
 #[test]
-fn speech_retag_preserves_original_audio_and_full_track_digest_input() {
-    use super::decode::{copy_with_audio_language, original_s32, speech_prefix};
+fn audio_language_retag_preserves_original_audio_and_full_track_digest_input() {
+    use super::decode::{copy_with_audio_language, mono_wav, original_s32};
     let input =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gray-silence.mp4");
     let dir = tempfile::tempdir().unwrap();
-    let output = dir.path().join(".speech.part");
+    let output = dir.path().join(".retag.part");
     assert!(copy_with_audio_language(&input, &output, *b"rus", || false).unwrap());
     let before = std::fs::read(&input).unwrap();
     let after = std::fs::read(&output).unwrap();
@@ -770,6 +770,7 @@ fn speech_retag_preserves_original_audio_and_full_track_digest_input() {
         data
     };
     assert_eq!(pcm(&input), pcm(&output));
-    assert_eq!(speech_prefix(&output, 1, || false).unwrap().len(), 16_000);
+    let mut wav = tempfile::tempfile().unwrap();
+    assert_eq!(mono_wav(&output, 0, &mut wav, || false).unwrap(), 32_000);
     assert!(original_s32(&input, 48_000, channels, 100, |_| {}, || false).is_err());
 }

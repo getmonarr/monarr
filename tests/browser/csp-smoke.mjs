@@ -156,8 +156,8 @@ async function startEphemeralMonarrDaemon(monarrBin) {
   const vaultKeyPath = path.join(tmpDir, "vault.key");
   fs.writeFileSync(vaultKeyPath, crypto.randomBytes(32).toString("hex") + "\n", { mode: 0o400 });
 
-  // Stub loopback sidecar responder for optional `assistant_url` and `tv_gateway_url`
-  // defaults so overview/ops views do not log 502 Bad Gateway console errors in headless smoke.
+  // Stub loopback sidecar responder for optional `tv_gateway_url`
+  // default so overview/ops views do not log 502 Bad Gateway console errors in headless smoke.
   const stubServer = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: true, status: "ok", incidents: [], alerts: [] }));
@@ -182,7 +182,6 @@ async function startEphemeralMonarrDaemon(monarrBin) {
     "enable_mcp_http = false",
     "auth_bypass_local_lan = false",
     `auth_token = ${JSON.stringify(authToken)}`,
-    `assistant_url = ${JSON.stringify(stubUrl)}`,
     `tv_gateway_url = ${JSON.stringify(stubUrl)}`,
     "assistant_auto_triage = false",
     "",

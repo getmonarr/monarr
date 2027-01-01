@@ -547,6 +547,7 @@ pub(super) struct ReviewedFile {
 }
 
 impl ReviewedFile {
+    #[cfg(test)]
     pub(super) async fn capture(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
         tokio::task::spawn_blocking(move || {

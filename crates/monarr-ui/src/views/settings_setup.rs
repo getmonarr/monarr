@@ -966,7 +966,7 @@ fn render_readiness_section(
 
     let builtin = ptr_str(&assistant, "/health/backend") == "builtin";
     let ai_ready = b_field(&assistant, &["ready"]);
-    let ai_url = s_field(&assistant, &["url"]).to_string();
+    let ai_model = ptr_str(&assistant, "/health/model");
     let ai_err = ptr_str(&assistant, "/health/error");
 
     let goal = goals::current(app, checks.choice);
@@ -1678,9 +1678,9 @@ fn render_readiness_section(
         if builtin {
             "Rules run on this server".to_owned()
         } else {
-            ai_url
+            ai_model
         },
-        "No sidecar URL configured",
+        "Local diagnosis off",
         "field-hint mono trunc sensitive-text",
     )];
     let ai_failed = !ai_ready && !ai_err.is_empty();
@@ -1697,17 +1697,13 @@ fn render_readiness_section(
         if builtin {
             "Built-in diagnosis"
         } else {
-            "AI Assistant"
+            "Local diagnosis"
         },
-        if builtin {
-            bool_badge(ai_ready, "ok", "info", "Ready", "Unavailable")
-        } else {
-            bool_badge(ai_ready, "ok", "info", "Online", "Offline")
-        },
+        bool_badge(ai_ready, "ok", "info", "Ready", "Off"),
         ai_body,
         nav_footer(
             "btn xs",
-            "Assistant settings",
+            "Diagnosis settings",
             app,
             Route::Settings(SettingsTab::System),
         ),

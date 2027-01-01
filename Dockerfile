@@ -198,7 +198,7 @@ ENTRYPOINT ["/usr/local/bin/monarr", "usenet-worker"]
 # Keep a fresh /data root-owned so container-init can set a custom PUID.
 # The entrypoint preserves the ownership of non-root bind mounts.
 FROM toolchain AS native-layout
-RUN install -d /rootfs/etc/ssl/certs /rootfs/usr/share /rootfs/opt/monarr-models \
+RUN install -d /rootfs/etc/ssl/certs /rootfs/usr/share \
     && install -d -m 1777 /rootfs/tmp \
     && install -d -o 1000 -g 1000 -m 0700 /rootfs/config /rootfs/config/staging \
     && install -d -o 0 -g 0 -m 0755 /rootfs/data \
@@ -224,7 +224,7 @@ ENV PUID=1000 PGID=1000 UMASK=077 TZ=UTC HOME=/config \
     PATH=/usr/local/bin TMPDIR=/tmp \
     MONARR_DATA_DIR=/config MONARR_CONFIG=/config/monarr.toml \
     MONARR_BIND=0.0.0.0:8787 MONARR_ENABLE_MCP_HTTP=false \
-    MONARR_WHISPER_MODELS=/opt/monarr-models MONARR_VAULT_KEY_FILE=/config/vault.key \
+    MONARR_VAULT_KEY_FILE=/config/vault.key \
     MIMALLOC_PURGE_DELAY=0 MIMALLOC_PURGE_DECOMMITS=1 MIMALLOC_ARENA_EAGER_COMMIT=0
 WORKDIR /config
 EXPOSE 8787
@@ -258,7 +258,6 @@ RUN set -eux; \
          *) echo "MONARR_USENET_SANDBOX must be true or false" >&2; exit 1 ;; \
        esac \
     && rm -f /usr/bin/ffprobe \
-    && mkdir -p -m 0755 /opt/monarr-models \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 1000 monarr \
@@ -276,7 +275,6 @@ ENV PUID=1000 \
     MONARR_CONFIG=/config/monarr.toml \
     MONARR_BIND=0.0.0.0:8787 \
     MONARR_ENABLE_MCP_HTTP=false \
-    MONARR_WHISPER_MODELS=/opt/monarr-models \
     MONARR_VAULT_KEY_FILE=/config/vault.key \
     MIMALLOC_PURGE_DELAY=0 \
     MIMALLOC_PURGE_DECOMMITS=1 \

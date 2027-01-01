@@ -336,7 +336,6 @@ async fn play(root: &Path, outputs: &[(String, &Sample)], retired: Option<&str>)
     cfg.web.auth_bypass_local_lan = false;
     let key = "first-library-local-test";
     cfg.web.auth_token = Some(key.into());
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".into());
     let rt = MonarrRuntime::build(cfg).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

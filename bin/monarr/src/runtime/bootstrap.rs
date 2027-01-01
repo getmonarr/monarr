@@ -402,8 +402,6 @@ impl MonarrRuntime {
                 Some(&base_config.usenet.servers),
             )
             .await?;
-            bridge_mediacenter_sidecar_defaults(&mut cfg.web);
-            bridge_mediacenter_sidecar_defaults(&mut base_config.web);
         } else {
             crate::transition::rehydrate_vault_secrets_with_keys_and_base(
                 &db,
@@ -2245,9 +2243,9 @@ impl MonarrRuntime {
                                 .worker(backfill_rx, module, library, secrets, cancel, move || {
                                     let owner = owner.clone();
                                     async move {
-                                        let rt = owner.upgrade().ok_or_else(|| {
-                                            MonarrError::ModuleDisabled(ModuleId::Swarm)
-                                        })?;
+                                        let rt = owner
+                                            .upgrade()
+                                            .ok_or(MonarrError::ModuleDisabled(ModuleId::Swarm))?;
                                         rt.gate(ModuleId::Swarm)?;
                                         let guard = rt
                                             .transition_mutation_gate
@@ -3259,21 +3257,6 @@ pub(crate) fn init_persistent_vault(
     Ok((vault, "data_dir"))
 }
 
-/// Compatibility bridge for deployments running against a hash-locked TOML
-/// where `[web]` sets `assistant_allow_ui_merge = true` while omitting `assistant_url`,
-/// `assistant_auto_triage`, and `tv_gateway_url` for local `127.0.0.1:8788` / `:8765` sidecars.
-pub(super) fn bridge_mediacenter_sidecar_defaults(web: &mut monarr_core::config::WebConfig) {
-    if web.assistant_allow_ui_merge {
-        if web.assistant_url.is_none() {
-            web.assistant_url = Some("http://127.0.0.1:8788".to_string());
-            web.assistant_auto_triage = true;
-        }
-        if web.tv_gateway_url.is_none() {
-            web.tv_gateway_url = Some("http://127.0.0.1:8765".to_string());
-        }
-    }
-}
-
 pub(super) async fn resolve_config_vault_placeholders(
     db: &Database,
     vault: &SecretVault,
@@ -4174,7 +4157,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.to_path_buf();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg
     }
 
@@ -4509,7 +4491,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.clone();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
 
         let rt = MonarrRuntime::build(cfg)
@@ -4572,7 +4553,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.clone();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg.modules.media_feeds = true;
         cfg.arr.feeds.root_path = narrow_root.clone();
@@ -4735,7 +4715,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.clone();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.globe.auto_detect_wan_home = true;
         cfg.globe.home_lat = None;
         cfg.globe.home_lon = None;
@@ -5221,7 +5200,6 @@ mod w06_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = root.to_path_buf();
         cfg.general.db_path = Some(root.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg
     }
@@ -6787,49 +6765,6 @@ mod w06_tests {
         let _ = rt2.shutdown(std::time::Duration::from_secs(2)).await;
         drop(rt2);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn nas_mediacenter_sidecar_bridge_activates_only_when_ui_merge_enabled_and_urls_omitted() {
-        let mut public_default = monarr_core::config::WebConfig::default();
-        assert!(!public_default.assistant_allow_ui_merge);
-        super::bridge_mediacenter_sidecar_defaults(&mut public_default);
-        assert!(public_default.assistant_url.is_none());
-        assert!(!public_default.assistant_auto_triage);
-        assert!(public_default.tv_gateway_url.is_none());
-
-        let mut mediacenter_locked = monarr_core::config::WebConfig {
-            assistant_allow_ui_merge: true,
-            ..Default::default()
-        };
-        super::bridge_mediacenter_sidecar_defaults(&mut mediacenter_locked);
-        assert_eq!(
-            mediacenter_locked.assistant_url.as_deref(),
-            Some("http://127.0.0.1:8788")
-        );
-        assert!(mediacenter_locked.assistant_auto_triage);
-        assert_eq!(
-            mediacenter_locked.tv_gateway_url.as_deref(),
-            Some("http://127.0.0.1:8765")
-        );
-
-        let mut explicit_custom = monarr_core::config::WebConfig {
-            assistant_allow_ui_merge: true,
-            assistant_url: Some("http://127.0.0.1:18788".to_string()),
-            assistant_auto_triage: false,
-            tv_gateway_url: Some("http://127.0.0.1:18765".to_string()),
-            ..Default::default()
-        };
-        super::bridge_mediacenter_sidecar_defaults(&mut explicit_custom);
-        assert_eq!(
-            explicit_custom.assistant_url.as_deref(),
-            Some("http://127.0.0.1:18788")
-        );
-        assert!(!explicit_custom.assistant_auto_triage);
-        assert_eq!(
-            explicit_custom.tv_gateway_url.as_deref(),
-            Some("http://127.0.0.1:18765")
-        );
     }
 
     #[cfg(feature = "bt-external")]

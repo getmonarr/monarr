@@ -5562,6 +5562,7 @@ async fn assistant_incidents_and_auto_remediate_enforce_auth() {
         WebAppState {
             cfg: WebConfig {
                 auth_token: Some(SecretString::new("secret-token")),
+                assistant_native_incidents: true,
                 ..Default::default()
             },
             control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
@@ -5611,22 +5612,34 @@ async fn assistant_incidents_and_auto_remediate_enforce_auth() {
         .unwrap();
     assert_eq!(r_auto.status(), StatusCode::UNAUTHORIZED);
 
-    // Unauthenticated /api/v1/assistant/config must not flip auto_remediate_enabled
+    // Unauthenticated /api/v1/assistant/config and /api/v1/web/errors/config must not flip auto_remediate_enabled
     let r_cfg_unauth = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
                 .uri("/api/v1/assistant/config")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "auto_triage_enabled": false }).to_string(),
-                ))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(r_cfg_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let r_err_cfg_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/web/errors/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "auto_remediate_enabled": false }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_err_cfg_unauth.status(), StatusCode::UNAUTHORIZED);
 
     let r_err_list = app
         .clone()
@@ -5647,68 +5660,48 @@ async fn assistant_incidents_and_auto_remediate_enforce_auth() {
     .unwrap();
     assert_eq!(err_json["auto_remediate_enabled"], true);
 
-    // Merge endpoint enforces auth and fail-closed config flag
-    let r_merge_unauth = app
+    // Dismiss & retry endpoints enforce auth and reject invalid incident ids
+    let r_dismiss_unauth = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/assistant/incidents/inc-1/merge")
+                .uri("/api/v1/assistant/incidents/dismiss")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "head_sha": "abc" }).to_string()))
+                .body(Body::from(json!({ "id": "inc-1" }).to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_merge_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(r_dismiss_unauth.status(), StatusCode::UNAUTHORIZED);
 
-    let r_merge_forbidden = app
+    let r_retry_unauth = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/assistant/incidents/inc-1/merge")
+                .uri("/api/v1/assistant/incidents/retry")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "id": "inc-1" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_retry_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let r_retry_bad = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/incidents/retry")
                 .header(header::AUTHORIZATION, "Bearer secret-token")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "head_sha": "abc" }).to_string()))
+                .body(Body::from(json!({ "id": "inc..bad" }).to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(r_merge_forbidden.status(), StatusCode::FORBIDDEN);
-
-    // Verification endpoint enforces auth and rejects path traversal / invalid ids
-    let r_ver_unauth = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/assistant/incidents/inc-1/verification")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "head_sha": "abc", "status": "pass" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ver_unauth.status(), StatusCode::UNAUTHORIZED);
-
-    let r_ver_bad = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/assistant/incidents/inc%2E%2Ebad/verification")
-                .header(header::AUTHORIZATION, "Bearer secret-token")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "head_sha": "abc", "status": "pass" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r_ver_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(r_retry_bad.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -6469,15 +6462,7 @@ async fn cutover_readiness_enforces_auth_and_returns_checks() {
 #[test]
 fn normalize_route_path_and_assistant_telemetry_exemptions() {
     assert_eq!(
-        normalize_route_path("/api/v1/assistant/incidents/inc-1796351322265-b82d85/verification"),
-        "/api/v1/assistant/incidents/:id/verification"
-    );
-    assert_eq!(
-        normalize_route_path("/api/v1/assistant/incidents/inc-1/merge"),
-        "/api/v1/assistant/incidents/:id/merge"
-    );
-    assert_eq!(
-        slow_threshold_ms_for_path("/api/v1/assistant/incidents/:id/verification"),
+        slow_threshold_ms_for_path("/api/v1/assistant/diagnose"),
         60_000
     );
     assert_eq!(slow_threshold_ms_for_path("/api/v1/horizon/sync"), 180_000);
@@ -6490,20 +6475,16 @@ fn normalize_route_path_and_assistant_telemetry_exemptions() {
     assert_eq!(slow_threshold_ms_for_path("/radarr/api/v3/command"), 10_000);
     assert_eq!(slow_threshold_ms_for_path("/api/v1/library"), 3_000);
     assert!(!should_capture_http_site_error(
-        "/api/v1/assistant/incidents/:id/verification",
+        "/api/v1/assistant/diagnose",
         200
     ));
     assert!(!should_capture_http_site_error(
-        "/api/v1/assistant/incidents/:id/merge",
-        200
+        "/api/v1/assistant/incidents/retry",
+        400
     ));
     assert!(should_capture_http_site_error(
-        "/api/v1/assistant/incidents/:id/verification",
-        502
-    ));
-    assert!(!should_capture_http_site_error(
-        "/api/v1/assistant/auth/start",
-        500
+        "/api/v1/assistant/diagnose",
+        503
     ));
     assert!(should_capture_http_site_error("/api/v1/library", 200));
 
@@ -6656,7 +6637,6 @@ async fn builtin_diagnosis_http_is_authenticated_and_never_uses_sidecars() {
         WebAppState {
             cfg: WebConfig {
                 auth_token: Some(SecretString::new("asst-secret")),
-                assistant_url: Some(url.clone()),
                 tv_gateway_url: Some(url),
                 assistant_builtin_diagnosis: true,
                 assistant_native_incidents: true,
@@ -6695,8 +6675,6 @@ async fn builtin_diagnosis_http_is_authenticated_and_never_uses_sidecars() {
         ("GET", "status", StatusCode::OK),
         ("GET", "config", StatusCode::OK),
         ("POST", "diagnose", StatusCode::OK),
-        ("POST", "repair", StatusCode::FORBIDDEN),
-        ("POST", "config", StatusCode::FORBIDDEN),
     ] {
         let req = Request::builder().method(method)
             .uri(format!("/api/v1/assistant/{endpoint}"))
@@ -6739,7 +6717,7 @@ async fn builtin_diagnosis_http_is_authenticated_and_never_uses_sidecars() {
 }
 
 #[tokio::test]
-async fn api_assistant_status_reflects_sidecar_health() {
+async fn api_assistant_status_reflects_local_diagnosis_and_tv_gateway_health() {
     async fn spawn_mock_server(
         status: StatusCode,
         payload: Value,
@@ -6756,11 +6734,14 @@ async fn api_assistant_status_reflects_sidecar_health() {
         (addr, handle)
     }
 
-    async fn fetch_status(assistant_url: String, tv_gateway_url: String) -> (StatusCode, Value) {
+    async fn fetch_status(
+        assistant_ollama: Option<monarr_core::config::LocalDiagnostics>,
+        tv_gateway_url: String,
+    ) -> (StatusCode, Value) {
         let state = WebAppState {
             cfg: WebConfig {
                 auth_token: Some(SecretString::new("asst-secret")),
-                assistant_url: Some(assistant_url),
+                assistant_ollama,
                 tv_gateway_url: Some(tv_gateway_url),
                 ..Default::default()
             },
@@ -6789,16 +6770,16 @@ async fn api_assistant_status_reflects_sidecar_health() {
         (st, body)
     }
 
-    // Bind-and-drop listeners to reserve unreachable ports without hitting a live daemon.
-    let dead_l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_a = dead_l1.local_addr().unwrap();
-    drop(dead_l1);
     let dead_l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_tv = dead_l2.local_addr().unwrap();
     drop(dead_l2);
+    let ollama_cfg = monarr_core::config::LocalDiagnostics {
+        address: "127.0.0.1:11434".parse().unwrap(),
+        model: "qwen2.5:3b".to_string(),
+    };
 
-    // 1. Both sidecars unreachable -> ok=false, degraded=true
-    let (st1, b1) = fetch_status(format!("http://{dead_a}"), format!("http://{dead_tv}")).await;
+    // 1. Neither local diagnosis nor TV gateway configured/reachable -> ok=false, degraded=true
+    let (st1, b1) = fetch_status(None, format!("http://{dead_tv}")).await;
     assert_eq!(st1, StatusCode::OK);
     assert_eq!(b1["ok"], false);
     assert_eq!(b1["degraded"], true);
@@ -6808,13 +6789,8 @@ async fn api_assistant_status_reflects_sidecar_health() {
     assert_eq!(b1["assistant"]["ok"], false);
     assert_eq!(b1["tv_alerts"]["ok"], false);
 
-    // 2. Assistant healthy, optional tv_alerts unreachable -> ok=true, degraded=true
-    let (ok_a_addr, ok_a_srv) = spawn_mock_server(
-        StatusCode::OK,
-        json!({ "ok": true, "active_backend": "agy", "active_ready": true }),
-    )
-    .await;
-    let (st2, b2) = fetch_status(format!("http://{ok_a_addr}"), format!("http://{dead_tv}")).await;
+    // 2. Local Ollama configured, optional tv_alerts unreachable -> ok=true, degraded=true
+    let (st2, b2) = fetch_status(Some(ollama_cfg.clone()), format!("http://{dead_tv}")).await;
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(b2["ok"], true);
     assert_eq!(b2["degraded"], true);
@@ -6822,16 +6798,10 @@ async fn api_assistant_status_reflects_sidecar_health() {
     assert_eq!(b2["assistant_ok"], true);
     assert_eq!(b2["tv_alerts_ok"], false);
 
-    // 3. Assistant unhealthy (HTTP 503), tv_alerts healthy (HTTP 200 without `ok` key) -> ok=false
-    let (bad_a_addr, bad_a_srv) =
-        spawn_mock_server(StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": "down" })).await;
+    // 3. Local diagnosis off, tv_alerts healthy -> ok=false, tv_alerts_ok=true
     let (ok_tv_addr, ok_tv_srv) =
         spawn_mock_server(StatusCode::OK, json!({ "alerts": [], "count": 0 })).await;
-    let (st3, b3) = fetch_status(
-        format!("http://{bad_a_addr}"),
-        format!("http://{ok_tv_addr}"),
-    )
-    .await;
+    let (st3, b3) = fetch_status(None, format!("http://{ok_tv_addr}")).await;
     assert_eq!(st3, StatusCode::OK);
     assert_eq!(b3["ok"], false);
     assert_eq!(b3["degraded"], true);
@@ -6839,12 +6809,8 @@ async fn api_assistant_status_reflects_sidecar_health() {
     assert_eq!(b3["assistant_ok"], false);
     assert_eq!(b3["tv_alerts_ok"], true);
 
-    // 4. Both sidecars healthy -> ok=true, degraded=false, all_ok=true
-    let (st4, b4) = fetch_status(
-        format!("http://{ok_a_addr}"),
-        format!("http://{ok_tv_addr}"),
-    )
-    .await;
+    // 4. Local Ollama configured and tv_alerts healthy -> ok=true, degraded=false, all_ok=true
+    let (st4, b4) = fetch_status(Some(ollama_cfg), format!("http://{ok_tv_addr}")).await;
     assert_eq!(st4, StatusCode::OK);
     assert_eq!(b4["ok"], true);
     assert_eq!(b4["degraded"], false);
@@ -6852,8 +6818,6 @@ async fn api_assistant_status_reflects_sidecar_health() {
     assert_eq!(b4["assistant_ok"], true);
     assert_eq!(b4["tv_alerts_ok"], true);
 
-    ok_a_srv.abort();
-    bad_a_srv.abort();
     ok_tv_srv.abort();
 }
 
@@ -7119,10 +7083,7 @@ async fn f009_status_cache_lru_eviction_queue_status_and_ws_semaphore() {
     assert_eq!(probe.queue_calls.load(Ordering::SeqCst), 0);
 
     // WebSocket semaphore bounds concurrent connections and returns 503 when exhausted.
-    let tel = Arc::new(WebTelemetryState::with_runtime(
-        EventBus::default(),
-        "http://127.0.0.1:8788".into(),
-    ));
+    let tel = Arc::new(WebTelemetryState::with_runtime(EventBus::default()));
     let mut held = Vec::new();
     for _ in 0..MAX_CONCURRENT_WS_CONNECTIONS {
         held.push(tel.try_acquire_ws_permit().expect("permit available"));
@@ -10232,33 +10193,11 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
 
 #[tokio::test]
 async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let captured_incidents = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
 
-    // Start a mock assistant HTTP server to inspect outbound redacted JSON payloads.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
-    let captured_clone = Arc::clone(&captured_bodies);
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let cb = Arc::clone(&captured_clone);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 32768];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
-                if let Some((_, body)) = raw.split_once("\r\n\r\n") {
-                    cb.lock().await.push(body.to_string());
-                }
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-
-    struct OauthAssistantTestControl;
+    struct OauthAssistantTestControl {
+        incidents: Arc<std::sync::Mutex<Vec<Value>>>,
+    }
     #[async_trait]
     impl ControlPlane for OauthAssistantTestControl {
         async fn status_json(&self) -> Result<Value> {
@@ -10287,23 +10226,35 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
         async fn youtube_oauth_web_start(&self, redirect_uri: Option<&str>) -> Result<Value> {
             Ok(json!({ "redirect_uri": redirect_uri }))
         }
+        async fn assistant_incident(
+            &self,
+            command: monarr_kernel::control::IncidentCommand,
+        ) -> Result<Value> {
+            if let monarr_kernel::control::IncidentCommand::Submit(v) = command {
+                self.incidents.lock().unwrap().push(v);
+            }
+            Ok(json!({ "ok": true }))
+        }
     }
 
     let app = build_router(
         WebAppState {
             cfg: WebConfig {
                 auth_token: Some(SecretString::new("sec-tok")),
-                assistant_url: Some(format!("http://{addr}")),
+                assistant_native_incidents: true,
+                assistant_builtin_diagnosis: true,
                 ..Default::default()
             },
-            control: Arc::new(OauthAssistantTestControl),
+            control: Arc::new(OauthAssistantTestControl {
+                incidents: Arc::clone(&captured_incidents),
+            }),
             mcp: None,
             events: EventBus::default(),
         },
         None,
     );
 
-    // SSRF / scheme checks on assistant_url and tv_gateway_url in PATCH /api/v1/config
+    // SSRF / scheme checks on tv_gateway_url in PATCH /api/v1/config
     for bad_url in [
         "http://169.254.169.254/latest/meta-data",
         "ftp://127.0.0.1:8788",
@@ -10311,23 +10262,6 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
         "http://[::ffff:169.254.169.254]/",
         "http://metadata.google.internal/",
     ] {
-        let r = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PATCH")
-                    .uri("/api/v1/config")
-                    .header(header::AUTHORIZATION, "Bearer sec-tok")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({ "web": { "assistant_url": bad_url } }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_url}");
-
         let r2 = app
             .clone()
             .oneshot(
@@ -10479,7 +10413,7 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
     .unwrap();
     assert_eq!(errs_after_ce_json["total_count"], 0);
 
-    // Outbound assistant diagnose & auto-remediate payloads redact secret keys and URLs.
+    // Built-in diagnose & local auto-remediate payloads redact secret keys and URLs.
     let diag = app
         .clone()
         .oneshot(
@@ -10490,7 +10424,7 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "prompt": "check",
+                        "error_text": "HTTP 429 check secret-pk-999",
                         "passkey": "secret-pk-999",
                         "url": "https://tracker.test/dl?authkey=ak999&torrent_pass=tp999"
                     })
@@ -10501,6 +10435,11 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
         .await
         .unwrap();
     assert_eq!(diag.status(), StatusCode::OK);
+    let diag_bytes = axum::body::to_bytes(diag.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let diag_str = String::from_utf8_lossy(&diag_bytes);
+    assert!(!diag_str.contains("secret-pk-999"));
 
     let rem = app
         .clone()
@@ -10513,7 +10452,9 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
                 .body(Body::from(
                     json!({
                         "api_key": "secret-api-888",
-                        "password": "secret-pw-777"
+                        "password": "secret-pw-777",
+                        "passkey": "secret-pk-999",
+                        "url": "https://tracker.test/dl?authkey=ak999&torrent_pass=tp999"
                     })
                     .to_string(),
                 ))
@@ -10523,9 +10464,11 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
         .unwrap();
     assert_eq!(rem.status(), StatusCode::OK);
 
-    let bodies = captured_bodies.lock().await;
-    assert_eq!(bodies.len(), 2);
-    let joined = bodies.join("\n");
+    let joined = {
+        let bodies = captured_incidents.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        bodies[0].to_string()
+    };
     assert!(!joined.contains("secret-pk-999"));
     assert!(!joined.contains("ak999"));
     assert!(!joined.contains("tp999"));
@@ -10634,8 +10577,6 @@ async fn f067_f077_ssrf_redaction_telemetry_budget_and_youtube_oauth() {
         .await
         .unwrap();
     assert_eq!(ok_loopback.status(), StatusCode::OK);
-
-    srv.abort();
 }
 
 #[tokio::test]
@@ -14330,7 +14271,7 @@ async fn w3c_torznab_fails_closed_without_keys_unless_explicit_opt_out_or_direct
 
 #[tokio::test]
 async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
-    use axum::routing::{any, get};
+    use axum::routing::any;
 
     let trap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let trap_hits_srv = Arc::clone(&trap_hits);
@@ -14369,30 +14310,10 @@ async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
         let _ = axum::serve(redir_listener, redirect_app).await;
     });
 
-    let imds_redir_app = Router::new().route(
-        "/health",
-        get(|| async {
-            (
-                StatusCode::FOUND,
-                [(
-                    header::LOCATION,
-                    "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
-                )],
-                "",
-            )
-        }),
-    );
-    let imds_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let imds_addr = imds_listener.local_addr().unwrap();
-    let imds_handle = tokio::spawn(async move {
-        let _ = axum::serve(imds_listener, imds_redir_app).await;
-    });
-
     let app = build_router(
         WebAppState {
             cfg: WebConfig {
                 auth_token: Some(SecretString::new("sidecar-tok")),
-                assistant_url: Some(format!("http://{imds_addr}")),
                 tv_gateway_url: Some(format!("http://{redir_addr}")),
                 ..Default::default()
             },
@@ -14419,7 +14340,6 @@ async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
         .await
         .unwrap();
     let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
-    assert_eq!(status_json["assistant_ok"], false);
     assert_eq!(status_json["tv_alerts_ok"], false);
     assert_eq!(
         trap_hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -14463,7 +14383,7 @@ async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
                     .header(header::AUTHORIZATION, "Bearer sidecar-tok")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({ "web": { "assistant_url": bad_url } }).to_string(),
+                        json!({ "web": { "tv_gateway_url": bad_url } }).to_string(),
                     ))
                     .unwrap(),
             )
@@ -14474,7 +14394,6 @@ async fn w3c_sidecar_proxy_blocks_302_redirect_and_rejects_metadata_urls() {
 
     trap_handle.abort();
     redir_handle.abort();
-    imds_handle.abort();
 }
 
 #[tokio::test]
@@ -16203,10 +16122,7 @@ async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
 
     // 2. handle_ws_with_keepalive emits server Ping (0x89) and reaps silent peer after idle_timeout.
     let events = EventBus::default();
-    let tel = Arc::new(WebTelemetryState::with_runtime(
-        events.clone(),
-        "http://127.0.0.1:8788".into(),
-    ));
+    let tel = Arc::new(WebTelemetryState::with_runtime(events.clone()));
     let tel_route = Arc::clone(&tel);
     let events_route = events.clone();
     let ws_app = Router::new().route(

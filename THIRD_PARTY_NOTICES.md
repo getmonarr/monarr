@@ -32,24 +32,11 @@ The following tables cover selected libraries used by the [media engine](crates/
 
 | Use | Dependencies and licenses |
 |---|---|
-| Audio decoding and WAV output | [Symphonia 0.5.5](https://crates.io/crates/symphonia/0.5.5) (MPL-2.0), Hound (Apache-2.0) |
+| Audio decoding and WAV output | [Symphonia 0.5.5](https://crates.io/crates/symphonia/0.5.5) (MPL-2.0) |
 | Containers and playback | containr 0.2.0 (Apache-2.0), mp4-atom 0.17.1 (MIT OR Apache-2.0) |
 | OxideAV codecs | oxideav-core, oxideav-aac, oxideav-ac3, oxideav-dts, oxideav-h264 and oxideav-h265 (MIT) |
 | Video and audio codecs | rust_h264, less-avc, rust_h265 and fabric_av1 (MIT OR Apache-2.0), rusty_vp9 (Apache-2.0), rav1e (BSD-2-Clause), opus1 (BSD-3-Clause) |
 | Calibre and Zstandard | rmp (MIT), ruzstd and twox-hash (MIT) |
-
-### Speech recognition
-
-| Use | Dependencies and licenses |
-|---|---|
-| Model metadata, vocabulary and acoustic features | whisper-apr and aprender-core (MIT), half for GGML import (MIT OR Apache-2.0) |
-| Inference | ndarray, matrixmultiply and Rayon (MIT OR Apache-2.0), bytemuck (Zlib OR MIT OR Apache-2.0) |
-| macOS Accelerate framework | cblas-sys (MIT OR Apache-2.0) |
-| Apple Silicon Metal and memory checks | wgpu and Naga (MIT OR Apache-2.0), objc2-metal (Zlib OR Apache-2.0 OR MIT), sysinfo (MIT) |
-
-[Monarr’s compatibility crate](crates/aprender-common) implements the small subset of `aprender-common` 0.63.0 used by the speech worker ([Noah Gift, MIT OR Apache-2.0](https://github.com/paiml/batuta-common)). It omits the unused C Zstandard implementation. Linux [speech inference](docs/NATIVE_SPEECH.md) uses Rust matrix multiplication.
-
-The [speech benchmark](docs/SPEECH_BENCHMARK.md) uses separate whisper.cpp executables and LibriSpeech recordings. The checked-in reports exclude those executables, recordings and model weights.
 
 ### Process supervision, verification and isolation
 
@@ -67,7 +54,6 @@ The [standard Debian images](Dockerfile) and [MediaCenter base](docker/mediacent
 |---|---|---|
 | `/usr/bin/ffmpeg` | Standard runtime and MediaCenter builds with `MONARR_FFMPEG=true` (default). Handles compatible HLS/DVR remuxing, transcoding, audio extraction and decode checks. | LGPL-2.1-or-later / GPL-2.0-or-later (Debian `ffmpeg` package) |
 | `/usr/bin/bwrap` | Standard runtime and MediaCenter builds with `MONARR_USENET_SANDBOX=true`. Bubblewrap provides a fallback sandbox on supported Linux hosts. | LGPL-2.0-or-later |
-| `/usr/bin/tini` | Supervises the optional [assistant container](docker/assistant/Dockerfile). | MIT |
 
 The `runtime-native` scratch image contains the static executable, its checksum, public CA certificates and time-zone data. The separate `usenet-worker` scratch target contains the executable alone. Both omit the programs above.
 

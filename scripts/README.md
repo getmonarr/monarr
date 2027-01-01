@@ -28,23 +28,13 @@ Run these commands from the **repository root**. Start with the local checks. Th
 
 ```bash
 cargo test --locked -p xtask docs_parity::
-python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
-python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+python3 -B -m unittest scripts/release/test_*.py
 ```
 
 The [Rust parity check](../bin/xtask/src/docs_parity.rs) compares the CSP, toolchain and Docker entrypoint with the repository. It also checks notices, Unraid XML, changelog wording, Binaryen references and script permissions. The older [Python entry point](ci/check_docs_parity.py) forwards to Rust for existing installations.
 
-### Speech and media
-
-[Verify local speech](../docs/SPEECH_BENCHMARK.md#check-the-caption-workflow) with [verify_native_speech.py](verify_native_speech.py). Supply an absolute binary path, a local model directory, a short clip and a phrase that occurs in the clip. The script runs a caption job in a private temporary library, checks the installed SRT and verifies the source digest.
-
-| Option | What it checks |
-| --- | --- |
-| `--backend cpu` or `--backend metal` | Requires the selected backend. Metal needs an Apple Silicon build. |
-| `--expect-srt FILE` | Compares the published SRT byte for byte, including timestamps. |
-| `--json` | Returns digests and elapsed time from submission to final polling, omitting paths and dialogue. |
-
-Use [prepare_speech_benchmark.py](prepare_speech_benchmark.py) with the pinned LibriSpeech archive to reproduce the [audio and transcripts](../docs/SPEECH_BENCHMARK.md#prepare-identical-inputs). The [Rust benchmark](../crates/monarr-probe/examples/speech_benchmark.rs) compares release executables on a local WAV. Use `--text FILE` for transcription or `--detect-language` for a single 30-second language check. With four engines, use `--runs 4` or `--runs 8` for a [balanced run order](../docs/SPEECH_BENCHMARK.md#repeat-with-balanced-run-order).
+### Media and archives
 
 For video conversion and playback, see the [media benchmark](../docs/MEDIA_BENCHMARK.md) and [native media checks](../docs/NATIVE_MEDIA.md). [verify_native_archive_pair.sh](verify_native_archive_pair.sh) exercises daemon and worker containers with an exact image digest and a private synthetic fixture archive. It requires a local Docker daemon.
 

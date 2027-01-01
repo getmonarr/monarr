@@ -127,7 +127,6 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
     cfg.general.lock_runtime_mutations = false;
     cfg.modules.requests = true;
     cfg.modules.plex = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.arr.requests.default_movie_weekly_quota = 1;
     cfg.arr.requests.auto_approve_default = false;
     cfg.arr.requests.auto_approve_movies = false;
@@ -1323,7 +1322,6 @@ async fn w13_http_scoped_invite_requires_verified_membership_before_atomic_redem
         .unwrap()
         .to_string();
     cfg.web.auth_token = Some(SecretString::new("test-invite-admin"));
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".into());
     let base = format!("http://{}", cfg.web.bind_addr);
     let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
     let (jf_url, jf_server) = spawn_mock_jellyfin_server(

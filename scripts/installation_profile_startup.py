@@ -518,7 +518,6 @@ def write_isolated_config(
             "enable_radarr_compat = false",
             "auth_bypass_local_lan = false",
             "assistant_auto_triage = false",
-            "assistant_auto_repair = false",
             "",
             "[storage]",
             f"download_roots = [{_toml_quote(str(dl_root))}]",

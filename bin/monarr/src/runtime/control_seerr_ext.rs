@@ -3405,7 +3405,6 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.to_path_buf();
         cfg.general.db_path = Some(dir.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg.modules.requests = true;
         cfg.modules.media_tv = true;

@@ -1306,9 +1306,6 @@ pub trait ControlPlane: Send + Sync {
     async fn onboarding_provision_irc_bridge(&self, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
-    async fn onboarding_test_summary(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("onboarding".into()))
-    }
 
     // -------------------------------------------------------------------------
     // YouTube OAuth Selectable Subscriptions & First-Class yt-dlp Feeds

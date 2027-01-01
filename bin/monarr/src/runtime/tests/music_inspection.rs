@@ -68,7 +68,6 @@ async fn cp_library_item_provenance_exposes_music_multi_disc_obligations_and_mis
     // Gated when media-music module is disabled in runtime config.
     {
         let mut disabled_cfg = test_monarr_config(&tmp.0);
-        disabled_cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         disabled_cfg.modules.music_catalog = false;
         let rt_disabled = MonarrRuntime::build(disabled_cfg).await.unwrap();
         rt_disabled.db.upsert_catalog_item(&item).await.unwrap();
@@ -84,7 +83,6 @@ async fn cp_library_item_provenance_exposes_music_multi_disc_obligations_and_mis
     }
 
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.music_catalog = true;
     let rt = MonarrRuntime::build(cfg).await.unwrap();
 
@@ -231,7 +229,6 @@ async fn cp_library_item_provenance_exposes_music_multi_disc_obligations_and_mis
 async fn cp_library_item_provenance_preserves_nonmusic_and_music_helper_rejects_nonmusic() {
     let tmp = TempDirGuard::new("monarr-nonmusic-prov");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.music_catalog = true;
     let rt = MonarrRuntime::build(cfg).await.unwrap();
 
@@ -270,7 +267,6 @@ async fn cp_manual_import_execute_permits_music_only_and_preserves_not_found() {
     fs::write(&src_flac, SILENCE_FLAC).unwrap();
 
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.general.lock_runtime_mutations = false;
     cfg.modules.media_tv = false;
     cfg.modules.media_movies = false;
@@ -430,7 +426,6 @@ async fn cp_manual_import_execute_rejects_disabled_kinds_and_mixed_batches_with_
         fs::write(&src_music, b"fake-flac-bytes").unwrap();
 
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = false;
@@ -525,7 +520,6 @@ async fn cp_manual_import_execute_rejects_disabled_kinds_and_mixed_batches_with_
         fs::write(&src_music, b"fake-flac-bytes").unwrap();
 
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_tv = false;
         cfg.modules.media_movies = false;
@@ -596,7 +590,6 @@ async fn cp_manual_import_execute_rejects_disabled_kinds_and_mixed_batches_with_
         fs::write(&src_music, b"fake-flac-bytes").unwrap();
 
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.general.lock_runtime_mutations = true;
         cfg.general.allow_tv_mutations_in_shadow = true;
         cfg.modules.media_tv = true;

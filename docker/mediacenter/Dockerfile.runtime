@@ -23,7 +23,6 @@ ARG MONARR_USENET_SANDBOX=false
 ARG MONARR_FFMPEG=true
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    MONARR_WHISPER_MODELS=/opt/monarr-models \
     MIMALLOC_PURGE_DELAY=0 \
     MIMALLOC_PURGE_DECOMMITS=1 \
     MIMALLOC_ARENA_EAGER_COMMIT=0
@@ -48,35 +47,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # compatibility symlink so both ENTRYPOINT ["/monarr"] and /usr/local/bin/monarr invocations work.
 RUN groupadd -g 1000 monarr \
     && useradd -u 1000 -g 1000 -d /var/lib/monarr -s /usr/sbin/nologin -M monarr \
-    && mkdir -p /config /var/lib/monarr /data /opt/monarr-models \
+    && mkdir -p /config /var/lib/monarr /data \
     && chmod 0700 /config /var/lib/monarr \
-    && chmod 0755 /opt/monarr-models \
     && chown -R 1000:1000 /config /var/lib/monarr \
     && ln -snf /monarr /usr/local/bin/monarr
 
-# Optional Whisper bundle. Supply an empty directory for a base install.
-COPY runtime-bundle/ /tmp/runtime-bundle/
-
 RUN set -eux; \
-    cd /tmp/runtime-bundle; \
-    for asset in * .[!.]* ..?*; do \
-      [ -e "$asset" ] || [ -L "$asset" ] || continue; \
-      test -f "$asset" && test ! -L "$asset" || exit 1; \
-      case "$asset" in \
-        *[!A-Za-z0-9._-]*) echo "Invalid model filename" >&2; exit 1 ;; \
-        SHA256SUMS) continue ;; \
-        base.apr|small.apr|ggml-*.bin) ;; \
-        *) echo "Expected only native APR or GGML weights and SHA256SUMS" >&2; exit 1 ;; \
-      esac; \
-      printf '%s\n' "$asset" | grep -Ex '(base|small)\.apr|ggml-(tiny|base|small|medium|large-v[123]|large-v3-turbo)(-q(4_[01]|5_[01]|8_0))?\.bin' >/dev/null; \
-      test -f SHA256SUMS && test ! -L SHA256SUMS || exit 1; \
-      line="$(sha256sum "$asset")"; \
-      grep -Fx -- "$line" SHA256SUMS >/dev/null; \
-      install -m 0644 "$asset" /opt/monarr-models/; \
-      printf '%s\n' "$line" >> /opt/monarr-models/SHA256SUMS; \
-    done; \
-    cd /; \
-    rm -rf /tmp/runtime-bundle; \
     if [ "$MONARR_FFMPEG" = true ]; then \
       command -v ffmpeg >/dev/null; \
     elif command -v ffmpeg >/dev/null 2>&1; then \

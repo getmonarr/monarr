@@ -233,7 +233,7 @@ pub(crate) fn validate_operation(name: &str, input: &Value) -> Result<()> {
         "onboarding_configure_irc_bridge" => input["body"].as_object().is_none_or(|o| {
             o.is_empty()
                 || o.iter().any(|(k, v)| !match k.as_str() {
-                    "enabled" | "summarize_with_assistant" => v.is_boolean(),
+                    "enabled" => v.is_boolean(),
                     "require_dkim_or_spf_pass" => v == true,
                     "poll_interval_secs" => v.as_u64().is_some_and(|n| (10..=86400).contains(&n)),
                     "context_lines" => v.as_u64().is_some_and(|n| (5..=50).contains(&n)),
@@ -376,7 +376,7 @@ fn restrictions(name: &str) -> Option<&'static str> {
         "detach_catalog_item_files_reviewed" => "Use the exact TV/movie catalog media_id and all selected expected_file_ids from monarr_item_provenance. Optional is_4k filters membership. Keeps files and seeds.",
         "secrets_visibility_set" => "req uses action=hide or show with id, or action=reset alone. Changes vault display only.",
         "secrets_delete" => "Remove a configured built-in vault slot by key. The review is bound to its current revision. Never supply a credential.",
-        "onboarding_configure_irc_bridge" => "Updates saved mail settings and tests the connection. Body allows enabled, summarize_with_assistant, require_dkim_or_spf_pass=true, poll_interval_secs, context_lines and max_reply_lines.",
+        "onboarding_configure_irc_bridge" => "Updates saved mail settings and tests the connection. Body allows enabled, require_dkim_or_spf_pass=true, poll_interval_secs, context_lines and max_reply_lines.",
         "livetv_endpoints_preview" => "Omit base_url. Resolves optional client_id, initializes a device ID if missing and returns credential-free endpoint templates.",
         "upsert_native_indexer" => "Supply preset_id and optional non-secret tuning fields only. The preset sets the endpoint and ID. Probe separately with monarr_indexer_test.",
         "patch_runtime_indexer" => "Allowed fields are name, enabled, priority, categories, requests_per_minute, burst, max_queries_per_hour, interactive_reserve, hunt_enabled, seed_ratio and seed_time_mins.",

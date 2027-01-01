@@ -1,9 +1,7 @@
-//! Monarr assistant and TV gateway sidecar HTTP proxies and alert/incident endpoints.
+//! Local diagnosis, local incident dispatch, and optional living-room TV gateway HTTP proxy endpoints.
 pub(crate) mod diagnostics;
 
-use crate::handlers_core::validate_config_patch_urls;
 use crate::middleware::{check_auth, json_err, EffectiveWebConfig};
-use crate::telemetry::WebTelemetryState;
 use crate::WebAppState;
 use axum::extract::Extension;
 use axum::extract::Path as AxumPath;
@@ -24,29 +22,13 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_SIDECAR_JSON_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_ASSISTANT_URL: &str = "http://127.0.0.1:8788";
 const DEFAULT_TV_GATEWAY_URL: &str = "http://127.0.0.1:8765";
 
-/// Whether the helper has answered since startup.
-static ASSISTANT_SEEN: AtomicBool = AtomicBool::new(false);
+/// Whether the optional living-room TV gateway has answered since startup.
 static TV_GATEWAY_SEEN: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn resolved_assistant_url(cfg: &WebConfig) -> String {
-    if cfg.assistant_builtin_diagnosis {
-        return String::new();
-    }
-    cfg.assistant_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ASSISTANT_URL)
-        .trim_end_matches('/')
-        .to_string()
-}
 
 fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
     cfg.tv_gateway_url
@@ -58,13 +40,6 @@ fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
         .to_string()
 }
 
-fn assistant_auth_token() -> Option<String> {
-    std::env::var("ASSISTANT_AUTH_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 #[cfg(test)]
 async fn proxy_json_get(url: String, timeout_secs: u64) -> (StatusCode, Value) {
     proxy_json_get_with_auth_quiet(url, timeout_secs, None, false).await
@@ -72,20 +47,6 @@ async fn proxy_json_get(url: String, timeout_secs: u64) -> (StatusCode, Value) {
 
 async fn proxy_json_get_quiet(url: String, timeout_secs: u64, quiet: bool) -> (StatusCode, Value) {
     proxy_json_get_with_auth_quiet(url, timeout_secs, None, quiet).await
-}
-
-async fn assistant_json_get(url: String, timeout_secs: u64) -> (StatusCode, Value) {
-    let tok = assistant_auth_token();
-    proxy_json_get_with_auth_quiet(url, timeout_secs, tok.as_deref(), false).await
-}
-
-async fn assistant_json_get_quiet(
-    url: String,
-    timeout_secs: u64,
-    quiet: bool,
-) -> (StatusCode, Value) {
-    let tok = assistant_auth_token();
-    proxy_json_get_with_auth_quiet(url, timeout_secs, tok.as_deref(), quiet).await
 }
 
 async fn proxy_json_get_with_auth_quiet(
@@ -195,8 +156,8 @@ async fn proxy_json_get_with_auth_quiet(
     }
 }
 
-/// Both helpers are optional, and the default settings already name an address for each. One that
-/// never answered at its default address is not in use, which is not a fault to show on every page.
+/// The optional TV gateway helper has a default address. One that has never answered at its
+/// default address is not in use, which is not a fault to show on every page.
 fn unused_helper_reports_nothing(
     at_default_address: bool,
     seen: &AtomicBool,
@@ -215,15 +176,6 @@ fn unused_helper_reports_nothing(
 
 async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (StatusCode, Value) {
     proxy_json_post_with_auth(url, payload, timeout_secs, None).await
-}
-
-pub(crate) async fn assistant_json_post(
-    url: String,
-    payload: Value,
-    timeout_secs: u64,
-) -> (StatusCode, Value) {
-    let tok = assistant_auth_token();
-    proxy_json_post_with_auth(url, payload, timeout_secs, tok.as_deref()).await
 }
 
 pub(crate) async fn proxy_json_post_with_auth(
@@ -300,10 +252,8 @@ fn sidecar_payload_ok(payload: &Value) -> bool {
     payload.is_object() && payload.get("error").is_none_or(|err| err.is_null())
 }
 
-/// Probe `monarr-assistant` (`/health`) and the optional living-room `tv_gateway` (`/v1/alerts/active`).
-/// Top-level `ok` reflects `assistant_ok` (false when the primary assistant sidecar is unreachable or
-/// unhealthy; true when healthy even if the optional `tv_alerts` gateway is absent), while additive
-/// `assistant_ok`, `tv_alerts_ok`, `all_ok`, and `degraded` expose full per-sidecar state.
+/// Report local diagnosis availability (`assistant_builtin_diagnosis` or `assistant_ollama`) and
+/// probe the optional living-room `tv_gateway` (`/v1/alerts/active`) when built-in mode is not active.
 pub(crate) async fn api_assistant_status(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
@@ -317,43 +267,57 @@ pub(crate) async fn api_assistant_status(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if eff_cfg.assistant_builtin_diagnosis {
-        // The local help page must not probe either optional service. A user
-        // can inspect their TV gateway separately through the TV endpoints.
+        // The local help page must not probe optional network services in built-in mode.
         return Json(json!({
             "ok": true, "degraded": false, "all_ok": true, "assistant_ok": true,
             "native_diagnosis_configured": true, "native_incidents": true,
             "builtin_diagnosis": true,
-            "assistant": {"ok":true, "backend":"builtin", "model":diagnostics::BUILTIN_DIAGNOSIS_VERSION,
-                "active_ready":false, "auto_repair_enabled":false, "allow_ui_merge":false},
-            "tv_alerts_ok": false, "tv_alerts": {"checked":false}
-        })).into_response();
+            "assistant": {
+                "ok": true,
+                "backend": "builtin",
+                "model": diagnostics::BUILTIN_DIAGNOSIS_VERSION,
+                "active_ready": false,
+            },
+            "tv_alerts_ok": false, "tv_alerts": {"checked": false}
+        }))
+        .into_response();
     }
-    let resolved_a = resolved_assistant_url(eff_cfg);
     let resolved_tv = resolved_tv_gateway_url(eff_cfg);
-    let a_quiet = resolved_a == DEFAULT_ASSISTANT_URL && !ASSISTANT_SEEN.load(Ordering::Relaxed);
     let tv_quiet =
         resolved_tv == DEFAULT_TV_GATEWAY_URL && !TV_GATEWAY_SEEN.load(Ordering::Relaxed);
-    let a_url = format!("{resolved_a}/health");
     let tv_url = format!("{resolved_tv}/v1/alerts/active");
-    let ((_, assistant), (_, tv_alerts)) = tokio::join!(
-        assistant_json_get_quiet(a_url, 5, a_quiet),
-        proxy_json_get_quiet(tv_url, 5, tv_quiet),
-    );
-    if assistant["not_running"] != true {
-        ASSISTANT_SEEN.store(true, Ordering::Relaxed);
-    }
+    let (_, tv_alerts) = proxy_json_get_quiet(tv_url, 5, tv_quiet).await;
     if tv_alerts["not_running"] != true {
         TV_GATEWAY_SEEN.store(true, Ordering::Relaxed);
     }
-    let assistant_ok = sidecar_payload_ok(&assistant);
     let tv_alerts_ok = sidecar_payload_ok(&tv_alerts);
+    let (assistant_ok, assistant) = if let Some(ollama) = eff_cfg.assistant_ollama.as_ref() {
+        (
+            true,
+            json!({
+                "ok": true,
+                "backend": "ollama",
+                "model": ollama.model,
+                "active_ready": true,
+            }),
+        )
+    } else {
+        (
+            false,
+            json!({
+                "ok": false,
+                "backend": "none",
+                "active_ready": false,
+            }),
+        )
+    };
     let degraded = !assistant_ok || !tv_alerts_ok;
     Json(json!({
         "ok": assistant_ok,
         "degraded": degraded,
         "all_ok": assistant_ok && tv_alerts_ok,
         "assistant_ok": assistant_ok,
-        "native_diagnosis_configured": eff_cfg.assistant_ollama.is_some(),
+        "native_diagnosis_configured": assistant_ok,
         "native_incidents": eff_cfg.assistant_native_incidents,
         "tv_alerts_ok": tv_alerts_ok,
         "assistant": assistant,
@@ -376,96 +340,19 @@ pub(crate) async fn api_assistant_diagnose(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if eff_cfg.assistant_builtin_diagnosis {
-        // The local rules only need the reported symptom. Never attach the
-        // event history or fall back to a sidecar on an unknown symptom.
         return diagnostics::diagnose_builtin(&body);
     }
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
-    }
     if let Some(cfg) = eff_cfg.assistant_ollama.as_ref() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+        }
+        monarr_core::secret::redact_json_secrets(&mut body);
         return diagnostics::diagnose(cfg, &body).await;
     }
-    monarr_core::secret::redact_json_secrets(&mut body);
-    let url = format!("{}/v1/diagnose", resolved_assistant_url(eff_cfg));
-    let (status, payload) = assistant_json_post(url, body, 110).await;
-    (status, Json(payload)).into_response()
-}
-
-fn builtin_read_only() -> Response {
     json_err(
-        StatusCode::FORBIDDEN,
-        "Built-in diagnosis is read-only. Repair and sidecar operations are disabled.",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "local diagnosis is not configured",
     )
-}
-
-pub(crate) async fn api_assistant_repair(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    Json(mut body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    if !check_auth(eff_cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    if eff_cfg.assistant_builtin_diagnosis {
-        return builtin_read_only();
-    }
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
-    }
-    monarr_core::secret::redact_json_secrets(&mut body);
-    let url = format!("{}/v1/repair", resolved_assistant_url(eff_cfg));
-    let (status, payload) = assistant_json_post(url, body, 330).await;
-    (status, Json(payload)).into_response()
-}
-
-async fn assistant_proxy_get(
-    cfg: &WebConfig,
-    headers: &HeaderMap,
-    path: &str,
-    timeout_secs: u64,
-) -> Response {
-    if !check_auth(cfg, headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    if cfg.assistant_builtin_diagnosis {
-        return if path == "/v1/config" {
-            Json(json!({
-                "ok": true, "backend":"builtin", "read_only":true,
-                "auto_triage_enabled":cfg.assistant_auto_triage,
-                "auto_repair_enabled":false, "allow_ui_merge":false
-            }))
-            .into_response()
-        } else {
-            builtin_read_only()
-        };
-    }
-    let url = format!("{}{}", resolved_assistant_url(cfg), path);
-    let (status, payload) = assistant_json_get(url, timeout_secs).await;
-    (status, Json(payload)).into_response()
-}
-
-async fn assistant_proxy_post(
-    cfg: &WebConfig,
-    headers: &HeaderMap,
-    path: &str,
-    body: Value,
-    timeout_secs: u64,
-) -> Response {
-    if !check_auth(cfg, headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    if cfg.assistant_builtin_diagnosis {
-        return builtin_read_only();
-    }
-    let url = format!("{}{}", resolved_assistant_url(cfg), path);
-    let (status, payload) = assistant_json_post(url, body, timeout_secs).await;
-    (status, Json(payload)).into_response()
 }
 
 pub(crate) async fn api_assistant_config_get(
@@ -477,108 +364,23 @@ pub(crate) async fn api_assistant_config_get(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    assistant_proxy_get(eff_cfg, &headers, "/v1/config", 8).await
-}
-
-pub(crate) async fn api_assistant_config_set(
-    State(st): State<WebAppState>,
-    Extension(tel): Extension<Arc<WebTelemetryState>>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
     if !check_auth(eff_cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if eff_cfg.assistant_builtin_diagnosis {
-        return builtin_read_only();
-    }
-    if let Err(msg) = validate_config_patch_urls(&body) {
-        return json_err(StatusCode::BAD_REQUEST, msg);
-    }
-    if let Some(enabled) = body.get("auto_triage_enabled").and_then(Value::as_bool) {
-        tel.auto_remediate_enabled.store(enabled, Ordering::Relaxed);
-    }
-    assistant_proxy_post(eff_cfg, &headers, "/v1/config", body, 15).await
-}
-
-pub(crate) async fn api_assistant_install(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_post(eff_cfg, &headers, "/v1/backends/install", body, 15).await
-}
-
-pub(crate) async fn api_assistant_install_status(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_get(eff_cfg, &headers, "/v1/backends/install/status", 8).await
-}
-
-pub(crate) async fn api_assistant_auth_start(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_post(eff_cfg, &headers, "/v1/auth/start", json!({}), 25).await
-}
-
-pub(crate) async fn api_assistant_auth_submit(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_post(eff_cfg, &headers, "/v1/auth/submit", body, 35).await
-}
-
-pub(crate) async fn api_assistant_auth_status(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_get(eff_cfg, &headers, "/v1/auth/status", 8).await
-}
-
-pub(crate) async fn api_assistant_ollama_pull(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    assistant_proxy_post(eff_cfg, &headers, "/v1/ollama/pull", body, 15).await
+    let backend = if eff_cfg.assistant_builtin_diagnosis {
+        "builtin"
+    } else if eff_cfg.assistant_ollama.is_some() {
+        "ollama"
+    } else {
+        "none"
+    };
+    Json(json!({
+        "ok": true,
+        "backend": backend,
+        "read_only": true,
+        "auto_triage_enabled": eff_cfg.assistant_auto_triage,
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -659,28 +461,7 @@ pub(crate) async fn api_assistant_incidents(
         )
         .await;
     }
-    let path = if q.include_dismissed.unwrap_or(false) {
-        "/v1/incidents?include_dismissed=1"
-    } else {
-        "/v1/incidents"
-    };
-    let resolved = resolved_assistant_url(eff_cfg);
-    let at_default = resolved == DEFAULT_ASSISTANT_URL;
-    let quiet = at_default && !ASSISTANT_SEEN.load(Ordering::Relaxed);
-    let url = format!("{resolved}{path}");
-    let (status, mut payload) = unused_helper_reports_nothing(
-        at_default,
-        &ASSISTANT_SEEN,
-        "incidents",
-        assistant_json_get_quiet(url, 8, quiet).await,
-    );
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert(
-            "allow_ui_merge".to_string(),
-            json!(eff_cfg.assistant_allow_ui_merge),
-        );
-    }
-    (status, Json(payload)).into_response()
+    Json(json!({ "ok": true, "incidents": [] })).into_response()
 }
 
 pub(crate) async fn api_assistant_auto_remediate(
@@ -697,18 +478,13 @@ pub(crate) async fn api_assistant_auto_remediate(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
+        monarr_core::secret::redact_json_secrets(&mut body);
         return local_response(&st, IncidentCommand::Submit(body)).await;
     }
-    if let Some(obj) = body.as_object_mut() {
-        obj.entry("recent_events".to_string())
-            .or_insert_with(|| json!(st.events.recent(15)));
-        obj.entry("async_mode".to_string())
-            .or_insert_with(|| json!(true));
-    }
-    monarr_core::secret::redact_json_secrets(&mut body);
-    let url = format!("{}/v1/auto-remediate", resolved_assistant_url(eff_cfg));
-    let (status, payload) = assistant_json_post(url, body, 15).await;
-    (status, Json(payload)).into_response()
+    json_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "local incidents are not enabled",
+    )
 }
 
 pub(crate) async fn api_assistant_incidents_dismiss(
@@ -721,32 +497,35 @@ pub(crate) async fn api_assistant_incidents_dismiss(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
-        if !check_auth(eff_cfg, &headers) {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-        let id = if body["all"] == true {
-            None
-        } else if let Some(id) = incident_id(&body) {
-            Some(id)
-        } else {
-            return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
-        };
-        let command = if let Some(expected) = body.get("expected") {
-            let Some(id) = id else {
-                return json_err(StatusCode::BAD_REQUEST, "Review one incident at a time.");
-            };
-            IncidentCommand::Reviewed {
-                id,
-                action: ReviewedIncidentAction::Dismiss,
-                expected: expected.clone(),
-            }
-        } else {
-            IncidentCommand::Dismiss(id)
-        };
-        return local_response(&st, command).await;
+    if !check_auth(eff_cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    assistant_proxy_post(eff_cfg, &headers, "/v1/incidents/dismiss", body, 15).await
+    if !(eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis) {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local incidents are not enabled",
+        );
+    }
+    let id = if body["all"] == true {
+        None
+    } else if let Some(id) = incident_id(&body) {
+        Some(id)
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
+    };
+    let command = if let Some(expected) = body.get("expected") {
+        let Some(id) = id else {
+            return json_err(StatusCode::BAD_REQUEST, "Review one incident at a time.");
+        };
+        IncidentCommand::Reviewed {
+            id,
+            action: ReviewedIncidentAction::Dismiss,
+            expected: expected.clone(),
+        }
+    } else {
+        IncidentCommand::Dismiss(id)
+    };
+    local_response(&st, command).await
 }
 
 pub(crate) async fn api_assistant_incidents_retry(
@@ -759,91 +538,28 @@ pub(crate) async fn api_assistant_incidents_retry(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
-        if !check_auth(eff_cfg, &headers) {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-        let Some(id) = incident_id(&body) else {
-            return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
-        };
-        let command = if let Some(expected) = body.get("expected") {
-            IncidentCommand::Reviewed {
-                id,
-                action: ReviewedIncidentAction::Retry,
-                expected: expected.clone(),
-            }
-        } else {
-            IncidentCommand::Retry(id)
-        };
-        return local_response(&st, command).await;
+    if !check_auth(eff_cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    // A reviewed retry may need to verify and close a GitHub pull request.
-    let timeout = if body.pointer("/expected/pr_url").is_some() {
-        90
-    } else {
-        15
+    if !(eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis) {
+        return json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local incidents are not enabled",
+        );
+    }
+    let Some(id) = incident_id(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
     };
-    assistant_proxy_post(eff_cfg, &headers, "/v1/incidents/retry", body, timeout).await
-}
-
-pub(crate) async fn api_assistant_incidents_verification(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    if !check_auth(eff_cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "local incidents have no repository operations",
-        );
-    }
-    if !valid_incident_id(&id) {
-        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
-    }
-    let path = format!("/v1/incidents/{id}/verification");
-    assistant_proxy_post(eff_cfg, &headers, &path, body, 90).await
-}
-
-pub(crate) async fn api_assistant_incidents_merge(
-    State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let eff_cfg = eff_cfg_ext
-        .as_ref()
-        .map(|Extension(c)| c.0.as_ref())
-        .unwrap_or(&st.cfg);
-    if !check_auth(eff_cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    if !eff_cfg.assistant_allow_ui_merge {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "UI PR merge is disabled (set web.assistant_allow_ui_merge = true to enable)",
-        );
-    }
-    if eff_cfg.assistant_native_incidents || eff_cfg.assistant_builtin_diagnosis {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "local incidents have no repository operations",
-        );
-    }
-    if !valid_incident_id(&id) {
-        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
-    }
-    let path = format!("/v1/incidents/{id}/merge");
-    assistant_proxy_post(eff_cfg, &headers, &path, body, 90).await
+    let command = if let Some(expected) = body.get("expected") {
+        IncidentCommand::Reviewed {
+            id,
+            action: ReviewedIncidentAction::Retry,
+            expected: expected.clone(),
+        }
+    } else {
+        IncidentCommand::Retry(id)
+    };
+    local_response(&st, command).await
 }
 
 pub(crate) async fn api_tv_alerts_list(

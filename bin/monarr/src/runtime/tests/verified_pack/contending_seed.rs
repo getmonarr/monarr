@@ -96,7 +96,6 @@ pub(super) async fn race_contending_observations_and_late_removal(
         cfg.web.auth_bypass_local_lan = false;
         let key = "p04d-r09-range-test";
         cfg.web.auth_token = Some(key.into());
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".into());
 
         let mediaserver = MediaServerEngine::new(cfg.mediaserver.clone(), spec.db.clone())
             .with_user_token("p04d-r09-user", key)
@@ -593,7 +592,6 @@ async fn r09_mediaserver_shares_exclusive_db_and_cleans_up_before_reopen() -> Re
     cfg.web.auth_bypass_local_lan = false;
     let key = "p04d-r09-reg-token";
     cfg.web.auth_token = Some(key.into());
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".into());
 
     let mediaserver = MediaServerEngine::new(cfg.mediaserver.clone(), db.clone())
         .with_user_token("p04d-r09-reg-user", key)

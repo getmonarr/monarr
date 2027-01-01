@@ -923,8 +923,6 @@ fn render_config_editor_card(
         crate::components::dom::el1(
             "sensitive-text",
             d::dyn_v_boxed(Box::new(move || {
-                // The running daemon refuses a new assistant address, and one
-                // refused key rejects the whole save.
                 let current = cfg.get();
                 let builtin = current
                     .pointer("/web/assistant_builtin_diagnosis")
@@ -938,25 +936,17 @@ fn render_config_editor_card(
                     .pointer("/web/assistant_auto_triage")
                     .and_then(Value::as_bool)
                     == Some(true);
-                let repair = current
-                    .pointer("/web/assistant_auto_repair")
-                    .and_then(Value::as_bool)
-                    == Some(true);
                 let destination = if builtin {
                     "Built-in rules on this server"
                 } else if native {
                     "Local diagnosis"
                 } else {
-                    current
-                        .pointer("/web/assistant_url")
-                        .and_then(Value::as_str)
-                        .filter(|u| !u.trim().is_empty())
-                        .unwrap_or("http://127.0.0.1:8788 (default)")
+                    "Off"
                 };
                 d::details_box(
                     "debug-raw",
                     "",
-                    d::text("Website issue assistant"),
+                    d::text("Website issue diagnosis"),
                     vec![
                         d::div_t(
                             "field-hint",
@@ -971,13 +961,13 @@ fn render_config_editor_card(
                             },
                         ),
                         d::div_s(
-                            if repair { "banner warn" } else { "field-hint" },
+                            "field-hint",
                             if builtin {
-                                "Troubleshooting stays on this server. Built-in rules can suggest checks and cannot make repairs."
-                            } else if repair {
-                                "The bundled assistant can save a proposed fix on a local branch for review. Deployment is separate."
+                                "Troubleshooting stays on this server. Built-in rules can suggest checks and cannot make changes."
+                            } else if native {
+                                "Local diagnosis can investigate reports read-only without modifying files or repositories."
                             } else {
-                                "The assistant can investigate reports. Automatic repairs are off."
+                                "Local incident tracking is off. Enable web.assistant_native_incidents in monarr.toml to investigate reports locally."
                             },
                         ),
                         d::div_s(
@@ -1254,11 +1244,6 @@ fn render_errors_panel(
             })
         },
         move || {
-            let allow_fixes = cfg.with(|c| {
-                c.pointer("/web/assistant_auto_repair")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            });
             let builtin = cfg.with(|c| {
                 c.pointer("/web/assistant_builtin_diagnosis")
                     .and_then(Value::as_bool)
@@ -1267,10 +1252,8 @@ fn render_errors_panel(
             d::check_ex(
                 if builtin {
                     "Automatically check issues with built-in rules"
-                } else if allow_fixes {
-                    "Automatically send issues to the assistant for repair"
                 } else {
-                    "Automatically send issues to the assistant for diagnosis"
+                    "Automatically check issues with local diagnosis"
                 },
                 Box::new(move || {
                     let err_snap = web_errors.get();
@@ -1412,14 +1395,8 @@ fn render_errors_panel(
                                 "btn xs primary",
                                 if builtin {
                                     "Check with built-in rules"
-                                } else if cfg.with(|c| {
-                                    c.pointer("/web/assistant_auto_repair")
-                                        .and_then(Value::as_bool)
-                                        == Some(true)
-                                }) {
-                                    "Send to assistant for repair"
                                 } else {
-                                    "Send to assistant for diagnosis"
+                                    "Run local diagnosis"
                                 },
                                 Box::new(move || {
                                     cfg.with(Value::is_null)
@@ -1444,14 +1421,7 @@ fn render_errors_panel(
                                         .await
                                         {
                                             Ok(_) => {
-                                                app.toast(
-                                                    "ok",
-                                                    if builtin {
-                                                        "Local diagnosis requested"
-                                                    } else {
-                                                        "Issue sent to assistant"
-                                                    },
-                                                );
+                                                app.toast("ok", "Local diagnosis requested");
                                                 app.trigger_refresh();
                                             }
                                             Err(e) => app.toast("danger", e.to_string()),

@@ -149,7 +149,6 @@ async fn w05_runtime_built_overlap_auth_crossseed_and_trash_client_share_single_
     cfg.general.data_dir = tmp.path().to_path_buf();
     cfg.general.db_path = Some(tmp.path().join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.set_enabled(ModuleId::Requests, true);
     cfg.modules.set_enabled(ModuleId::CrossSeed, true);
     cfg.modules.set_enabled(ModuleId::PolicySync, true);

@@ -34,7 +34,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         signals: &["out of memory", "oom killed", "oomkilled", "memory pressure", "insufficient memory", "memory headroom"],
-        advice: "The process may be hitting a memory limit. Compare the host and container limits with the job’s memory estimate. Check for overlapping transcodes or speech jobs and review the system log for an out-of-memory termination.",
+        advice: "The process may be hitting a memory limit. Compare the host and container limits with the job’s memory estimate. Check for overlapping transcodes or heavy post-processing jobs and review the system log for an out-of-memory termination.",
     },
     Rule {
         signals: &["database is locked", "database table is locked", "sqlite busy", "sqlite locked"],

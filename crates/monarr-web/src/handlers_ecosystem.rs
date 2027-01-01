@@ -654,19 +654,6 @@ pub(crate) async fn api_onboarding_provision_irc_bridge(
     }
 }
 
-pub(crate) async fn api_onboarding_test_summary(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match st.control.onboarding_test_summary().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct YouTubeChannelsParams {
     q: Option<String>,

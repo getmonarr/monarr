@@ -454,7 +454,6 @@ mod tests {
         cfg.modules.media_movies = false;
         cfg.modules.media_feeds = false;
         cfg.storage.media_roots = vec![music_root.clone()];
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -763,7 +762,6 @@ mod tests {
         cfg.modules.media_movies = false;
         cfg.modules.media_feeds = false;
         cfg.storage.media_roots = vec![books_root.clone()];
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -999,7 +997,6 @@ mod tests {
         cfg.modules.media_movies = false;
         cfg.modules.media_feeds = false;
         cfg.storage.media_roots = vec![comics_root.clone()];
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -1110,7 +1107,6 @@ mod tests {
         cfg.modules.media_feeds = false;
         cfg.storage.media_roots = vec![books_root.clone()];
         cfg.storage.download_roots = vec![downloads_root.clone()];
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let book_item = rt
@@ -1221,7 +1217,6 @@ mod tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.music_catalog = true;
         cfg.modules.media_tv = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         rt.db
@@ -1284,7 +1279,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg.modules.media_feeds = true;
         cfg.modules.mediaserver = true;

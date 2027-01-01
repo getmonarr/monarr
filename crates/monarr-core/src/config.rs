@@ -1154,33 +1154,25 @@ pub struct WebConfig {
     pub lidarr_compat_api_key: Option<SecretString>,
     /// Dedicated credentials and category scope for the native NZB client endpoints.
     pub usenet_compat: UsenetCompatConfig,
-    /// Optional URL of the local `monarr-assistant` sidecar (disabled by default).
-    pub assistant_url: Option<String>,
     /// Direct read-only diagnosis on an explicitly configured local Ollama instance.
     pub assistant_ollama: Option<LocalDiagnostics>,
     /// Route incident tracking and automatic diagnosis to the local runtime.
-    /// Requires a local diagnosis backend and disabled automatic repair.
+    /// Requires a local diagnosis backend.
     pub assistant_native_incidents: bool,
     /// Use deterministic in-process rules for diagnosis and local incidents.
-    /// No sidecar, model, network access, repairs or repository operations.
+    /// No model, network access, repairs or repository operations.
     pub assistant_builtin_diagnosis: bool,
     /// Optional URL of the living-room TV gateway alert queue (disabled by default).
     pub tv_gateway_url: Option<String>,
-    /// Automatically dispatch eligible warnings to the selected incident handler.
+    /// Automatically dispatch eligible warnings to the local incident handler.
     #[serde(default)]
     pub assistant_auto_triage: bool,
-    /// Allow AGY to prepare automated worktree/PR code fixes for safe root-cause remediations.
-    #[serde(default)]
-    pub assistant_auto_repair: bool,
     /// Minimum cooldown in seconds before re-dispatching the same warning fingerprint.
     #[serde(default = "default_assistant_triage_cooldown_secs")]
     pub assistant_triage_cooldown_secs: u64,
     /// Maximum number of autonomous triage dispatches permitted per rolling hour.
     #[serde(default = "default_assistant_triage_max_per_hour")]
     pub assistant_triage_max_per_hour: usize,
-    /// Fail-closed gate for UI-initiated GitHub PR squash merges (never deploys to NAS).
-    #[serde(default)]
-    pub assistant_allow_ui_merge: bool,
     /// Optional explicit HTTP `Host` header allowlist (loopback, `.local`, and literal IPs are always permitted).
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
@@ -1256,13 +1248,10 @@ fn default_web_auth_ban_secs() -> u64 {
 impl WebConfig {
     pub fn validate_builtin_diagnosis(&self) -> Result<()> {
         if self.assistant_builtin_diagnosis
-            && (!self.assistant_native_incidents
-                || self.assistant_ollama.is_some()
-                || self.assistant_auto_repair
-                || self.assistant_allow_ui_merge)
+            && (!self.assistant_native_incidents || self.assistant_ollama.is_some())
         {
             return Err(MonarrError::Config(
-                "web.assistant_builtin_diagnosis requires assistant_native_incidents = true, no assistant_ollama, assistant_auto_repair = false and assistant_allow_ui_merge = false".into(),
+                "web.assistant_builtin_diagnosis requires assistant_native_incidents = true and no assistant_ollama".into(),
             ));
         }
         Ok(())
@@ -1310,16 +1299,13 @@ impl Default for WebConfig {
             enable_lidarr_rescan: false,
             lidarr_compat_api_key: None,
             usenet_compat: UsenetCompatConfig::default(),
-            assistant_url: None,
             assistant_ollama: None,
             assistant_native_incidents: false,
             assistant_builtin_diagnosis: false,
             tv_gateway_url: None,
             assistant_auto_triage: false,
-            assistant_auto_repair: false,
             assistant_triage_cooldown_secs: default_assistant_triage_cooldown_secs(),
             assistant_triage_max_per_hour: default_assistant_triage_max_per_hour(),
-            assistant_allow_ui_merge: false,
             allowed_hosts: Vec::new(),
             auth_max_failures: default_web_auth_max_failures(),
             auth_ban_secs: default_web_auth_ban_secs(),
@@ -2551,8 +2537,6 @@ pub struct IrcEmailBridgeConfig {
     pub poll_interval_secs: u64,
     #[serde(default = "default_bridge_context_lines")]
     pub context_lines: usize,
-    #[serde(default = "default_true")]
-    pub summarize_with_assistant: bool,
     #[serde(default = "default_blocked_irc_channels")]
     pub blocked_outbound_channels: Vec<String>,
     #[serde(default = "default_bridge_max_reply_lines")]
@@ -2599,7 +2583,6 @@ impl Default for IrcEmailBridgeConfig {
             password: None,
             poll_interval_secs: default_bridge_poll_secs(),
             context_lines: default_bridge_context_lines(),
-            summarize_with_assistant: true,
             blocked_outbound_channels: default_blocked_irc_channels(),
             max_reply_lines: default_bridge_max_reply_lines(),
             trusted_authserv_id: None,
@@ -4266,7 +4249,6 @@ mod tests {
         assert!(!parsed.mcp.enable_http);
         assert!(parsed.mcp.read_only);
         assert!(!parsed.web.assistant_auto_triage);
-        assert!(parsed.web.assistant_url.is_none());
         assert!(parsed.web.tv_gateway_url.is_none());
 
         let def = MonarrConfig::default();
@@ -4274,7 +4256,6 @@ mod tests {
         assert!(!def.mcp.enable_http);
         assert!(def.mcp.read_only);
         assert!(!def.web.assistant_auto_triage);
-        assert!(def.web.assistant_url.is_none());
         assert!(def.web.tv_gateway_url.is_none());
         if !Path::new("/data").is_dir() {
             assert_eq!(def.guardian.orphan_recycle_dir, None);
@@ -5346,8 +5327,6 @@ movie_root = "/mnt/fast/movies"
         for patch in [
             serde_json::json!({"assistant_native_incidents":false}),
             serde_json::json!({"assistant_ollama":{"address":"127.0.0.1:11434","model":"fixture"}}),
-            serde_json::json!({"assistant_auto_repair":true}),
-            serde_json::json!({"assistant_allow_ui_merge":true}),
         ] {
             assert!(cfg
                 .apply_json_patch(&serde_json::json!({"web":patch}))
@@ -5358,18 +5337,15 @@ movie_root = "/mnt/fast/movies"
     }
 
     #[test]
-    fn web_config_defaults_disable_auto_repair_and_auto_triage() {
+    fn web_config_defaults_disable_auto_triage() {
         let def = WebConfig::default();
         assert!(!def.assistant_auto_triage);
-        assert!(!def.assistant_auto_repair);
-        assert!(def.assistant_url.is_none());
         assert!(def.tv_gateway_url.is_none());
         assert!(!def.enable_mcp_http);
 
         let parsed: MonarrConfig = toml::from_str("[web]\nbind_addr = \"127.0.0.1:8787\"\n")
             .expect("partial [web] TOML must deserialize");
         assert!(!parsed.web.assistant_auto_triage);
-        assert!(!parsed.web.assistant_auto_repair);
         assert!(!parsed.web.enable_mcp_http);
     }
 

@@ -15,7 +15,6 @@
     <string>http://127.0.0.1:8787</string>
     <string>--nas-host</string>
     <string>nas-host</string>
-    <string>--auto-merge</string>
     <!-- SAFETY: Production auto-deploy is disabled by default (MONARR_AUTO_DEPLOY=0).
          Add the auto-deploy flag ONLY when explicitly delegating to scripts/release/ with full
          container config/mount and compiled_modules==26 parity verification. -->
@@ -33,8 +32,6 @@
     <!-- Set strong tokens; chmod 0600 on your installed LaunchAgent plist. -->
     <key>MONARR_API_KEY</key>
     <string>SET_YOUR_MONARR_WEB_AUTH_TOKEN</string>
-    <key>ASSISTANT_AUTH_TOKEN</key>
-    <string>SET_YOUR_SHARED_ASSISTANT_BEARER_TOKEN</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

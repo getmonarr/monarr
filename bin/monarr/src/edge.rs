@@ -23,8 +23,7 @@ fn config_path_was_explicit(config_path: &Path) -> bool {
     if std::env::var_os("MONARR_CONFIG").is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
+    for arg in std::env::args_os().skip(1) {
         if arg == "--" {
             break;
         }

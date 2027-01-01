@@ -882,7 +882,6 @@ async fn w12_integrated_runtime_controls_pack_obstruction_upgrade_reopens_and_pl
         cfg.web.auth_token = Some(SecretString::new(api_key));
         cfg.web.sonarr_compat_api_key = Some(SecretString::new(api_key));
         cfg.web.enable_sonarr_compat = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".into());
         cfg.clients = ExternalClientsConfig {
             default_backend: TransferBackendKind::Qbittorrent,
             sync_interval_secs: 600,

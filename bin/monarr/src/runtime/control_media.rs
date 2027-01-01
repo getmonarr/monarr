@@ -1719,7 +1719,7 @@ impl MonarrRuntime {
                         json_extract(detail_json,'$.action'), json_extract(detail_json,'$.series'),
                         json_extract(detail_json,'$.language'), json_extract(result_json,'$.skipped')
                    FROM postprocess_jobs WHERE catalog_item_id=?1 AND module_id='subtitles' AND dry_run=0
-                    AND json_extract(detail_json,'$.action') IN ('youtube_captions','transcribe_audio')
+                    AND json_extract(detail_json,'$.action') = 'youtube_captions'
                     AND media_file_id IS NOT NULL ORDER BY created_at DESC, rowid DESC")
                 .map_err(|e|MonarrError::Database(e.to_string()))?;
             let jobs=stmt.query_map([item],|row|Ok((row.get::<_,String>(0)?,json!({
@@ -2111,22 +2111,6 @@ impl MonarrRuntime {
                 .await?;
         } else {
             self.ensure_mutations_allowed("subtitles_download").await?;
-        }
-        if action.as_deref() == Some("transcribe_show") {
-            let cid = item_id
-                .as_deref()
-                .ok_or_else(|| MonarrError::Parse("Select a show.".into()))?;
-            if self.is_restricted_catalog_item(cid).await? {
-                return Err(MonarrError::NotFound("Show not found.".into()));
-            }
-            let summary =
-                monarr_postprocess::postprocess::captions::transcribe_show(&self.db, cid, &req)
-                    .await?;
-            if summary["queued"].as_u64().unwrap_or(0) != 0 {
-                self.postprocess_worker.notify_wakeup();
-                self.wanted_subtitles_cache.invalidate();
-            }
-            return Ok(summary);
         }
         let mf_id = req
             .get("media_file_id")
@@ -3627,7 +3611,6 @@ mod tests {
         cfg.arr.requests.auto_approve_default = false;
         cfg.arr.requests.auto_approve_movies = false;
         cfg.arr.requests.auto_approve_tv = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for bad_key in [json!(""), json!("   "), json!(123), json!("k".repeat(256))] {
@@ -3715,7 +3698,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         for bad_base in [
@@ -3891,7 +3873,6 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.requests = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let payload = json!({
@@ -3972,7 +3953,6 @@ mod tests {
         cfg.arr.requests.auto_approve_default = false;
         cfg.arr.requests.auto_approve_movies = false;
         cfg.arr.requests.auto_approve_tv = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -4369,7 +4349,6 @@ mod tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.requests = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         let now = chrono::Utc::now();
 
@@ -5402,7 +5381,6 @@ mod catalog_grab_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.music_catalog = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let now = chrono::Utc::now();
@@ -5564,7 +5542,6 @@ mod catalog_grab_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.music_catalog = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         rt.apply_module_toggle(ModuleId::MediaMusic, true)
             .await
@@ -5764,7 +5741,6 @@ mod catalog_grab_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.music_catalog = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         rt.apply_module_toggle(ModuleId::MediaMusic, true)
             .await
@@ -5953,7 +5929,6 @@ mod catalog_grab_tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.music_catalog = true;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
         rt.apply_module_toggle(ModuleId::MediaMusic, true)
             .await
@@ -6425,7 +6400,6 @@ mod tv_node_tests {
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = false;
         cfg.web.enable_sonarr_compat = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let tv_root = tmp.0.join("tv");
         std::fs::create_dir_all(&tv_root).expect("create tv root");
         cfg.storage.media_roots = vec![tv_root.clone()];
@@ -6649,7 +6623,6 @@ mod tv_node_tests {
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let tv_root = tmp.0.join("tv");
         std::fs::create_dir_all(&tv_root).expect("create tv root");
         cfg.storage.media_roots = vec![tv_root.clone()];
@@ -6870,7 +6843,6 @@ mod tv_node_tests {
             cfg.modules.media_tv = true;
             cfg.modules.media_movies = false;
             cfg.web.enable_sonarr_compat = false;
-            cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
             cfg
         };
 
@@ -7061,7 +7033,6 @@ mod calendar_tests {
         cfg.web.enable_lidarr_compat = false;
         cfg.web.enable_seerr_compat = false;
         cfg.web.enable_torznab_proxy = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let web_cfg = cfg.web.clone();
 
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");

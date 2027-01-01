@@ -394,7 +394,6 @@ async fn admission_overlap_usenet_queue_offline_transcode_and_hls_capacity_conte
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.web.auth_token = Some(SecretString::new("pressure-test-secret"));
     cfg.mediaserver.hw_accel = HwAccelMode::None;
     cfg.media.ffprobe_bin = root.join("missing-ffprobe").to_string_lossy().into_owned();
@@ -791,7 +790,6 @@ async fn external_tools_overlap_cpu_hls_offline_transcode_and_par2_repair() {
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.web.auth_token = Some(SecretString::new("pressure-ext-secret"));
     cfg.mediaserver.hw_accel = HwAccelMode::None;
     cfg.mediaserver.ffmpeg_bin = "ffmpeg".to_string();
@@ -1105,7 +1103,6 @@ async fn usenet_par2_holds_pending_when_processing_disabled_without_leaking_perm
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.usenet.download_dir = usenet_dir;
     cfg.usenet.verify_par2 = true;
     // Defaults: processing.enabled == false, processing.repair == false.
@@ -1244,7 +1241,6 @@ async fn par2_copy_on_write_repair_publishes_verified_manifest_and_preserves_raw
 
     let mut cfg = test_monarr_config(&root);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.usenet.download_dir = usenet_dir;
     cfg.usenet.verify_par2 = true;
     cfg.usenet.processing.enabled = true;
@@ -1373,7 +1369,6 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
     let make_cfg = || {
         let mut cfg = test_monarr_config(&root);
         cfg.general.lock_runtime_mutations = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.storage.media_roots = vec![media_root.clone()];
         cfg.media.movie_root = media_root.clone();
         cfg.media.ffprobe_bin = missing_ffprobe.to_string_lossy().to_string();

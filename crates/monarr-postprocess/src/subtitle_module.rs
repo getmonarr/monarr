@@ -783,10 +783,7 @@ impl SubtitleModule {
         let mut profile_cache: HashMap<String, Option<SubtitleLanguageProfile>> = HashMap::new();
         let mut scanned = Vec::with_capacity(active_video_files.len());
 
-        for (mf, sidecars) in active_video_files
-            .into_iter()
-            .zip(sidecar_batches.into_iter())
-        {
+        for (mf, sidecars) in active_video_files.into_iter().zip(sidecar_batches) {
             let mut present: Vec<SubtitleTrackState> = sidecars
                 .iter()
                 .map(|sc| sidecar_to_track_state(&mf.id, sc))

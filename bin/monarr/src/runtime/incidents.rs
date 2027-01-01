@@ -233,12 +233,12 @@ fn model(cfg: &WebConfig) -> Result<Backend> {
     }
     cfg.assistant_ollama
         .as_ref()
-        .filter(|_| cfg.assistant_native_incidents && !cfg.assistant_auto_repair)
+        .filter(|_| cfg.assistant_native_incidents)
         .cloned()
         .map(Backend::Ollama)
         .ok_or_else(|| {
             MonarrError::Policy(
-                "Native incidents require built-in diagnosis or local Ollama and disabled auto-repair.".into(),
+                "Native incidents require built-in diagnosis or local Ollama.".into(),
             )
         })
 }
@@ -721,7 +721,6 @@ mod tests {
                 model: "fixture".into(),
             }),
             assistant_triage_max_per_hour: 2,
-            assistant_auto_repair: false,
             assistant_auto_triage: true,
             ..Default::default()
         }
@@ -1002,9 +1001,7 @@ mod tests {
         cfg.general.data_dir = dir.to_path_buf();
         cfg.general.db_path = Some(dir.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.web.assistant_native_incidents = true;
-        cfg.web.assistant_auto_repair = false;
         cfg.web.assistant_auto_triage = true;
         cfg.web.assistant_triage_max_per_hour = 16;
         cfg.web.assistant_ollama = Some(LocalDiagnostics {
@@ -1027,7 +1024,7 @@ mod tests {
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        cfg.web.assistant_url = Some(format!("http://{}", sink.local_addr()?));
+        cfg.web.tv_gateway_url = Some(format!("http://{}", sink.local_addr()?));
         cfg.web.assistant_native_incidents = true;
         cfg.web.assistant_builtin_diagnosis = true;
         cfg.web.assistant_auto_triage = false;
@@ -1042,7 +1039,6 @@ mod tests {
         assert_eq!(setup["assistant"]["health"]["backend"], "builtin");
         assert_eq!(setup["assistant"]["ready"], true);
         assert!(setup["assistant"]["url"].is_null());
-        assert_eq!(rt.onboarding_test_summary().await?["ok"], false);
         let mut input = json!({
             "title":"Storage alert", "summary":"ENOSPC. Bearer hidden_secret_123", "fingerprint":"disk"
         });
@@ -1224,7 +1220,7 @@ mod tests {
         assert_eq!(inc2["dismissed"], true);
         assert!(inc2["verdict"].is_null());
 
-        // 3) Policy/approval config changed (auto_repair enabled) while model reply is delayed.
+        // 3) Policy/approval config changed (native_incidents disabled) while model reply is delayed.
         let sub3 = rt
             .assistant_incident(Submit(json!({
                 "title": "Policy race",
@@ -1236,10 +1232,10 @@ mod tests {
         let rt_task = Arc::clone(&rt);
         let worker = tokio::spawn(async move { rt_task.next_investigation().await });
         in_flight.notified().await;
-        rt.config.write().await.web.assistant_auto_repair = true;
+        rt.config.write().await.web.assistant_native_incidents = false;
         release.notify_one();
         assert!(worker.await.unwrap()?);
-        rt.config.write().await.web.assistant_auto_repair = false;
+        rt.config.write().await.web.assistant_native_incidents = true;
         let listed = rt
             .assistant_incident(List {
                 include_dismissed: false,

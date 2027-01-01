@@ -80,7 +80,7 @@ pub fn export(input: &Path, output: &Path, audio_track: Option<usize>) -> Result
                 monarr_probe::audio::AudioEncoder::open(file, track - 1, 0.)?
                     .write_adts(stage.as_file_mut())?;
             } else {
-                monarr_probe::decode::speech_wav(input, track - 1, stage.as_file_mut(), || false)
+                monarr_probe::decode::mono_wav(input, track - 1, stage.as_file_mut(), || false)
                     .map_err(anyhow::Error::from_boxed)?;
             }
         }

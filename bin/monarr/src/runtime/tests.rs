@@ -24,8 +24,7 @@ fn test_monarr_config(dir: &std::path::Path) -> MonarrConfig {
 }
 
 async fn build_test_runtime(dir: &std::path::Path) -> Arc<MonarrRuntime> {
-    let mut cfg = test_monarr_config(dir);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    let cfg = test_monarr_config(dir);
     MonarrRuntime::build(cfg).await.expect("build runtime")
 }
 
@@ -37,7 +36,6 @@ async fn offline_transcode_rechecks_policy_after_playback_and_releases_waiters()
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.modules.transcode = true;
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.unwrap();
     // The missing catalog row is a sentinel. Dry runs can reach validation
     // immediately while a live job must first wait behind active playback.
@@ -850,7 +848,6 @@ async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
     std::fs::create_dir_all(&movies_root).expect("create movies root");
     std::fs::create_dir_all(&tv_root).expect("create tv root");
     cfg.storage.media_roots = vec![movies_root.clone(), tv_root.clone()];
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
     // When movie shadow mutations are disabled, both radarr and sonarr tag creation fail closed.
@@ -1089,7 +1086,6 @@ async fn discover_local_arr_reports_configured_qbittorrent_reachable() {
 
     let tmp = TempDirGuard::new("monarr-discover-qbit");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
         id: Some("qbit-main".to_string()),
         url: format!("http://127.0.0.1:{}", addr.port()),
@@ -1147,7 +1143,6 @@ async fn discover_local_arr_omits_and_never_probes_retired_services() {
 
     let tmp = TempDirGuard::new("monarr-discover-retired");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.arr_sync = vec![
         monarr_core::config::ArrSourceConfig {
             id: "old-sonarr".to_string(),
@@ -1545,7 +1540,6 @@ async fn control_plane_new_ops_respect_lock_policy_and_artwork_signing() {
     cfg.general.lock_runtime_mutations = true;
     cfg.general.allow_tv_mutations_in_shadow = false;
     cfg.general.allow_movie_mutations_in_shadow = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     let now = chrono::Utc::now();
 
@@ -2089,7 +2083,6 @@ async fn parity_fixes_racer_probe_feeds_worker_and_crossseed_auth() {
 async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
     let tmp = TempDirGuard::new("monarr-parity-c");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.storage.media_roots.push(tmp.0.join("movies"));
     cfg.plex.machine_id = Some("srv-1".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -2628,8 +2621,8 @@ async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
     );
     #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
     assert_eq!(
-        _compiled_count, 20,
-        "nas-mediacenter build must compile exactly 20 ModuleIds including ModuleId::Swarm"
+        _compiled_count, 21,
+        "nas-mediacenter build must compile exactly 21 ModuleIds (excluding ModuleId::Swarm)"
     );
     #[cfg(feature = "swarm")]
     {
@@ -3311,7 +3304,6 @@ async fn graceful_shutdown_drains_core_tasks_and_truncates_wal_without_shm() {
     };
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.web.bind_addr = format!("127.0.0.1:{free_port}");
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.globe.home_lat = Some(40.7128);
     cfg.globe.home_lon = Some(-74.0060);
     cfg.modules.racer = false;
@@ -3812,7 +3804,6 @@ async fn globe_snapshot_cold_bounded_and_swr_cached() {
 
     let tmp = TempDirGuard::new("monarr-globe-swr");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
         id: None,
         url: format!("http://{addr}"),
@@ -5103,7 +5094,6 @@ async fn add_library_item_normalizes_youtube_and_wanted_missing_enriches_rows() 
     let yt_root = tmp.0.join("youtube");
     std::fs::create_dir_all(&yt_root).expect("create youtube root");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.storage.media_roots = vec![yt_root];
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     rt.toggle_module(ModuleId::MediaFeeds, true)
@@ -5274,7 +5264,6 @@ async fn activity_history_and_blocklist_enrich_indexer_names_and_channels() {
     let tv_root = tmp.0.join("tv");
     std::fs::create_dir_all(&tv_root).expect("create tv root");
     let mut cfg = test_monarr_config(&tmp.0);
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.storage.media_roots = vec![tv_root];
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     for id in [ModuleId::MediaTv, ModuleId::Indexers] {
@@ -7674,7 +7663,6 @@ async fn local_incident_http_auth_duplicate_recovery_and_late_reply() {
     let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.web.auth_token = Some("fixture-token".into());
     cfg.web.assistant_native_incidents = true;
-    cfg.web.assistant_auto_repair = false;
     cfg.web.assistant_auto_triage = true;
     cfg.web.assistant_ollama = Some(monarr_core::config::LocalDiagnostics {
         address: stub.local_addr().unwrap(),
@@ -7839,7 +7827,6 @@ async fn cp_library_item_grab_rejects_malformed_instance_id_and_forged_policy_re
     cfg.modules.media_movies = true;
     cfg.general.lock_runtime_mutations = false;
     cfg.storage.media_roots = vec![movies_root];
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
     let item = rt
@@ -8064,7 +8051,6 @@ async fn nonvideo_native_interactive_search_and_grab_enforce_gating_without_prov
     let tmp = TempDirGuard::new("monarr-nonvideo-gating");
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.indexers = true;
     cfg.modules.bt_external = true;
     cfg.modules.music_catalog = false;
@@ -8507,7 +8493,6 @@ async fn nonvideo_native_interactive_search_never_uses_generic_youtube_fallback(
     let tmp = TempDirGuard::new("monarr-nonvideo-no-yt");
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg.modules.indexers = true;
     cfg.modules.media_feeds = true;
     cfg.modules.music_catalog = true;
@@ -8629,7 +8614,6 @@ async fn retired_usenet_routing_update_is_atomic_and_preserves_state_across_rest
     cfg.general.lock_runtime_mutations = false;
     cfg.modules.bt_external = true;
     cfg.modules.usenet = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
 
     let expected_routes = json!({
         "alpha.tracker": "transmission",
@@ -10952,7 +10936,6 @@ async fn w08_codex_full_stack_review_pins_controlplane_http_cache_and_restart() 
     cfg.mcp.enable_http = true;
     cfg.mcp.read_only = false;
     cfg.web.enable_radarr_compat = true;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
 
     let rt = MonarrRuntime::build(cfg.clone())
         .await
@@ -11854,7 +11837,6 @@ async fn swarm_only_runtime_routes_transfers_without_bt_external_or_monarr_db_wr
     cfg.modules.crossseed = false;
     cfg.modules.guardian = false;
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg)
         .await
         .expect("build swarm-only runtime");

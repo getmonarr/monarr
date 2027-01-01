@@ -139,8 +139,8 @@ The [bundle checker](bin/xtask/src/bundle.rs) caps the gzipped startup files at 
 ### Script tests
 
 ```bash
-python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
-python3 -m unittest scripts/release/test_module_gate.py scripts/release/test_restore_set.py
+python3 -B -m unittest discover -s scripts -p 'test_*.py'
+python3 -B -m unittest scripts/release/test_*.py
 ```
 
 ## Preserve compatibility and privacy

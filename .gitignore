@@ -12,8 +12,6 @@ monarr.toml
 .turbocalm_vault/
 docs/private-trackers/
 soak-run/
-docker/assistant/agy-guard
-docker/assistant/__pycache__/
 *.pyc
 monarr-data/
 # Default Compose mounts contain credentials, client state and private media.

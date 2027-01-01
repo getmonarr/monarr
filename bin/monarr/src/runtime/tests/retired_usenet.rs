@@ -229,7 +229,6 @@ async fn retired_usenet_config_refuses_enabled_legacy_queues_and_non_native_defa
     // 1. Enabled legacy [[usenet.queues]] must be refused at runtime boot with
     //    an actionable, redacted error.
     let mut cfg_enabled_queue = test_monarr_config(&tmp.0);
-    cfg_enabled_queue.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg_enabled_queue.modules.usenet = true;
     cfg_enabled_queue.usenet.queues.push(UsenetQueueConfig {
         id: "sab-main".into(),
@@ -258,7 +257,6 @@ async fn retired_usenet_config_refuses_enabled_legacy_queues_and_non_native_defa
 
     // 2. Non-native default_instance must be refused at runtime boot and TOML parse.
     let mut cfg_bad_default = test_monarr_config(&tmp.0);
-    cfg_bad_default.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg_bad_default.modules.usenet = true;
     cfg_bad_default.usenet.default_instance = Some("sab-main".into());
     let err = match MonarrRuntime::build(cfg_bad_default).await {
@@ -283,7 +281,6 @@ async fn retired_usenet_config_refuses_enabled_legacy_queues_and_non_native_defa
     // 3. Disabled legacy [[usenet.queues]] + native default_instance ("usenet")
     //    boots cleanly without registering any external Usenet instance.
     let mut cfg_disabled_queue = test_monarr_config(&tmp.0);
-    cfg_disabled_queue.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg_disabled_queue.modules.usenet = true;
     cfg_disabled_queue.usenet.default_instance = Some("usenet".into());
     cfg_disabled_queue.usenet.queues.push(UsenetQueueConfig {
@@ -563,7 +560,6 @@ async fn retired_usenet_legacy_jobs_and_external_submissions_stay_inert_across_r
 
     let build_native_cfg = || {
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.usenet = true;
         cfg.usenet.download_dir = tmp.0.join("downloads/usenet");
@@ -899,7 +895,6 @@ async fn retired_usenet_persisted_kv_backends_refuse_boot_without_fallback_or_wr
         }
 
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.usenet = usenet_enabled;
         cfg.clients.default_backend = base_default;
         cfg.usenet.queues.push(UsenetQueueConfig {
@@ -1000,7 +995,6 @@ async fn retired_usenet_persisted_overlay_refuses_retired_backends_and_enabled_q
         }
 
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.usenet = usenet_enabled;
 
         let err = match MonarrRuntime::build(cfg).await {
@@ -1064,7 +1058,6 @@ async fn retired_usenet_persisted_disabled_queue_overlay_and_native_kv_reopen_cl
 
     let build_cfg = || {
         let mut cfg = test_monarr_config(&tmp.0);
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.usenet = true;
         cfg
     };

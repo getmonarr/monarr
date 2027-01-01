@@ -204,7 +204,6 @@ enable_mcp_http=false
 enable_sonarr_compat=false
 enable_radarr_compat=false
 assistant_auto_triage=false
-assistant_auto_repair=false
 
 [storage]
 download_roots=["{dl_root}"]

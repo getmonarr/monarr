@@ -486,7 +486,6 @@ def write_synthetic_native_tv_config(
             "enable_radarr_compat = false",
             "auth_bypass_local_lan = false",
             "assistant_auto_triage = false",
-            "assistant_auto_repair = false",
             "",
             "[clients.qbittorrent]",
             'id = "synthetic-qbit-fixture"',

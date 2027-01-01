@@ -7,9 +7,7 @@ mod dub;
 mod localized;
 use super::*;
 use chrono::{DateTime, Utc};
-use monarr_arr::domains::youtube::{
-    official_channels, validate_wanted_youtube_url, AutomaticLink, SpeechReview,
-};
+use monarr_arr::domains::youtube::{official_channels, validate_wanted_youtube_url, AutomaticLink};
 use monarr_core::{CatalogNode, CatalogNodeKind, NodeStatus, ProvenanceView};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -273,25 +271,11 @@ fn select_episode<'a>(
         })
 }
 
-// Keep all holds in the persistent map. A local approval applies to one
-// episode ID, even if another episode has the same airing key.
-fn speech_deadline(node: &CatalogNode, channel: &str, retries: &Retries, now: i64) -> Option<i64> {
-    let at = *retries.get(&airing(node))?;
-    (node.domain_meta["edition_upload"]["channel_id"] == channel
-        && (86401..=604800).contains(&at.saturating_sub(now)))
-    .then_some(at)
-}
-
 // Successful downloads keep a short-lived reservation. It must not
 // become the next retry time for a completely different missing episode.
-fn pending_retry(
-    nodes: &[CatalogNode],
-    retries: &Retries,
-    now: DateTime<Utc>,
-) -> Option<(i64, usize, bool)> {
+fn pending_retry(nodes: &[CatalogNode], retries: &Retries, now: DateTime<Utc>) -> Option<i64> {
     let mut next = i64::MAX;
     let mut count = 0;
-    let mut speech = true;
     for n in eligible_episodes(nodes, &HashSet::new(), now) {
         let at = *retries.get(&airing(n))?;
         if at <= now.timestamp() {
@@ -299,24 +283,14 @@ fn pending_retry(
         }
         next = next.min(at);
         count += 1;
-        // Only speech deferrals last longer than a day. Use neutral wording
-        // once the remaining delay is indistinguishable from another hold.
-        speech &= n.domain_meta["edition_upload"].is_object()
-            && at.saturating_sub(now.timestamp()) > 86400;
     }
-    (count > 0).then_some((next, count, speech))
+    (count > 0).then_some(next)
 }
 
 // A provider-wide challenge must not trigger the same failed request for
 // every missing episode. A private or unavailable video only holds its airing.
 fn retry_policy(error: &str) -> (i64, Option<i64>, &'static str) {
-    if error.contains("Could not confirm spoken Russian")
-        || error.contains("Conflicting speech language")
-    {
-        // Let the rest of this series finish before retrying a sparse or
-        // incorrectly labelled upload. Do not redownload it every hour.
-        (604800,None,"Russian speech could not be confirmed. This episode is held for seven days. Other episodes will still be checked.")
-    } else if error.contains("Sign in to confirm")
+    if error.contains("Sign in to confirm")
         || error.contains("HTTP Error 401")
         || error.contains("YouTube authentication needs attention")
     {
@@ -597,22 +571,12 @@ impl MonarrRuntime {
                     && s["at"].as_i64().is_some_and(|t| now.timestamp() - t < 600)
             }) {
                 state.clone()
-            } else if let Some((retry_at, count, speech)) =
-                pending_retry(&prov.nodes, &retries, now)
-            {
-                if let Some(mut status) = prior.filter(|s| !speech && s["state"] == "error") {
+            } else if let Some(retry_at) = pending_retry(&prov.nodes, &retries, now) {
+                if let Some(mut status) = prior.filter(|s| s["state"] == "error") {
                     status["retry_at"] = json!(retry_at);
                     status
                 } else {
-                    let mut message = if speech {
-                        if count == 1 {
-                            "Russian speech could not be confirmed for one episode.".to_string()
-                        } else {
-                            format!("Russian speech could not be confirmed for {count} episodes.")
-                        }
-                    } else {
-                        "Waiting to retry missing episodes.".to_string()
-                    };
+                    let mut message = "Waiting to retry missing episodes.".to_string();
                     if let Some(t) = DateTime::from_timestamp(retry_at, 0) {
                         message.push_str(&format!(
                             " Next check from {} UTC.",
@@ -1003,22 +967,7 @@ impl MonarrRuntime {
                 continue;
             }
             let mut retries = self.youtube_retries(&item.id, now).await?;
-            let review = match (scoped, auto.as_ref(), allowed.as_slice()) {
-                (None, None, [channel])
-                    if MediaManager::youtube_series(&item)
-                        && MediaManager::russian_youtube_edition(&item.title) =>
-                {
-                    eligible_episodes(&nodes, &HashSet::new(), now).find_map(|node| {
-                        let at = speech_deadline(node, channel, &retries, now.timestamp())?;
-                        SpeechReview::pending(&item, node, channel, at)
-                            .map(|r| (node.id.as_str(), r))
-                    })
-                }
-                _ => None,
-            };
-            if review.is_none()
-                && select_episode(&nodes, &HashSet::new(), &retries, now, only).is_none()
-            {
+            if select_episode(&nodes, &HashSet::new(), &retries, now, only).is_none() {
                 continue;
             }
             last.clone_from(&item.id);
@@ -1035,15 +984,7 @@ impl MonarrRuntime {
                 continue;
             };
             held.extend(self.media.youtube_local_coverage(&item, &nodes).await?);
-            let selected = review.and_then(|(id, request)| {
-                select_episode(&nodes, &held, &Retries::new(), now, Some(id))
-                    .map(|node| (node, Some(request)))
-            });
-            // Local coverage or a transfer may block the approved episode. A
-            // different airing still uses its own deadline and normal checks.
-            let Some((node, review)) = selected.or_else(|| {
-                select_episode(&nodes, &held, &retries, now, only).map(|node| (node, None))
-            }) else {
+            let Some(node) = select_episode(&nodes, &held, &retries, now, only) else {
                 self.youtube_tv_state(&item.id,"waiting","Remaining episodes have local matches, pending transfers or scheduled retries.").await?;
                 continue;
             };
@@ -1053,10 +994,8 @@ impl MonarrRuntime {
                 .await?
             {
                 // Give other airings a turn without searching for a duplicate.
-                if review.is_none() {
-                    retries.insert(airing(node), now.timestamp() + 300);
-                    self.db.set_kv(&key, &json!(retries)).await?;
-                }
+                retries.insert(airing(node), now.timestamp() + 300);
+                self.db.set_kv(&key, &json!(retries)).await?;
                 self.youtube_tv_state(
                     &item.id,
                     "waiting",
@@ -1075,19 +1014,7 @@ impl MonarrRuntime {
             } else {
                 86400
             };
-            if review.is_some()
-                && (self.media.is_stream_deferred()
-                    || self.media.youtube_matching_pending().await
-                    || self.youtube_provider_hold(Utc::now()).await?.is_some())
-            {
-                return Ok(());
-            }
-            // A review is bound to the exact old deadline. Advance it once at
-            // attempt start so an early return or restart cannot replay it.
-            let review_floor = review
-                .as_ref()
-                .map_or(0, |r| r.retry_at().saturating_add(1));
-            retries.insert(airing(node), (now.timestamp() + delay).max(review_floor));
+            retries.insert(airing(node), now.timestamp() + delay);
             self.db.set_kv(&key, &json!(retries)).await?;
             self.youtube_tv_state(
                 &item.id,
@@ -1095,13 +1022,13 @@ impl MonarrRuntime {
                 "Searching official channels for a released episode.",
             )
             .await?;
-            match self.try_youtube_episode(&item,node,&allowed,auto.as_ref(),scoped.is_some(),review).await {
+            match self.try_youtube_episode(&item, node, &allowed, auto.as_ref(), scoped.is_some()).await {
                 Ok(true) => self.youtube_tv_state(&item.id,"ready","Episode imported. Monitoring for missing and new episodes.").await?,
                 Ok(false) => self.youtube_tv_state(&item.id,"waiting","No unique official match for the last episode. Other episodes will still be checked.").await?,
                 Err(err) => {
                     let (delay,provider_delay,message)=retry_policy(&err.to_string());
                     let failed_at=Utc::now().timestamp();
-                    let until=(failed_at+delay).max(review_floor);
+                    let until=failed_at+delay;
                     retries.insert(airing(node),until);
                     if let Some(pause)=provider_delay {
                         self.db.set_kv(COOLDOWN,&json!({"state":"waiting","message":message,"retry_at":failed_at+pause})).await?;
@@ -1175,7 +1102,6 @@ impl MonarrRuntime {
         allowed: &[String],
         auto: Option<&AutomaticLink>,
         scoped: bool,
-        review: Option<SpeechReview>,
     ) -> Result<bool> {
         if scoped
             && !self.completed_request().is_some_and(|r| {
@@ -1294,32 +1220,6 @@ impl MonarrRuntime {
         {
             return Ok(false);
         }
-        if let Some(request) = &review {
-            let [channel] = allowed else { return Ok(false) };
-            if scoped
-                || auto.is_some()
-                || fresh.title != item.title
-                || fresh.year != item.year
-                || fresh.created_at != item.created_at
-                || fresh.external_id != item.external_id
-                || fresh.metadata_json != item.metadata_json
-                || target.title != node.title
-                || target.index_number != node.index_number
-                || target.secondary_index != node.secondary_index
-                || target.parent_node_id != node.parent_node_id
-                || target.created_at != node.created_at
-                || target.air_or_release_at != node.air_or_release_at
-                || self.media.is_stream_deferred()
-                || self.media.youtube_matching_pending().await
-                || self.youtube_provider_hold(Utc::now()).await?.is_some()
-                || official_channels(&fresh, &self.db.list_external_ids(&fresh.id).await?)?
-                    != allowed
-                || SpeechReview::pending(&fresh, target, channel, request.retry_at()).as_ref()
-                    != Some(request)
-            {
-                return Ok(false);
-            }
-        }
         self.youtube_tv_state(
             &item.id,
             "downloading",
@@ -1333,7 +1233,6 @@ impl MonarrRuntime {
                 &url,
                 true,
                 auto.map(|a| (a.channel_id.as_str(), a.language.as_str())),
-                review,
                 || async {
                     if let Some(release) = &localized {
                         if self.dub_on_disk(&item.id, release).await? {
@@ -1382,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_review_is_limited_to_one_pinned_airing_and_never_overrides_local_coverage() {
+    fn exact_episode_selection_never_overrides_local_coverage() {
         let mut pinned = episode("pinned", "Premiere", 0);
         pinned.domain_meta = json!({"edition_upload":{"channel_id":"publisher"}});
         let other = episode("another", "Premiere", 0);
@@ -1390,27 +1289,6 @@ mod tests {
         let nodes = [other, pinned];
         let slot = airing(&nodes[1]);
         let mut retries = Retries::new();
-        for (remaining, accepted) in [
-            (86400, false),
-            (86401, true),
-            (604800, true),
-            (604801, false),
-        ] {
-            let at = now.timestamp() + remaining;
-            retries.insert(slot.clone(), at);
-            assert_eq!(
-                speech_deadline(&nodes[1], "publisher", &retries, now.timestamp()),
-                accepted.then_some(at)
-            );
-            assert_eq!(
-                speech_deadline(&nodes[1], "other", &retries, now.timestamp()),
-                None
-            );
-            assert_eq!(
-                speech_deadline(&nodes[0], "publisher", &retries, now.timestamp()),
-                None
-            );
-        }
         retries.insert(slot, now.timestamp() + 604800);
         assert!(next_episode(&nodes, &HashSet::new(), &retries, now).is_none());
         let exact = |held: &HashSet<String>| {
@@ -1419,34 +1297,6 @@ mod tests {
         };
         assert_eq!(exact(&HashSet::new()), Some("pinned"));
         assert_eq!(exact(&HashSet::from(["another".to_owned()])), None);
-    }
-
-    #[test]
-    fn speech_upgrade_keeps_other_retries_and_covered_files() {
-        let now = 1_700_000_000;
-        let mut nodes = Vec::new();
-        let mut retries = Retries::new();
-        for (title, delay) in [
-            ("review", 604500),
-            ("private", 86400),
-            ("limited", 1800),
-            ("future", 700000),
-            ("foreign", 604500),
-            ("present", 604500),
-            ("old", 400000),
-        ] {
-            let mut n = episode(title, title, 0);
-            n.domain_meta = json!({"edition_upload":{"channel_id": if title=="foreign" {"other"}else{"local"}}});
-            if title == "present" {
-                n.status = NodeStatus::Available;
-            }
-            retries.insert(airing(&n), now + delay);
-            nodes.push(n);
-        }
-        let mut expected = retries.clone();
-        expected.remove(&airing(&nodes[0]));
-        backfill::recheck_speech_holds(&nodes, "local", now, &mut retries);
-        assert_eq!(retries, expected);
     }
 
     #[test]
@@ -1680,7 +1530,7 @@ mod tests {
         }
         assert_eq!(
             pending_retry(&nodes, &retries, now),
-            Some((now.timestamp() + 400000, 2, true))
+            Some(now.timestamp() + 400000)
         );
         retries.remove(&airing(&nodes[2]));
         assert!(pending_retry(&nodes, &retries, now).is_none());
@@ -1688,7 +1538,7 @@ mod tests {
         nodes[3].domain_meta = json!({});
         assert_eq!(
             pending_retry(&nodes, &retries, now),
-            Some((now.timestamp() + 400000, 1, false))
+            Some(now.timestamp() + 400000)
         );
     }
 
@@ -1717,10 +1567,6 @@ mod tests {
         assert_eq!((episode, provider), (86400, Some(3600)));
         assert_eq!(retry_policy("HTTP Error 429").1, Some(1800));
         assert!(retry_policy("Private video").1.is_none());
-        let (delay, global, _) =
-            retry_policy("Could not confirm spoken Russian on the episode's audio track.");
-        assert_eq!(delay, 7 * 86400);
-        assert!(global.is_none());
         assert!(retry_policy("This video is not available").1.is_none());
         assert!(title_agrees("Learn 123", "Learn １２３"));
     }

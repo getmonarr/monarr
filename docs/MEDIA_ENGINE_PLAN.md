@@ -8,7 +8,7 @@
 | --- | --- |
 | [Video and audio](NATIVE_MEDIA.md) | Software conversion, stream selection and full-file verification for supported formats. [PQ and HLG tone mapping](NATIVE_MEDIA.md#hdr-to-sdr) covers tagged, limited-range inputs. |
 | [Playback](NATIVE_PLAYBACK.md) and [DVR](NATIVE_DVR.md) | Test the client, container and stream combination. A successful export alone cannot establish live playback support. |
-| [Subtitle alignment](NATIVE_SUBTITLE_SYNC.md) and [speech](NATIVE_SPEECH.md) | Rust handles timing and local transcription. Speech requires matching weights. Review the [separate speech measurements](SPEECH_BENCHMARK.md). |
+| [Subtitle alignment](NATIVE_SUBTITLE_SYNC.md) | Rust handles timing alignment against a reference subtitle track or decoded soundtrack energy. |
 | [File identity](NATIVE_MEDIA.md#before-removing-ffmpeg) | Audiobook validation and Guardian’s audio hash run without external helpers. |
 
 The design, inventory and deployment evidence below describe the 24 December baseline on `main` at `cde47599`. The [progress table](#progress) records later work. Full FFmpeg coverage remains open.

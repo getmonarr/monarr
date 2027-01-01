@@ -52,8 +52,6 @@ Omit `--1080p` for a 360p-only run. Use `--reference-first` to run FFmpeg before
 
 ## What the numbers mean
 
-For transcription speed and word errors, see the [separate speech benchmark](SPEECH_BENCHMARK.md).
-
 Each input is two seconds of generated movement at 24 frames per second. The regular case uses a 640 × 360 picture. The larger one uses 1920 × 1080. The video fixtures contain H.264 and 48 kHz stereo AAC. The audio fixtures use 5.1 AC-3 or E-AC-3 with a swept signal in the centre channel. A downmix that loses dialogue cannot pass by producing silent stereo.
 
 | Job | Work measured | Check outside the timer |

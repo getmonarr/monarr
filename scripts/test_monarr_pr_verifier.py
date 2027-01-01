@@ -495,22 +495,6 @@ class TestVerifierHardening(unittest.TestCase):
         )
         self.assertIn(["git", "diff", "--name-only", "base111..HEAD"], seen_cmds)
 
-    def test_assistant_curl_script_includes_bearer_auth_and_fails_closed(self):
-        script = verifier.build_assistant_curl_script(
-            ["/v1/sync-repo", "/v1/reconcile"],
-            assistant_token="tok-abc-123",
-        )
-        self.assertIn("ASSISTANT_AUTH_TOKEN=tok-abc-123", script)
-        self.assertIn('Authorization: Bearer $ASSISTANT_AUTH_TOKEN', script)
-        self.assertIn("http://127.0.0.1:8788/v1/sync-repo", script)
-        self.assertIn("http://127.0.0.1:8788/v1/reconcile", script)
-
-        with mock.patch.object(verifier, "run_cmd", return_value=(0, "ok", "")) as mock_run:
-            verifier.call_assistant_over_ssh("nas-host", ["/v1/reconcile"], assistant_token="tok-abc-123")
-        cmd_arg = mock_run.call_args[0][0]
-        self.assertNotIn("tok-abc-123", " ".join(cmd_arg))
-        self.assertIn("tok-abc-123", mock_run.call_args[1]["input_text"])
-
 
 if __name__ == "__main__":
     unittest.main()

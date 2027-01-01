@@ -8,7 +8,6 @@ fn make_test_cfg(dir: &std::path::Path) -> MonarrConfig {
     cfg.general.data_dir = dir.to_path_buf();
     cfg.general.db_path = Some(dir.join("monarr.db"));
     cfg.general.lock_runtime_mutations = false;
-    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     cfg
 }
 

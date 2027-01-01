@@ -8,9 +8,7 @@ Depends on [P07](07-tv-and-movies.md) and the [P01 safety rules](01-safety.md) Â
 
 Every operation identifies the exact bytes it can read, the outputs it owns and the proof required to publish them. An archive may be the only copy a client can seed. An extracted payload may be the only copy a library can play. Treat those lifetimes separately.
 
-Rust now extracts supported timed text and speech audio. [Queued CPU recipes](../NATIVE_MEDIA.md#queued-conversion) can select streams, copy packets, encode supported video and verify the full output in Rust. The safety checks and reverse publication receipt apply to either engine. See [subtitle and speech configuration](../NATIVE_MEDIA.md#subtitles-and-speech) for opt-in helpers and model formats.
-
-The [caption workflow check](../SPEECH_BENCHMARK.md#check-the-caption-workflow) queues a real local transcription, reads back the installed subtitle track and checks that the original video is unchanged. The CPU and Apple Silicon Metal workers share the same recognition and publication rules.
+Rust now extracts supported timed text and mono audio. [Queued CPU recipes](../NATIVE_MEDIA.md#queued-conversion) can select streams, copy packets, encode supported video and verify the full output in Rust. The safety checks and reverse publication receipt apply to either engine. See [subtitle configuration](../NATIVE_MEDIA.md#subtitles) for native synchronization modes.
 
 See [current runtime requirements](../RUST_CONSOLIDATION.md#software-needed-by-feature) before reproducing an older comparison with external tools.
 

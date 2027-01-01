@@ -135,40 +135,28 @@ fn page_guide(app: AppState, page: &Route) -> (&'static str, &'static str) {
 struct Services {
     builtin: bool,
     local: bool,
-    assistant: bool,
     tv: bool,
 }
 
 impl Services {
     fn read(status: &Value) -> Self {
-        let helper = status.get("assistant").unwrap_or(status);
-        let ready = helper
-            .get("active_ready")
-            .or_else(|| helper.get("ready"))
-            .and_then(Value::as_bool)
-            == Some(true);
         let builtin = b_field(status, &["builtin_diagnosis"]);
         Self {
             builtin,
             local: builtin || b_field(status, &["native_diagnosis_configured"]),
-            assistant: !builtin
-                && ready
-                && status.get("assistant_ok").and_then(Value::as_bool) != Some(false),
             tv: b_field(status, &["tv_alerts_ok"]),
         }
     }
 }
 
-fn help_payload(page: &Route, (heading, summary): (&str, &str), note: &str, repair: bool) -> Value {
-    let mut data =
-        json!({"page":page.to_path(),"label":page.title(),"what":summary,"element_id":heading});
-    if repair {
-        data["note"] = json!(note.trim());
-    } else {
-        // The assistant reads error_text for diagnosis and note for a repair.
-        data["error_text"] = json!(note.trim());
-    }
-    data
+fn help_payload(page: &Route, (heading, summary): (&str, &str), note: &str) -> Value {
+    json!({
+        "page": page.to_path(),
+        "label": page.title(),
+        "what": summary,
+        "element_id": heading,
+        "error_text": note.trim(),
+    })
 }
 
 fn response(value: Value) -> AnyView {
@@ -177,45 +165,34 @@ fn response(value: Value) -> AnyView {
     }
     let failed = value.get("ok").and_then(Value::as_bool) == Some(false)
         || !s_field(&value, &["error"]).is_empty();
-    let answer = if b_field(&value, &["auth_required"]) {
-        "The assistant needs to sign in. Check its connection on the server, then try again."
-    } else {
-        s_field(&value, &["answer", "summary", "error", "message"])
-    };
-    let mut parts = vec![sk::div_t(
-        if failed {
-            "banner danger sensitive-text"
-        } else {
-            "help-answer sensitive-text"
-        },
-        if answer.is_empty() {
-            "The assistant returned no explanation. Check the response details.".into()
-        } else {
-            answer.into()
-        },
-    )];
-    if !failed && b_field(&value, &["changed"]) {
-        parts.push(sk::div_t(
-            "field-hint sensitive-text",
-            crate::api::fmt_pre("Local branch to review · ", s_field(&value, &["branch"])),
-        ));
-        if b_field(&value, &["tv_alert_sent"]) {
-            parts.push(sk::div_s("field-hint", "A TV alert was sent."));
-        }
-    }
-    parts.push(sk::details_box(
-        "debug-raw",
-        "",
-        sk::text("Response details"),
-        vec![sk::el1(
-            "sensitive-text",
-            sk::pre_code(crate::json_lite::to_string_pretty(&value).unwrap_or_default()),
-        )],
-    ));
+    let answer = s_field(&value, &["answer", "summary", "error", "message"]);
+    let parts = vec![
+        sk::div_t(
+            if failed {
+                "banner danger sensitive-text"
+            } else {
+                "help-answer sensitive-text"
+            },
+            if answer.is_empty() {
+                "Local diagnosis returned no explanation. Check the response details.".into()
+            } else {
+                answer.into()
+            },
+        ),
+        sk::details_box(
+            "debug-raw",
+            "",
+            sk::text("Response details"),
+            vec![sk::el1(
+                "sensitive-text",
+                sk::pre_code(crate::json_lite::to_string_pretty(&value).unwrap_or_default()),
+            )],
+        ),
+    ];
     sk::el_role(
         "stack g-6",
         if failed { "alert" } else { "status" },
-        "Assistant response".into(),
+        "Diagnosis response".into(),
         false,
         parts,
     )
@@ -223,12 +200,12 @@ fn response(value: Value) -> AnyView {
 
 fn connected(app: AppState, route: Route, services: Services) -> AnyView {
     let mut sections = vec![];
-    if services.local || services.assistant {
+    if services.local {
         let question = sk::sig_str("");
         let pending = sk::sig_bool(false);
         let reply = sk::sig_null();
         let page = StoredValue::new(route.clone());
-        let run = move |repair: bool| {
+        let run = move || {
             if pending.get_untracked() || app.incognito.get_untracked() {
                 return;
             }
@@ -238,17 +215,12 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
             }
             pending.set(true);
             reply.set(Value::Null);
-            let endpoint = if repair {
-                "/api/v1/assistant/repair"
-            } else {
-                "/api/v1/assistant/diagnose"
-            };
             let page = page.get_value();
             let intro = untrack(|| page_guide(app, &page));
             spawn_req_res(
                 "POST",
-                endpoint.to_string(),
-                Some(help_payload(&page, intro, &note, repair)),
+                "/api/v1/assistant/diagnose".to_string(),
+                Some(help_payload(&page, intro, &note)),
                 Box::new(move |res| {
                     let _ = pending.try_set(false);
                     let _ = reply
@@ -258,15 +230,13 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
         };
         let disabled =
             move || pending.get() || question.with(|s| s.trim().is_empty()) || app.incognito.get();
-        let mut form = vec![
+        let form = vec![
             sk::div_s(
                 "field-hint",
                 if services.builtin {
                     "Monarr checks your question against built-in troubleshooting rules on this server. It cannot change settings or repair files. Leave passwords and keys out."
-                } else if services.local {
-                    "Local diagnosis receives this page, your question and up to 15 recent events. Leave passwords and keys out."
                 } else {
-                    "Your assistant receives this page, your question and up to 15 recent events. Leave passwords and keys out."
+                    "Local diagnosis receives this page, your question and up to 15 recent events. Leave passwords and keys out."
                 },
             ),
             sk::labelled_control(
@@ -279,23 +249,15 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
                     "btn primary",
                     if services.builtin {
                         "Check symptoms"
-                    } else if services.local {
-                        "Ask locally"
                     } else {
-                        "Ask assistant"
+                        "Ask locally"
                     },
                     Box::new(disabled),
                     "",
-                    Box::new(move || run(false)),
+                    Box::new(run),
                 ),
             ),
         ];
-        if services.assistant {
-            form.push(sk::details_box("subbox stack","ptr fw-600",sk::text("Request a code change"),vec![
-                sk::div_s("field-hint","This sends your question and recent events to the repair assistant. It can commit changes to a separate local branch and send a TV alert for review. Monarr won’t deploy changes."),
-                sk::btn_dis_fn("btn","Request a local fix",Box::new(disabled),"",Box::new(move ||run(true)))
-            ]));
-        }
         sections.push(sk::fieldset_dis(
             "help-fields stack",
             Box::new(move || pending.get() || app.incognito.get()),
@@ -303,13 +265,16 @@ fn connected(app: AppState, route: Route, services: Services) -> AnyView {
         ));
         sections.push(sk::dyn_v(move || {
             if pending.get() {
-                sk::div_s("field-hint", "Waiting for the assistant…")
+                sk::div_s("field-hint", "Running local diagnosis…")
             } else {
                 response(reply.get())
             }
         }));
     } else {
-        sections.push(sk::div_s("field-hint","No assistant is available. Check the assistant service or local diagnosis settings on the server."));
+        sections.push(sk::div_s(
+            "field-hint",
+            "Local diagnosis is off. Check the local diagnosis settings on the server.",
+        ));
     }
     if services.tv {
         let message = sk::sig_str("");
@@ -428,7 +393,7 @@ fn optional_tools(app: AppState, route: Route) -> AnyView {
             ),
             connected(app, route.clone(), services),
         ];
-        if !services.tv && !services.local && !services.assistant {
+        if !services.tv && !services.local {
             body.push(sk::el1(
                 "flex",
                 sk::btn("btn sm", "Check connections again", refresh),
@@ -442,7 +407,7 @@ fn optional_tools(app: AppState, route: Route) -> AnyView {
             if open && !tried.get_untracked(){refresh();}
 
         }>
-            <summary>"Assistant and TV alerts"</summary>
+            <summary>"Local diagnosis and TV alerts"</summary>
             {tools}
         </details>
     }
@@ -502,36 +467,21 @@ pub(super) fn dialog(app: AppState) -> AnyView {
 mod tests {
     use super::*;
     #[test]
-    fn diagnosis_uses_the_service_question_field_and_repair_uses_a_note() {
+    fn diagnosis_uses_the_service_question_field() {
         let intro = guide(&Route::Overview);
-        let request = help_payload(&Route::Overview, intro, "  Why is history empty?  ", false);
+        let request = help_payload(&Route::Overview, intro, "  Why is history empty?  ");
         assert_eq!(s_field(&request, &["error_text"]), "Why is history empty?");
         assert_eq!(s_field(&request, &["page"]), "/overview");
-        let repair = help_payload(&Route::Overview, intro, "explain", true);
-        assert_eq!(s_field(&repair, &["note"]), "explain");
     }
     #[test]
     fn assistant_readiness_and_tv_connectivity_are_independent() {
-        let local =
-            Services::read(&json!({"builtin_diagnosis":true, "assistant":{"active_ready":true}}));
-        assert!(local.builtin && local.local && !local.assistant);
-        let state =
-            json!({"assistant_ok":true,"assistant":{"active_ready":true},"tv_alerts_ok":false});
+        let local = Services::read(&json!({"builtin_diagnosis":true}));
+        assert!(local.builtin && local.local && !local.tv);
+        let state = json!({"native_diagnosis_configured":true,"tv_alerts_ok":true});
         assert_eq!(
             Services::read(&state),
             Services {
                 builtin: false,
-                assistant: true,
-                local: false,
-                tv: false
-            }
-        );
-        let state = json!({"assistant_ok":true,"assistant":{"active_ready":false},"native_diagnosis_configured":true,"tv_alerts_ok":true});
-        assert_eq!(
-            Services::read(&state),
-            Services {
-                builtin: false,
-                assistant: false,
                 local: true,
                 tv: true
             }

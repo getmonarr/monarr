@@ -269,7 +269,6 @@ fn validate_assistant_backend_patch(current: &WebConfig, candidate: &WebConfig) 
     }
     if current.assistant_builtin_diagnosis != candidate.assistant_builtin_diagnosis
         || current.assistant_native_incidents != candidate.assistant_native_incidents
-        || current.assistant_url != candidate.assistant_url
         || ollama(current) != ollama(candidate)
     {
         return Err(MonarrError::Policy(
@@ -2189,42 +2188,14 @@ impl MonarrRuntime {
                 .as_ref()
                 .is_some_and(|s| !s.expose_secret().is_empty());
 
-        let (assistant_url, assistant_health) = if cfg.web.assistant_builtin_diagnosis {
-            // Setup is polled automatically. Do not send a health request or
-            // expose a dormant sidecar URL when the rules run in this process.
-            (
-                None,
-                json!({"ok":cfg!(feature="web"),"backend":"builtin","read_only":true}),
-            )
+        let assistant_enabled =
+            cfg.web.assistant_builtin_diagnosis || cfg.web.assistant_ollama.is_some();
+        let assistant_health = if cfg.web.assistant_builtin_diagnosis {
+            json!({"ok": cfg!(feature = "web"), "backend": "builtin", "read_only": true})
+        } else if let Some(ref ollama) = cfg.web.assistant_ollama {
+            json!({"ok": true, "backend": "ollama", "model": ollama.model, "read_only": true})
         } else {
-            let assistant_url = cfg
-                .web
-                .assistant_url
-                .clone()
-                .unwrap_or_else(|| "http://127.0.0.1:8788".into());
-            let assistant_health_url = format!("{}/health", assistant_url.trim_end_matches('/'));
-            let assistant_health = match monarr_kernel::validate_http_url_with_policy(
-                &assistant_health_url,
-                monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-            ) {
-                Ok(validated_url) => match crate::auto_triage::apply_assistant_auth(
-                    self.http_pool
-                        .no_redirect_lan_safe()
-                        .get(validated_url)
-                        .timeout(std::time::Duration::from_secs(3)),
-                )
-                .send()
-                .await
-                {
-                    Ok(resp) => resp
-                        .json::<Value>()
-                        .await
-                        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                },
-                Err(e) => json!({ "ok": false, "error": e.to_string() }),
-            };
-            (Some(assistant_url), assistant_health)
+            json!({"ok": false, "backend": "none", "read_only": true})
         };
         let assistant_ready = assistant_health.get("ok").and_then(Value::as_bool) == Some(true);
 
@@ -2514,8 +2485,8 @@ impl MonarrRuntime {
                 "telemetry": bridge_tel,
             },
             "assistant": {
+                "enabled": assistant_enabled,
                 "ready": assistant_ready,
-                "url": assistant_url,
                 "health": assistant_health,
             },
             "safety": {
@@ -2651,57 +2622,6 @@ impl MonarrRuntime {
             "test": test,
             "details": report.details,
         }))
-    }
-
-    pub(super) async fn cp_onboarding_test_summary(&self) -> Result<Value> {
-        let cfg = self.config.read().await.clone();
-        if cfg.web.assistant_builtin_diagnosis {
-            return Ok(json!({
-                "ok": false,
-                "auth_required": false,
-                "error": "Built-in diagnosis does not send IRC messages to an assistant for summarization."
-            }));
-        }
-        let assistant_url = cfg
-            .web
-            .assistant_url
-            .unwrap_or_else(|| "http://127.0.0.1:8788".to_string());
-        let own_nick = cfg
-            .racer
-            .irc_networks
-            .first()
-            .map(|n| n.nick.clone())
-            .unwrap_or_else(|| "testusr".to_string());
-        let demo = json!({
-            "network": "btn",
-            "channel": "#BTN",
-            "nick": own_nick,
-            "sender": "alice",
-            "is_direct_message": false,
-            "trigger_message": format!("{own_nick}: hey, did Abbott Elementary S06E07 land on BTN yet?"),
-            "context_lines": [
-                "[21:01Z] <charlie> waiting on tonight's ABC WEB-DL drops",
-                "[21:02Z] <alice> yeah NTb usually posts around 35 mins after air",
-                "[21:03Z] <charlie> nice, let me know when you see it",
-            ],
-        });
-        match crate::email::summarize_irc_context_via_assistant(&assistant_url, &demo).await {
-            Ok(summary) => Ok(json!({
-                "ok": true,
-                "auth_required": false,
-                "summary": summary,
-            })),
-            Err(MonarrError::Policy(msg)) => Ok(json!({
-                "ok": false,
-                "auth_required": true,
-                "error": msg,
-            })),
-            Err(e) => Ok(json!({
-                "ok": false,
-                "auth_required": false,
-                "error": e.to_string(),
-            })),
-        }
     }
 }
 
@@ -5422,7 +5342,6 @@ fn assistant_backend_changes_require_restart() -> Result<()> {
         json!({"assistant_native_incidents":false}),
         json!({"assistant_ollama":{"address":"127.0.0.1:11435"}}),
         json!({"assistant_ollama":{"model":"other"}}),
-        json!({"assistant_url":"http://127.0.0.1:9876"}),
     ] {
         let mut candidate = current.clone();
         candidate.apply_json_patch(&json!({"web":patch}))?;
@@ -5661,7 +5580,6 @@ mod globe_and_restricted_tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.general.lock_runtime_mutations = false;
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -5787,7 +5705,6 @@ mod globe_and_restricted_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.set_enabled(ModuleId::BtExternal, true);
 
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -6018,7 +5935,6 @@ mod media_feeds_patch_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.arr.feeds.root_path = initial_root.clone();
         cfg.arr.feeds.allowed_output_roots = vec![initial_root.clone(), removed_root.clone()];
 
@@ -6127,7 +6043,6 @@ mod media_feeds_patch_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg.modules.media_feeds = true;
         cfg.arr.feeds.root_path = initial_root.clone();
@@ -6186,7 +6101,6 @@ mod media_feeds_patch_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.modules.web = false;
         cfg.modules.media_feeds = false;
 
@@ -6241,7 +6155,6 @@ mod config_patch_tests {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
-        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.arr.feeds.root_path = tmp.0.join("feeds");
         cfg
     }

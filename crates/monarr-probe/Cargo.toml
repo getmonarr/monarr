@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
-# Developer-only reference checks and the media and speech benchmark examples.
+# Developer-only reference checks and the media benchmark example.
 reference-tools = []
 # Match the legacy MOV mux duration in deployments pinned to FFprobe 4.4.
 ffprobe4-mp4-timing = []
@@ -47,8 +47,4 @@ tempfile.workspace = true
 
 [[example]]
 name = "media_benchmark"
-required-features = ["reference-tools"]
-
-[[example]]
-name = "speech_benchmark"
 required-features = ["reference-tools"]
