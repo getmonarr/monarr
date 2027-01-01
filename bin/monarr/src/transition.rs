@@ -2305,6 +2305,7 @@ impl MonarrRuntime {
         for id in disable_ids {
             let _ = ctx.registry.set_enabled(id, false).await;
         }
+        let _ = &held_cfg;
         #[cfg(feature = "media-library")]
         {
             ctx.media.update_media_config(held_cfg.media.clone());
