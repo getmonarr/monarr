@@ -9,9 +9,9 @@ description = "Local macOS /Users/<user> filesystem path"
 regex = '''/Users/[a-zA-Z0-9._-]+'''
 
 [[rules.allowlists]]
-description = "Allow synthetic CI and test fixture usernames"
+description = "Allow synthetic CI/test fixture usernames and Jellyfin /Users/* REST API routes"
 regexTarget = "match"
-regexes = ['''^/Users/(?:alice|runner)$''']
+regexes = ['''^/Users/(?:alice|bob|runner|AuthenticateByName|Me|Public)$''']
 
 [[rules]]
 id = "local-macos-volume-path"

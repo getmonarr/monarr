@@ -88,7 +88,7 @@ jobs:
           env_example_re = re.compile(r"(^|/)\.env\.example$")
 
           leak_res = [
-              ("local-macos-user-path", re.compile(r"/Users/(?!(?:alice|runner)(?:[^a-zA-Z0-9._-]|$))[a-zA-Z0-9._-]+")),
+              ("local-macos-user-path", re.compile(r"/Users/(?!(?:alice|bob|runner|AuthenticateByName|Me|Public)(?:[^a-zA-Z0-9._-]|$))[a-zA-Z0-9._-]+")),
               ("local-macos-volume-path", re.compile(r"/Volumes/")),
               ("nas-qnap-zfs-path", re.compile(r"/share/ZFS[0-9]+_DATA")),
               ("nas-qpkg-path", re.compile(r"[.]qpkg/")),

@@ -35,7 +35,7 @@ pub(super) fn summary(
         "/api/v1/swarm/vouchers/reconcile" => ("Check pending voucher","Ask the billing service for the result of the previous redemption and update the local record.".into()),
         "/api/v1/swarm/requests" => {
             let cost=get_val(preview,"cost_preview");
-            if get_val(&cost,"pledge_mbp").as_f64().is_none(){return None;}
+            get_val(&cost,"pledge_mbp").as_f64()?;
             ("Post request",format!("Request “{}” ({}). Hold {} of your points. Projected fee {} · payout {}.",
                 get_str(payload,"title"),get_str(payload,"media_kind"),points(&cost,"pledge_mbp"),
                 points(&cost,"projected_burn_mbp"),points(&cost,"projected_net_payout_mbp")))

@@ -81,18 +81,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+#[derive(Default)]
 struct BoundedExactRegexCache {
     map: HashMap<String, Option<Regex>>,
     order: VecDeque<String>,
-}
-
-impl Default for BoundedExactRegexCache {
-    fn default() -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
 }
 
 impl BoundedExactRegexCache {

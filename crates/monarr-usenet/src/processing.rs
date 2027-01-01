@@ -663,10 +663,8 @@ async fn recovery_sets(
                 return Err(policy("mixed PAR2 sets in a volume"));
             }
             let set = sets.entry(id).or_default();
-            if pos == 0 {
-                if set.seed.is_empty() || file.len() < set.seed.len() {
-                    set.seed.clone_from(file);
-                }
+            if pos == 0 && (set.seed.is_empty() || file.len() < set.seed.len()) {
+                set.seed.clone_from(file);
             }
             match &header[48..] {
                 b"PAR 2.0\0FileDesc" => {

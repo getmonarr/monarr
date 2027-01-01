@@ -22,7 +22,7 @@ pub(crate) fn render_section(
     )?;
     let requests = requests
         .map(|data| get_arr(data, "requests"))
-        .unwrap_or_else(js_sys::Array::new);
+        .unwrap_or_default();
     let open: std::collections::BTreeMap<_, _> = requests
         .iter()
         .filter(|r| matches!(get_str(r, "status").as_str(), "open" | "reopened"))

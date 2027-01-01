@@ -86,7 +86,7 @@ fn render(
     )?;
     let list = reqs_data
         .map(|v| get_arr(v, "requests"))
-        .unwrap_or_else(js_sys::Array::new);
+        .unwrap_or_default();
     let entries = el(&doc, "div", "stack")?;
     if reqs_data.is_none() {
         add(
@@ -272,9 +272,7 @@ fn render(
         &f_card,
         &el_text(&doc, "h3", "card-title", "Reported releases")?,
     )?;
-    let flags = flgs_data
-        .map(|v| get_arr(v, "flags"))
-        .unwrap_or_else(js_sys::Array::new);
+    let flags = flgs_data.map(|v| get_arr(v, "flags")).unwrap_or_default();
     if flgs_data.is_none() {
         add(
             &f_card,

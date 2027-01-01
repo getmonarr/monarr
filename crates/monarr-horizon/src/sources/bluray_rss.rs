@@ -232,9 +232,9 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
                         &desc,
                         &pub_date,
                         item_poster.take(),
-                        &year_re,
-                        &paren_year_re,
-                        &img_re,
+                        year_re,
+                        paren_year_re,
+                        img_re,
                     ) {
                         out.push(sighting);
                     }
