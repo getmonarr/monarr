@@ -20,6 +20,13 @@ impl InodeWatch {
         Watch::start(file).map(Self)
     }
 
+    /// Watch an open file descriptor exclusively for byte-content modifications
+    /// (writes, truncations, revocations) without invalidating on same-directory
+    /// atomic `rename` during staged installation.
+    pub fn start_content(file: &File) -> Option<Self> {
+        Watch::start_content(file).map(Self)
+    }
+
     pub fn clean(&self) -> bool {
         self.0.clean()
     }
@@ -260,10 +267,30 @@ mod watched {
     #[cfg(target_os = "linux")]
     impl Watch {
         pub(in super::super) fn start(file: &File) -> Option<Self> {
-            Self::start_in(LinuxInotifyMux::global()?, file)
+            Self::start_with_flags(
+                LinuxInotifyMux::global()?,
+                file,
+                WatchFlags::MODIFY
+                    | WatchFlags::CLOSE_WRITE
+                    | WatchFlags::ATTRIB
+                    | WatchFlags::DELETE_SELF
+                    | WatchFlags::MOVE_SELF,
+            )
         }
 
-        fn start_in(mux: &Arc<Mutex<LinuxInotifyMux>>, file: &File) -> Option<Self> {
+        pub(in super::super) fn start_content(file: &File) -> Option<Self> {
+            Self::start_with_flags(
+                LinuxInotifyMux::global()?,
+                file,
+                WatchFlags::MODIFY | WatchFlags::CLOSE_WRITE,
+            )
+        }
+
+        fn start_with_flags(
+            mux: &Arc<Mutex<LinuxInotifyMux>>,
+            file: &File,
+            flags: WatchFlags,
+        ) -> Option<Self> {
             // Only local filesystems. Remote writers need not generate any
             // notifications on the machine doing the verification.
             let magic = rustix::fs::fstatfs(file).ok()?.f_type as u32;
@@ -280,11 +307,7 @@ mod watched {
             let wd = add_watch(
                 &state.fd,
                 format!("/proc/self/fd/{}", file.as_raw_fd()),
-                WatchFlags::MODIFY
-                    | WatchFlags::CLOSE_WRITE
-                    | WatchFlags::ATTRIB
-                    | WatchFlags::DELETE_SELF
-                    | WatchFlags::MOVE_SELF,
+                flags,
             )
             .ok()?;
             let (id, dirty_gen, overflow_gen) = state.book.register(wd);
@@ -336,6 +359,26 @@ mod watched {
     #[cfg(target_os = "macos")]
     impl Watch {
         pub(in super::super) fn start(file: &File) -> Option<Self> {
+            Self::start_with_filter(
+                file,
+                FilterFlag::NOTE_WRITE
+                    | FilterFlag::NOTE_EXTEND
+                    | FilterFlag::NOTE_ATTRIB
+                    | FilterFlag::NOTE_LINK
+                    | FilterFlag::NOTE_RENAME
+                    | FilterFlag::NOTE_DELETE
+                    | FilterFlag::NOTE_REVOKE,
+            )
+        }
+
+        pub(in super::super) fn start_content(file: &File) -> Option<Self> {
+            Self::start_with_filter(
+                file,
+                FilterFlag::NOTE_WRITE | FilterFlag::NOTE_EXTEND | FilterFlag::NOTE_REVOKE,
+            )
+        }
+
+        fn start_with_filter(file: &File, fflags: FilterFlag) -> Option<Self> {
             let fs = nix::sys::statfs::fstatfs(file).ok()?;
             if !fs.flags().contains(nix::mount::MntFlags::MNT_LOCAL)
                 || fs.filesystem_type_name() != "apfs"
@@ -349,13 +392,7 @@ mod watched {
                 file.as_raw_fd() as usize,
                 EventFilter::EVFILT_VNODE,
                 EventFlag::EV_ADD | EventFlag::EV_CLEAR,
-                FilterFlag::NOTE_WRITE
-                    | FilterFlag::NOTE_EXTEND
-                    | FilterFlag::NOTE_ATTRIB
-                    | FilterFlag::NOTE_LINK
-                    | FilterFlag::NOTE_RENAME
-                    | FilterFlag::NOTE_DELETE
-                    | FilterFlag::NOTE_REVOKE,
+                fflags,
                 0,
                 0,
             );
@@ -568,6 +605,9 @@ pub(super) struct Watch;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Watch {
     pub(super) fn start(_: &File) -> Option<Self> {
+        None
+    }
+    pub(super) fn start_content(_: &File) -> Option<Self> {
         None
     }
     pub(super) fn clean(&self) -> bool {

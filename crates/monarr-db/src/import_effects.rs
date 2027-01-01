@@ -237,7 +237,7 @@ impl Database {
     }
 
     pub async fn due_import_effects(&self) -> Result<Vec<String>> {
-        self.with_conn(|conn| {
+        self.with_conn_background(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT media_file_id FROM import_effects WHERE state='pending'
@@ -1383,7 +1383,7 @@ impl Database {
     /// Discovers held/uncertain import effects that still require per-recipient
     /// reconciliation, keeping accepted notifications discoverable past broadcast lag.
     pub async fn reconcilable_import_effects(&self) -> Result<Vec<(String, String, Vec<String>)>> {
-        self.with_conn(|conn| {
+        self.with_conn_background(|conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT media_file_id, COALESCE(reason, '')

@@ -1397,6 +1397,11 @@ pub struct StorageConfig {
     pub delete_policy: DeletePolicy,
     /// Not used: accepted so older files load. `import_mode` decides whether imports hardlink.
     pub preserve_hardlinks_default: bool,
+    /// Explicit opt-in permitting verified library copies when a torrent import crosses
+    /// mount boundaries (`EXDEV`, e.g. `/downloads` vs `/media`) while keeping the seed intact.
+    /// Defaults to `false` (strict zero-copy hardlink enforcement).
+    #[serde(default)]
+    pub allow_cross_mount_torrent_copy: bool,
 }
 
 impl Default for StorageConfig {
@@ -1408,6 +1413,7 @@ impl Default for StorageConfig {
             import_mode: ImportMode::HardlinkOrCopy,
             delete_policy: DeletePolicy::SafeHardlink,
             preserve_hardlinks_default: true,
+            allow_cross_mount_torrent_copy: false,
         }
     }
 }
@@ -2029,6 +2035,11 @@ pub struct MediaConfig {
     /// Number of TV shows refreshed per incremental metadata cycle (clamped `5..=100`).
     #[serde(default = "default_tv_metadata_batch_size")]
     pub tv_metadata_batch_size: usize,
+    /// Explicit opt-in permitting verified library copies when a torrent import crosses
+    /// mount boundaries (`EXDEV`, e.g. `/downloads` vs `/media`) while keeping the seed intact.
+    /// Defaults to `false` (strict zero-copy hardlink enforcement).
+    #[serde(default)]
+    pub allow_cross_mount_torrent_copy: bool,
 }
 
 fn default_ffprobe_bin() -> String {
@@ -2247,6 +2258,7 @@ impl Default for MediaConfig {
             ffprobe_bin: default_ffprobe_bin(),
             mediainfo_probe_concurrency: default_mediainfo_probe_concurrency(),
             tv_metadata_batch_size: default_tv_metadata_batch_size(),
+            allow_cross_mount_torrent_copy: false,
         }
     }
 }
@@ -3958,6 +3970,7 @@ pub struct GlobeConfig {
     pub home_label: String,
     pub tick_ms: u64,
     pub max_peers_per_frame: usize,
+    #[serde(default)]
     pub history_enabled: bool,
     pub history_flush_secs: u64,
     pub history_hourly_retention_days: u32,
@@ -3975,7 +3988,7 @@ impl Default for GlobeConfig {
             home_label: "Local Node".to_string(),
             tick_ms: 500,
             max_peers_per_frame: 400,
-            history_enabled: true,
+            history_enabled: false,
             history_flush_secs: 60,
             history_hourly_retention_days: 30,
         }
@@ -6701,5 +6714,35 @@ movie_root = "/mnt/fast/movies"
                 "monarr.example.toml must include commented block {documented_block}"
             );
         }
+    }
+
+    #[test]
+    fn globe_history_and_cross_mount_torrent_copy_default_to_false_and_parse_opt_in() {
+        let defaults = MonarrConfig::default();
+        assert!(!defaults.globe.history_enabled);
+        assert!(!defaults.storage.allow_cross_mount_torrent_copy);
+        assert!(!defaults.media.allow_cross_mount_torrent_copy);
+
+        let empty_parsed: MonarrConfig = toml::from_str("").expect("empty TOML parses");
+        assert!(!empty_parsed.globe.history_enabled);
+        assert!(!empty_parsed.storage.allow_cross_mount_torrent_copy);
+        assert!(!empty_parsed.media.allow_cross_mount_torrent_copy);
+
+        let opted_in: MonarrConfig = toml::from_str(
+            r#"
+            [globe]
+            history_enabled = true
+
+            [storage]
+            allow_cross_mount_torrent_copy = true
+
+            [media]
+            allow_cross_mount_torrent_copy = true
+            "#,
+        )
+        .expect("opt-in TOML parses");
+        assert!(opted_in.globe.history_enabled);
+        assert!(opted_in.storage.allow_cross_mount_torrent_copy);
+        assert!(opted_in.media.allow_cross_mount_torrent_copy);
     }
 }

@@ -105,6 +105,50 @@ fn is_bzip_tar(lower_name: &str) -> bool {
         || lower_name.ends_with(".tb2")
 }
 
+fn is_zstd_tar(lower_name: &str) -> bool {
+    lower_name.ends_with(".tar.zst")
+        || lower_name.ends_with(".tar.zstd")
+        || lower_name.ends_with(".tzst")
+}
+
+fn is_scene_sample_path(path: &Path) -> bool {
+    let mut components = path.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        if let Component::Normal(part) = comp {
+            if part.to_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("sample") || s.eq_ignore_ascii_case("samples")
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Standard companion files found alongside scene `.rar`/`.r00` releases
+/// (`.sfv`, `.par2`, `.nfo`, `.diz`, `.txt`, artwork, subtitles, and `Sample/*`).
+fn is_scene_rar_companion(path: &Path, file_name: &str) -> bool {
+    if is_native_monarr_archive(file_name)
+        || unsupported_archive_or_disc_image_reason(file_name).is_some()
+    {
+        return false;
+    }
+    if is_scene_sample_path(path) {
+        return true;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "sfv" | "par2" | "nfo" | "diz" | "txt" | "jpg" | "jpeg" | "png" | "srt" | "sub" | "idx"
+    )
+}
+
 fn old_rar_part_index(ext: &str) -> Option<u32> {
     let bytes = ext.as_bytes();
     if bytes.len() != 3 || !bytes[1..].iter().all(u8::is_ascii_digit) {
@@ -125,6 +169,7 @@ fn is_native_monarr_archive(name: &str) -> bool {
         .iter()
         .any(|s| lower.ends_with(s))
         || is_bzip_tar(&lower)
+        || is_zstd_tar(&lower)
     {
         return true;
     }
@@ -157,10 +202,9 @@ fn unsupported_archive_or_disc_image_reason(name: &str) -> Option<&'static str> 
         return Some("disc image or cue-sheet format unsupported; holding for review");
     }
     if [
-        ".tar.zst",
-        ".tzst",
         ".tar.lzma",
         ".zst",
+        ".zstd",
         ".lzma",
         ".bz2",
         ".gz",
@@ -179,7 +223,7 @@ fn unsupported_archive_or_disc_image_reason(name: &str) -> Option<&'static str> 
     None
 }
 
-fn is_archive_or_parity_like(name: &str) -> bool {
+fn is_archive_volume_like(name: &str) -> bool {
     if is_native_monarr_archive(name) || unsupported_archive_or_disc_image_reason(name).is_some() {
         return true;
     }
@@ -187,7 +231,7 @@ fn is_archive_or_parity_like(name: &str) -> bool {
     let Some((_, ext)) = lower.rsplit_once('.') else {
         return false;
     };
-    matches!(ext, "par2" | "bz2" | "gz" | "xz" | "zst" | "sfv")
+    matches!(ext, "bz2" | "gz" | "xz" | "zst" | "zstd")
         || (ext.starts_with('z') && ext.len() >= 2 && ext[1..].bytes().all(|b| b.is_ascii_digit()))
         || (ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()))
         || old_rar_part_index(ext).is_some()
@@ -199,7 +243,18 @@ fn parse_archive_file(path: &Path) -> Option<ParsedArchiveFile> {
     let lower = file_name.to_ascii_lowercase();
 
     for suffix in [
-        ".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tbz2", ".tbz", ".tb2", ".tar", ".7z",
+        ".tar.zstd",
+        ".tar.zst",
+        ".tzst",
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.bz2",
+        ".tgz",
+        ".tbz2",
+        ".tbz",
+        ".tb2",
+        ".tar",
+        ".7z",
     ] {
         if let Some(base) = lower.strip_suffix(suffix) {
             if base.is_empty() {
@@ -313,8 +368,10 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
     let mut selected_archives = Vec::new();
     let mut selected_has_media = false;
     let mut selected_has_unrelated = false;
+    let mut selected_has_rar_companions = false;
     let mut unsupported_reason: Option<&'static str> = None;
-    let mut skipped_has_archive_or_parity = false;
+    let mut skipped_has_archive_volume = false;
+    let mut skipped_has_parity_or_sfv = false;
 
     for file in files {
         if !slots.insert(file.index) || !paths.insert(&file.path) {
@@ -343,8 +400,12 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
         };
 
         if file.priority == TransferFilePriority::DoNotDownload {
-            if is_archive_or_parity_like(file_name) {
-                skipped_has_archive_or_parity = true;
+            if is_archive_volume_like(file_name) {
+                skipped_has_archive_volume = true;
+            } else if file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("par2") || ext.eq_ignore_ascii_case("sfv")
+            }) {
+                skipped_has_parity_or_sfv = true;
             }
             continue;
         }
@@ -374,6 +435,8 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
             if unsupported_reason.is_none() {
                 unsupported_reason = Some(reason);
             }
+        } else if is_scene_rar_companion(&file.path, file_name) {
+            selected_has_rar_companions = true;
         } else if is_media_path(&file.path) {
             selected_has_media = true;
         } else {
@@ -382,7 +445,7 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
     }
 
     if selected_archives.is_empty() {
-        if skipped_has_archive_or_parity && !selected_has_media {
+        if skipped_has_archive_volume && !selected_has_media {
             return ArchiveManifestSelection::Refuse {
                 reason: "all archive volumes marked DoNotDownload",
             };
@@ -395,7 +458,7 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
         return ArchiveManifestSelection::NotArchive;
     }
 
-    if skipped_has_archive_or_parity {
+    if skipped_has_archive_volume {
         return ArchiveManifestSelection::Refuse {
             reason: "torrent has excluded archive or parity parts; holding extraction",
         };
@@ -497,6 +560,19 @@ pub fn inspect_archive_manifest<'a>(files: &'a [TransferFile]) -> ArchiveManifes
     }
 
     let ((_, family, _), mut group) = groups.into_iter().next().expect("checked len == 1");
+    let is_rar_family = matches!(family, ArchiveFamily::PartRar | ArchiveFamily::OldRar);
+    if !is_rar_family {
+        if selected_has_rar_companions {
+            return ArchiveManifestSelection::Refuse {
+                reason: "torrent selection mixes non-archive or unsupported files",
+            };
+        }
+        if skipped_has_parity_or_sfv {
+            return ArchiveManifestSelection::Refuse {
+                reason: "torrent has excluded archive or parity parts; holding extraction",
+            };
+        }
+    }
     match family {
         ArchiveFamily::PartRar | ArchiveFamily::ZipFlat | ArchiveFamily::SevenZipFlat => {
             group.parts.sort_unstable();
@@ -1081,9 +1157,16 @@ mod tests {
             ArchiveSelection::Refuse { .. }
         ));
 
-        // Unrelated selected file alongside archive: .rar + .nfo selected.
+        // Unrelated non-companion file alongside archive: .rar + .exe selected is still refused,
+        // and non-RAR .zip + .nfo selected is still refused.
+        let exe_file = make_file(1, save.join("Pack.exe"), b"exe");
         assert!(matches!(
-            select_exclusive_archive_set(&make_transfer(save.clone(), vec![p1.clone(), raw_nfo])),
+            select_exclusive_archive_set(&make_transfer(save.clone(), vec![p1.clone(), exe_file])),
+            ArchiveSelection::Refuse { .. }
+        ));
+        let zip_only = make_file(0, save.join("ZipWithNfo.zip"), b"zm");
+        assert!(matches!(
+            select_exclusive_archive_set(&make_transfer(save.clone(), vec![zip_only, raw_nfo])),
             ArchiveSelection::Refuse { .. }
         ));
 
@@ -1095,19 +1178,22 @@ mod tests {
             ArchiveSelection::Refuse { .. }
         ));
 
-        // DoNotDownload on .z01 or .par2 alongside selected archive.
+        // DoNotDownload on .z01 or .par2 alongside selected non-RAR archive.
         let zip_main = make_file(0, save.join("ZipSet.zip"), b"zm");
         let mut z01_skip = make_file(1, save.join("ZipSet.z01"), b"z1");
         z01_skip.priority = TransferFilePriority::DoNotDownload;
         assert!(matches!(
-            select_exclusive_archive_set(&make_transfer(save.clone(), vec![zip_main, z01_skip])),
+            select_exclusive_archive_set(&make_transfer(
+                save.clone(),
+                vec![zip_main.clone(), z01_skip]
+            )),
             ArchiveSelection::Refuse { .. }
         ));
 
-        let mut par2_skip = make_file(1, save.join("Pack.par2"), b"par");
+        let mut par2_skip = make_file(1, save.join("ZipSet.par2"), b"par");
         par2_skip.priority = TransferFilePriority::DoNotDownload;
         assert!(matches!(
-            select_exclusive_archive_set(&make_transfer(save.clone(), vec![p1.clone(), par2_skip])),
+            select_exclusive_archive_set(&make_transfer(save.clone(), vec![zip_main, par2_skip])),
             ArchiveSelection::Refuse { .. }
         ));
 
@@ -1268,7 +1354,7 @@ mod tests {
         for (name, expected_fragment) in [
             ("Movie.2024.iso", "disc image"),
             ("Album.cue", "cue-sheet"),
-            ("Pack.tar.zst", "missing native monarr-archive capability"),
+            ("Stream.zst", "missing native monarr-archive capability"),
             ("Archive.cab", "missing native monarr-archive capability"),
             ("Stream.bz2", "missing native monarr-archive capability"),
         ] {
@@ -1284,12 +1370,83 @@ mod tests {
             }
         }
 
-        // Native .tb2 bzip-tar variant is qualified cleanly.
-        let tb2 = make_file(0, save.join("Pack.tb2"), b"tb2");
-        assert!(matches!(
-            inspect_archive_manifest(&[tb2]),
-            ArchiveManifestSelection::Ready(_)
-        ));
+        // Native .tb2 bzip-tar and .tar.zst / .tzst zstd-tar variants are qualified cleanly.
+        for name in ["Pack.tb2", "Pack.tar.zst", "Pack.tar.zstd", "Pack.tzst"] {
+            let f = make_file(0, save.join(name), b"archive");
+            assert!(
+                matches!(
+                    inspect_archive_manifest(&[f]),
+                    ArchiveManifestSelection::Ready(_)
+                ),
+                "{name} must be selected as a supported native monarr-archive"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_rar_companions_and_sample_subdirs_select_exclusively_rar_volumes() {
+        let dir = tempdir().unwrap();
+        let save = dir.path().join("Scene.Movie.2026.1080p.BluRay-GRP");
+        let sample_dir = save.join("Sample");
+        let subs_dir = save.join("Subs");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        std::fs::create_dir_all(&subs_dir).unwrap();
+
+        let rar = make_file(0, save.join("grp-movie.rar"), b"rar-main");
+        let r00 = make_file(1, save.join("grp-movie.r00"), b"rar-00");
+        let r01 = make_file(2, save.join("grp-movie.r01"), b"rar-01");
+        let sfv = make_file(3, save.join("grp-movie.sfv"), b"sfv");
+        let par2 = make_file(4, save.join("grp-movie.par2"), b"par2");
+        let nfo = make_file(5, save.join("grp-movie.nfo"), b"nfo");
+        let diz = make_file(6, save.join("file_id.diz"), b"diz");
+        let txt = make_file(7, save.join("readme.txt"), b"txt");
+        let jpg = make_file(8, save.join("proof.jpg"), b"jpg");
+        let png = make_file(9, save.join("poster.png"), b"png");
+        let srt = make_file(10, subs_dir.join("grp-movie.en.srt"), b"srt");
+        let sub = make_file(11, subs_dir.join("grp-movie.sub"), b"sub");
+        let idx = make_file(12, subs_dir.join("grp-movie.idx"), b"idx");
+        let sample = make_file(13, sample_dir.join("grp-movie-sample.mkv"), b"sample-mkv");
+
+        let mut par2_skipped = par2.clone();
+        par2_skipped.index = 14;
+        par2_skipped.path = save.join("grp-movie.vol00+01.par2");
+        std::fs::write(&par2_skipped.path, b"par2vol").unwrap();
+        par2_skipped.priority = TransferFilePriority::DoNotDownload;
+
+        let files = vec![
+            rar,
+            r00,
+            r01,
+            sfv,
+            par2,
+            nfo,
+            diz,
+            txt,
+            jpg,
+            png,
+            srt,
+            sub,
+            idx,
+            sample,
+            par2_skipped,
+        ];
+        match inspect_archive_manifest(&files) {
+            ArchiveManifestSelection::Ready(selected) => {
+                let indices: Vec<usize> = selected.iter().map(|f| f.index).collect();
+                assert_eq!(
+                    indices,
+                    vec![0, 1, 2],
+                    "only RAR volumes should be selected"
+                );
+            }
+            other => panic!("expected Ready for scene RAR with companions, got {other:?}"),
+        }
+
+        let transfer = make_transfer(save, files);
+        assert_eq!(
+            select_exclusive_archive_set(&transfer),
+            ArchiveSelection::Ready
+        );
     }
 
     #[test]

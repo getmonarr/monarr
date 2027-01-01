@@ -26,6 +26,9 @@ impl MonarrRuntime {
         if local_secrets {
             return;
         }
+        self.storage.set_allow_cross_mount_torrent_copy(
+            cfg.storage.allow_cross_mount_torrent_copy || cfg.media.allow_cross_mount_torrent_copy,
+        );
         #[cfg(any(
             feature = "plex",
             all(feature = "bt-external", feature = "media-library")
@@ -275,7 +278,7 @@ impl MonarrRuntime {
                             let job_cutoff =
                                 monarr_core::utc_days_ago(now, job_retain_days).to_rfc3339();
                             if let Err(err) = maint_db
-                                .with_conn(move |conn| {
+                                .with_conn_background(move |conn| {
                                     conn.execute(
                                         "DELETE FROM postprocess_jobs
                                          WHERE status IN ('succeeded', 'dead_letter', 'cancelled')
@@ -291,7 +294,7 @@ impl MonarrRuntime {
                             }
                         }
                         if let Err(err) = maint_db
-                            .with_conn(|c| {
+                            .with_conn_background(|c| {
                                 c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
                                     .map_err(|e| MonarrError::Database(e.to_string()))
                             })
@@ -834,11 +837,12 @@ impl MonarrRuntime {
             let globe_handle = tokio::spawn(async move {
                 let mut ticks = 0u64;
                 loop {
-                    let (globe_enabled, history_enabled, flush_secs, retain_days) = {
+                    let (globe_enabled, history_enabled, tick_ms, flush_secs, retain_days) = {
                         let c = g_cfg.read().await;
                         (
                             c.globe.enabled,
                             c.globe.history_enabled,
+                            c.globe.clamped_tick_ms(),
                             c.globe.history_flush_secs.clamp(15, 600),
                             c.globe.history_hourly_retention_days.max(1),
                         )
@@ -846,7 +850,8 @@ impl MonarrRuntime {
                     if !(globe_enabled && history_enabled) {
                         g_svc.forget_history_totals();
                     }
-                    if globe_enabled {
+                    let active_viewers = active_globe_ws_viewers(&g_cache, tick_ms);
+                    if globe_collector_should_poll(globe_enabled, history_enabled, active_viewers) {
                         tokio::select! {
                             biased;
                             _ = globe_cancel.cancelled() => break,
@@ -899,6 +904,44 @@ impl MonarrRuntime {
             core_tasks.push(("globe_collector", globe_handle));
         }
     }
+}
+
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+fn active_globe_ws_viewers(cache: &GlobeInputsCache, clamped_tick_ms: u64) -> usize {
+    // Connected `/ws/globe` viewers poll snapshots every `tick_ms` (`250..=5000ms`),
+    // refreshing `GlobeInputsCache` every 3s (`GLOBE_INPUTS_FRESH_TTL`). A bounded
+    // `2 * tick_ms + 3_000ms` window (<= 13s, strictly shorter than the >= 15s collector
+    // cadence) detects active viewers without ever keeping an idle collector awake.
+    let active_window =
+        std::time::Duration::from_millis(clamped_tick_ms.saturating_mul(2).saturating_add(3_000));
+    let guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+    usize::from(
+        guard
+            .1
+            .as_ref()
+            .is_some_and(|snap| snap.fetched_at.elapsed() <= active_window),
+    )
+}
+
+#[cfg(any(
+    test,
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+fn globe_collector_should_poll(
+    globe_enabled: bool,
+    history_enabled: bool,
+    active_ws_viewers: usize,
+) -> bool {
+    globe_enabled && (history_enabled || active_ws_viewers > 0)
 }
 
 fn smtp_recipient_key(addr: &str) -> String {
@@ -1848,5 +1891,40 @@ mod tests {
         assert!(d2.as_secs() >= 20 && d2.as_secs() <= 24);
         assert!(d4.as_secs() >= 60 && d4.as_secs() <= 72);
         assert!(d9.as_secs() >= 60 && d9.as_secs() <= 72);
+    }
+
+    #[test]
+    fn globe_collector_pauses_when_zero_viewers_and_history_disabled() {
+        let cache = GlobeInputsCache::new();
+        assert_eq!(active_globe_ws_viewers(&cache, 500), 0);
+        assert!(!globe_collector_should_poll(true, false, 0));
+        assert!(!globe_collector_should_poll(false, true, 2));
+        assert!(globe_collector_should_poll(true, true, 0));
+        assert!(globe_collector_should_poll(true, false, 1));
+
+        // Simulating an active `/ws/globe` viewer refreshing `GlobeInputsCache`:
+        let gen = cache.current_gen();
+        cache.store_if_gen(gen, Vec::new(), Vec::new());
+        assert_eq!(active_globe_ws_viewers(&cache, 500), 1);
+        assert!(globe_collector_should_poll(
+            true,
+            false,
+            active_globe_ws_viewers(&cache, 500)
+        ));
+
+        // Once the viewer disconnects and the snapshot ages past `2 * tick_ms + 3_000ms`,
+        // viewer count drops back to 0 so idle NAS disks can spin down.
+        {
+            let mut guard = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut snap) = guard.1 {
+                snap.fetched_at -= std::time::Duration::from_secs(15);
+            }
+        }
+        assert_eq!(active_globe_ws_viewers(&cache, 500), 0);
+        assert!(!globe_collector_should_poll(
+            true,
+            false,
+            active_globe_ws_viewers(&cache, 500)
+        ));
     }
 }

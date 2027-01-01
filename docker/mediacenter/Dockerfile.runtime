@@ -44,7 +44,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Create unprivileged runtime account, runtime directories, and /usr/local/bin/monarr -> /monarr
-# compatibility symlink so both ENTRYPOINT ["/monarr"] and /usr/local/bin/monarr invocations work.
+# compatibility symlink so both ENTRYPOINT ["/monarr", "container-init"] and /usr/local/bin/monarr invocations work.
 RUN groupadd -g 1000 monarr \
     && useradd -u 1000 -g 1000 -d /var/lib/monarr -s /usr/sbin/nologin -M monarr \
     && mkdir -p /config /var/lib/monarr /data \
@@ -61,5 +61,5 @@ RUN set -eux; \
 
 STOPSIGNAL SIGTERM
 EXPOSE 8787
-ENTRYPOINT ["/monarr"]
+ENTRYPOINT ["/monarr", "container-init"]
 CMD ["serve"]

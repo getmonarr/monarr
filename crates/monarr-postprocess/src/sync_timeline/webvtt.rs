@@ -147,7 +147,7 @@ pub(super) fn parse(text: &str) -> Result<Vec<Timestamp>> {
                     return Err(MonarrError::Policy("sync cue limit exceeded".into()));
                 }
                 let pair = timing(line, pos)?;
-                if pair[0].ms < previous || pair[1].ms - pair[0].ms < 100 {
+                if pair[0].ms < previous || pair[1].ms <= pair[0].ms {
                     return Err(invalid());
                 }
                 previous = pair[0].ms;

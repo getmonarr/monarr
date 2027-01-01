@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -31,6 +31,10 @@ use tracing::warn;
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+#[cfg(test)]
+static TEST_EXDEV_SOURCES: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileIdentity {
@@ -176,11 +180,24 @@ pub enum ImportOrigin {
 
 impl ImportOrigin {
     pub fn staging_mode(self, mode: ImportMode) -> Result<ImportMode> {
+        self.staging_mode_with_cross_mount(mode, false)
+    }
+
+    pub fn staging_mode_with_cross_mount(
+        self,
+        mode: ImportMode,
+        allow_cross_mount_torrent_copy: bool,
+    ) -> Result<ImportMode> {
         match (self, mode) {
             (
                 Self::Torrent,
                 ImportMode::Hardlink | ImportMode::HardlinkOrCopy | ImportMode::Move,
             ) => Ok(ImportMode::Hardlink),
+            (Self::Torrent, ImportMode::Copy | ImportMode::Reflink)
+                if allow_cross_mount_torrent_copy =>
+            {
+                Ok(ImportMode::Hardlink)
+            }
             (Self::Torrent, _) => Err(MonarrError::Policy(
                 "torrent import requires a same-filesystem hardlink".into(),
             )),
@@ -535,11 +552,69 @@ fn validate_and_filter_scan_roots(
 #[derive(Clone)]
 pub struct StorageEngine {
     db: Database,
+    allow_cross_mount_torrent_copy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StorageEngine {
     pub fn new(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            allow_cross_mount_torrent_copy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_allow_cross_mount_torrent_copy(&self, allow: bool) {
+        self.allow_cross_mount_torrent_copy
+            .store(allow, std::sync::atomic::Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn allow_cross_mount_torrent_copy(&self) -> bool {
+        self.allow_cross_mount_torrent_copy
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn is_cross_device_error(err: &io::Error) -> bool {
+        if err.kind() == ErrorKind::CrossesDevices {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            if rustix::io::Errno::from_io_error(err) == Some(rustix::io::Errno::XDEV) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn try_hard_link(src: &Path, dst: &Path) -> io::Result<()> {
+        if Self::should_inject_test_exdev(src) {
+            #[cfg(unix)]
+            return Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::XDEV.raw_os_error(),
+            ));
+            #[cfg(not(unix))]
+            return Err(io::Error::new(
+                ErrorKind::CrossesDevices,
+                "simulated cross-device link",
+            ));
+        }
+        fs::hard_link(src, dst)
+    }
+
+    fn should_inject_test_exdev(src: &Path) -> bool {
+        #[cfg(test)]
+        {
+            if TEST_EXDEV_SOURCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(src)
+            {
+                return true;
+            }
+        }
+        let _ = src;
+        false
     }
 
     /// Fail closed if any actual path (including uncreated targets, translated
@@ -1730,7 +1805,7 @@ impl StorageEngine {
                     && stamp_of(&after_path) == before_stamp
                     && before_stamp.5 > 0
                     && (1..1_000_000_000).contains(&before_stamp.6)
-                    && src_watch.is_some_and(|w| w.clean());
+                    && src_watch.as_ref().is_none_or(monarr_db::InodeWatch::clean);
                 stable.then(|| hex::encode(hasher.finalize()))
             }
             #[cfg(not(unix))]
@@ -2155,7 +2230,9 @@ impl StorageEngine {
         let origin = self
             .classify_import(source, source_transfer_hash.as_deref(), false)
             .await?;
-        let mode = origin.staging_mode(mode)?;
+        let allow_cross_mount =
+            origin == ImportOrigin::Torrent && self.allow_cross_mount_torrent_copy();
+        let mode = origin.staging_mode_with_cross_mount(mode, allow_cross_mount)?;
         let usenet = origin == ImportOrigin::VerifiedUsenet;
         let recover = usenet && tokio::fs::try_exists(dest).await?;
         if recover {
@@ -2295,16 +2372,41 @@ impl StorageEngine {
                         hardlinked = true;
                     }
                     ImportMode::Hardlink => {
-                        fs::hard_link(&src_owned, &tmp_dest).map_err(|e| {
-                            MonarrError::Storage(format!(
-                                "hardlink '{}' -> '{}' failed (ensure same filesystem): {e}",
-                                src_owned.display(),
-                                dst_owned.display()
-                            ))
-                        })?;
-                        let guard = TempFileGuard::new(tmp_dest.clone());
-                        publish(guard)?;
-                        hardlinked = true;
+                        match Self::try_hard_link(&src_owned, &tmp_dest) {
+                            Ok(()) => {
+                                let guard = TempFileGuard::new(tmp_dest.clone());
+                                publish(guard)?;
+                                hardlinked = true;
+                            }
+                            Err(e) if allow_cross_mount && Self::is_cross_device_error(&e) => {
+                                let (guard, inline_src_sha) =
+                                    Self::copy_to_new_temp_and_sync_with_source_digest(
+                                        &src_owned,
+                                        &tmp_dest,
+                                        strict_roots,
+                                    )?;
+                                let src_sha = match inline_src_sha {
+                                    Some(sha) => sha,
+                                    None => Self::catalog_source_sha256(&src_owned, &[])?,
+                                };
+                                let copied_sha = Self::catalog_source_sha256(&tmp_dest, &[])?;
+                                if copied_sha != src_sha {
+                                    return Err(MonarrError::Storage(format!(
+                                        "cross-mount torrent copy digest mismatch for '{}'",
+                                        dst_owned.display()
+                                    )));
+                                }
+                                publish(guard)?;
+                                copied = true;
+                            }
+                            Err(e) => {
+                                return Err(MonarrError::Storage(format!(
+                                    "hardlink '{}' -> '{}' failed (ensure same filesystem): {e}",
+                                    src_owned.display(),
+                                    dst_owned.display()
+                                )));
+                            }
+                        }
                     }
                     ImportMode::HardlinkOrCopy => match fs::hard_link(&src_owned, &tmp_dest) {
                         Ok(()) => {
@@ -5725,5 +5827,100 @@ mod tests {
             .await
             .is_err());
         assert_eq!(fs::read(&move_src).unwrap(), b"keep-data");
+    }
+
+    #[tokio::test]
+    async fn allow_cross_mount_torrent_copy_defaults_false_and_permits_verified_copy_on_exdev() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_root = tmp.path().join("downloads");
+        let media_root = tmp.path().join("media");
+        fs::create_dir_all(&dl_root).unwrap();
+        fs::create_dir_all(&media_root).unwrap();
+
+        let src = dl_root.join("Seed.Movie.2026.mkv");
+        let payload = b"split-mount-torrent-verified-payload-bytes";
+        fs::write(&src, payload).unwrap();
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+        assert!(
+            !storage.allow_cross_mount_torrent_copy(),
+            "allow_cross_mount_torrent_copy must default to false"
+        );
+
+        // Simulate cross-mount EXDEV between /downloads and /media for `src`.
+        TEST_EXDEV_SOURCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(src.clone());
+
+        struct ClearExdevGuard(PathBuf);
+        impl Drop for ClearExdevGuard {
+            fn drop(&mut self) {
+                TEST_EXDEV_SOURCES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.0);
+            }
+        }
+        let _clear = ClearExdevGuard(src.clone());
+
+        let policy = ImportRootPolicy {
+            allowed_source_roots: std::slice::from_ref(&dl_root),
+            allowed_dest_roots: std::slice::from_ref(&media_root),
+            sync_parent_dir: true,
+        };
+        let dst = media_root.join("Film (2026)/Film.2026.mkv");
+        let hash = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+
+        // Default (false): torrent import across mounts MUST fail closed on EXDEV.
+        let err = storage
+            .import_catalog_file(
+                &src,
+                &dst,
+                ImportMode::HardlinkOrCopy,
+                hash.clone(),
+                Some(policy),
+            )
+            .await
+            .expect_err("default false must reject cross-mount torrent copy");
+        assert!(
+            err.to_string().contains("hardlink"),
+            "unexpected err: {err}"
+        );
+        assert!(!dst.exists());
+
+        // Opt-in (true): EXDEV falls back to verified copy while preserving the torrent seed.
+        storage.set_allow_cross_mount_torrent_copy(true);
+        let outcome = storage
+            .import_catalog_file(&src, &dst, ImportMode::Move, hash.clone(), Some(policy))
+            .await
+            .expect("opted-in cross-mount torrent copy must succeed on EXDEV");
+        assert!(!outcome.hardlinked);
+        assert!(outcome.copied);
+        assert!(!outcome.moved, "torrent seed must never be moved/deleted");
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+        assert_eq!(
+            fs::read(&src).unwrap(),
+            payload,
+            "seeded source file must remain intact"
+        );
+
+        // Same-filesystem torrent (without EXDEV) still zero-copy hardlinks even when opted in!
+        let same_fs_src = dl_root.join("SameMount.Movie.2026.mkv");
+        let same_fs_dst = media_root.join("SameMount (2026)/SameMount.2026.mkv");
+        fs::write(&same_fs_src, payload).unwrap();
+        let same_outcome = storage
+            .import_catalog_file(
+                &same_fs_src,
+                &same_fs_dst,
+                ImportMode::Copy,
+                hash,
+                Some(policy),
+            )
+            .await
+            .expect("same-mount torrent must still hardlink");
+        assert!(same_outcome.hardlinked);
+        assert!(!same_outcome.copied);
     }
 }

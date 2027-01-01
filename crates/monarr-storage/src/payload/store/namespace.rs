@@ -205,6 +205,7 @@ impl Pool {
                 file.write_all_at(generation.as_bytes(), 32)?;
                 file.sync_all()?;
                 self.dir.sync_all()?;
+                crate::payload::invalidate_legacy_path_cache();
                 Self::marker_matches(&file, pool_id, Some(generation))
             }
             Err(e) => Err(e),
@@ -218,6 +219,7 @@ impl Pool {
         }
         file.write_all_at(next.as_bytes(), 32)?;
         file.sync_all()?;
+        crate::payload::invalidate_legacy_path_cache();
         if !Self::marker_matches(&file, pool_id, Some(next))? {
             return Err(invalid("allocation generation not recorded"));
         }

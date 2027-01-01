@@ -1034,6 +1034,8 @@ impl MediaManager {
                 .await?
         };
         let torrent = origin == ImportOrigin::Torrent;
+        let allow_cross_mount_torrent_copy =
+            torrent && !rename && self.allow_cross_mount_torrent_copy();
         // A verified, single-linked archive output carries the torrent's
         // provenance but is not a metainfo slot. Its exception is confined to
         // the exact extracted file. Sibling subtitles still require links.
@@ -1105,11 +1107,14 @@ impl MediaManager {
                 || saved.mode != mode
                 || (torrent
                     && !saved.committed
-                    && ((!extracted && !saved.video.original.same_revision(&saved.video.staged))
-                        || saved
-                            .companions
-                            .iter()
-                            .any(|f| !f.original.same_revision(&f.staged))))
+                    && ((!extracted
+                        && !allow_cross_mount_torrent_copy
+                        && !saved.video.original.same_revision(&saved.video.staged))
+                        || (!allow_cross_mount_torrent_copy
+                            && saved
+                                .companions
+                                .iter()
+                                .any(|f| !f.original.same_revision(&f.staged)))))
                 || saved.binding != binding
                 || (rename && saved.file.id != file.id)
                 || !saved.video.original.same_revision(&expected)
@@ -1268,7 +1273,11 @@ impl MediaManager {
             let stage_mode = if extracted {
                 mode
             } else {
-                Self::catalog_staging_mode(origin, mode)?
+                Self::catalog_staging_mode_with_cross_mount(
+                    origin,
+                    mode,
+                    allow_cross_mount_torrent_copy,
+                )?
             };
             // Resolve every companion's identity before creating any staging
             // names. PreparedFile rechecks these identities before use.
@@ -1303,32 +1312,56 @@ impl MediaManager {
                             && mode == ImportMode::Move
                             && file.source_info_hash.is_none()
                             && expected.nlink == 1);
-                    let (video, staged_digest) = PreparedFile::prepare_with_digest(
-                        &source,
-                        &file.path,
-                        &expected,
-                        stage_mode,
-                        &paths.source,
-                        &paths.dest,
-                    )?;
+                    let (video, staged_digest) = if torrent && !extracted && !rename {
+                        PreparedFile::prepare_for_torrent(
+                            &source,
+                            &file.path,
+                            &expected,
+                            allow_cross_mount_torrent_copy,
+                            &paths.source,
+                            &paths.dest,
+                        )?
+                    } else {
+                        PreparedFile::prepare_with_digest(
+                            &source,
+                            &file.path,
+                            &expected,
+                            stage_mode,
+                            &paths.source,
+                            &paths.dest,
+                        )?
+                    };
                     let mut companions = Vec::new();
                     let result = (|| {
                         for (a, b, id) in pairs {
-                            let method = if torrent {
-                                ImportMode::Hardlink
-                            } else if rename {
-                                ImportMode::Move
+                            let companion = if torrent && !rename {
+                                PreparedFile::prepare_for_torrent(
+                                    &a,
+                                    &b,
+                                    &id,
+                                    allow_cross_mount_torrent_copy,
+                                    &paths.source,
+                                    &paths.dest,
+                                )?
+                                .0
                             } else {
-                                ImportMode::Copy
+                                let method = if torrent {
+                                    ImportMode::Hardlink
+                                } else if rename {
+                                    ImportMode::Move
+                                } else {
+                                    ImportMode::Copy
+                                };
+                                PreparedFile::prepare(
+                                    &a,
+                                    &b,
+                                    &id,
+                                    method,
+                                    &paths.source,
+                                    &paths.dest,
+                                )?
                             };
-                            companions.push(PreparedFile::prepare(
-                                &a,
-                                &b,
-                                &id,
-                                method,
-                                &paths.source,
-                                &paths.dest,
-                            )?);
+                            companions.push(companion);
                         }
                         Ok::<_, MonarrError>(())
                     })();
@@ -1449,7 +1482,7 @@ impl MediaManager {
             } else {
                 None
             };
-            let post_reads = !work.companions.is_empty() || work.node_ids.is_some();
+            let post_reads = !work.companions.is_empty() || (!is_video && work.node_ids.is_some());
             let post_hash = work.file.source_info_hash.clone();
             let post_op = move || {
                 for f in &work.companions {
@@ -1457,7 +1490,7 @@ impl MediaManager {
                 }
                 work.check_set(&scope)?;
                 work.video.installed()?;
-                if work.node_ids.is_some() {
+                if !is_video && work.node_ids.is_some() {
                     work.video.verify_bytes()?;
                 }
                 Ok(())
@@ -1765,6 +1798,23 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn torrent_video_and_companion_only_publish_as_links() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let mgr = manager_with_db(tmp.path().join("tv"), tmp.path().join("movies"), db);
+        assert!(!mgr.allow_cross_mount_torrent_copy());
+        assert!(
+            MediaManager::catalog_staging_mode_with_cross_mount(
+                ImportOrigin::Torrent,
+                ImportMode::Copy,
+                true
+            )? == ImportMode::Hardlink
+        );
+        mgr.set_allow_cross_mount_torrent_copy(true);
+        assert!(mgr.allow_cross_mount_torrent_copy());
+        assert!(mgr.storage.allow_cross_mount_torrent_copy());
+        mgr.set_allow_cross_mount_torrent_copy(false);
+        assert!(!mgr.allow_cross_mount_torrent_copy());
+
         for mode in [
             ImportMode::Copy,
             ImportMode::Reflink,

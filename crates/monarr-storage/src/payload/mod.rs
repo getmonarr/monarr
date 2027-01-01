@@ -45,9 +45,11 @@
 //! before new writes. Subsequent restarts check its seal before mutation.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 mod store;
@@ -77,15 +79,145 @@ pub fn is_managed_payload_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<ManagedPayload>())
 }
 
+const LEGACY_GUARD_CACHE_TTL: Duration = Duration::from_millis(1500);
+const LEGACY_GUARD_CACHE_MAX_DIRS: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirMarkerStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    mtime: (i64, i64),
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+impl DirMarkerStamp {
+    #[cfg(unix)]
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        // Sub-second resolution always distinguishes same-second mutations.
+        // When both nanosecond fields are zero (e.g. sealed root `/` or a 1s-resolution
+        // mount), still cache once `ctime` is at least 2 seconds in the past because any
+        // new `.monarr-storage-pool` creation today advances `ctime` to `now_secs`.
+        if meta.ctime_nsec() == 0 && meta.mtime_nsec() == 0 {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if meta.ctime().saturating_add(1) >= now_secs {
+                return None;
+            }
+        }
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(_meta: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+struct CachedCleanDir {
+    stamp: DirMarkerStamp,
+    checked_at: Instant,
+}
+
+fn legacy_guard_cache() -> &'static Mutex<HashMap<PathBuf, CachedCleanDir>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCleanDir>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Explicitly clear cached negative `.monarr-storage-pool` directory lookups.
+/// Called whenever `monarr-storage` initializes or updates a pool marker.
+pub fn invalidate_legacy_path_cache() {
+    if let Ok(mut guard) = legacy_guard_cache().lock() {
+        guard.clear();
+    }
+}
+
+#[cfg(test)]
+fn test_marker_probe_store() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static PROBES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    PROBES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn test_marker_probes_under(prefix: &Path) -> usize {
+    test_marker_probe_store()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(_, &v)| v)
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 /// Keep legacy importers, cleaners and downloaders out of a managed pool.
 /// Check both the path presented by a caller and any resolved aliases. A path
 /// may name a file or a directory and need not exist yet. Fail closed on a
 /// dangling link or unreadable ancestor. Enrollment persists across restarts.
 pub fn guard_legacy_path(path: impl AsRef<Path>) -> io::Result<()> {
-    fn check_marker(dir: &Path) -> io::Result<()> {
+    fn check_marker(dir: &Path, dir_meta: &std::fs::Metadata) -> io::Result<()> {
+        let now = Instant::now();
+        let stamp = DirMarkerStamp::from_metadata(dir_meta);
+        if let Some(expected) = stamp {
+            if let Ok(guard) = legacy_guard_cache().lock() {
+                if let Some(entry) = guard.get(dir) {
+                    if entry.stamp == expected
+                        && now.saturating_duration_since(entry.checked_at) < LEGACY_GUARD_CACHE_TTL
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Ok(mut map) = test_marker_probe_store().lock() {
+            *map.entry(dir.to_path_buf()).or_insert(0) += 1;
+        }
         match dir.join(".monarr-storage-pool").symlink_metadata() {
-            Ok(_) => Err(io::Error::new(ErrorKind::PermissionDenied, ManagedPayload)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(_) => {
+                if let Ok(mut guard) = legacy_guard_cache().lock() {
+                    guard.remove(dir);
+                }
+                Err(io::Error::new(ErrorKind::PermissionDenied, ManagedPayload))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Some(clean_stamp) = stamp {
+                    if let Ok(mut guard) = legacy_guard_cache().lock() {
+                        if guard.len() >= LEGACY_GUARD_CACHE_MAX_DIRS && !guard.contains_key(dir) {
+                            guard.retain(|_, v| {
+                                now.saturating_duration_since(v.checked_at) < LEGACY_GUARD_CACHE_TTL
+                            });
+                            if guard.len() >= LEGACY_GUARD_CACHE_MAX_DIRS {
+                                guard.clear();
+                            }
+                        }
+                        guard.insert(
+                            dir.to_path_buf(),
+                            CachedCleanDir {
+                                stamp: clean_stamp,
+                                checked_at: now,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
             Err(e) => Err(e),
         }
     }
@@ -117,7 +249,7 @@ pub fn guard_legacy_path(path: impl AsRef<Path>) -> io::Result<()> {
             Err(e) => return Err(e),
         };
         if metadata.is_dir() {
-            check_marker(ancestor)?;
+            check_marker(ancestor, &metadata)?;
         } else if metadata.is_symlink() {
             let target = ancestor.canonicalize().map_err(|_| {
                 io::Error::new(ErrorKind::PermissionDenied, "symlink escape blocked")
@@ -127,7 +259,8 @@ pub fn guard_legacy_path(path: impl AsRef<Path>) -> io::Result<()> {
                 parents.next();
             }
             for dir in parents {
-                check_marker(dir)?;
+                let dir_meta = dir.symlink_metadata()?;
+                check_marker(dir, &dir_meta)?;
             }
         }
     }
@@ -680,5 +813,47 @@ impl Client {
             epoch: epoch.into(),
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_legacy_path_caches_clean_ancestors_and_detects_new_pool_marker_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_prefix = std::path::absolute(tmp.path()).unwrap();
+        let library = root_prefix.join("media/movies/Film (2026)");
+        std::fs::create_dir_all(&library).unwrap();
+
+        // Prime the cache with the first file under `library`.
+        let first = library.join("Film.2026.part0001.mkv");
+        guard_legacy_path(&first).unwrap();
+
+        let probes_before = test_marker_probes_under(&root_prefix);
+        assert!(probes_before >= 4);
+        for i in 2..=200 {
+            let sibling = library.join(format!("Film.2026.part{i:04}.mkv"));
+            guard_legacy_path(&sibling).unwrap();
+        }
+        let probes_after = test_marker_probes_under(&root_prefix);
+        assert_eq!(
+            probes_after, probes_before,
+            "200 sibling checks under unchanged directories must hit the ancestor cache without repeating .monarr-storage-pool lstats"
+        );
+
+        // Creating `.monarr-storage-pool` directly on an already-cached ancestor MUST be
+        // detected immediately on the very next call (0ms stale window) via DirMarkerStamp.
+        let pool_root = root_prefix.join("media");
+        std::fs::write(pool_root.join(".monarr-storage-pool"), [b'a'; 64]).unwrap();
+        let err = guard_legacy_path(&first).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(is_managed_payload_error(&err));
+
+        // Removing the marker and explicitly invalidating restores access cleanly.
+        std::fs::remove_file(pool_root.join(".monarr-storage-pool")).unwrap();
+        invalidate_legacy_path_cache();
+        guard_legacy_path(&first).unwrap();
     }
 }
