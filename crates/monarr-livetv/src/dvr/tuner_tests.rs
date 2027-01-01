@@ -644,3 +644,153 @@ async fn dvr_keeps_a_recording_whose_stream_ended_early() {
     engine.shutdown_dvr_tasks().await;
     engine.hub().shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn single_slot_provider_reconnects_mid_stream_and_dvr_resubscribes_across_hub_drop() {
+    let dir = tempdir().unwrap();
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: copying_remux_tool(dir.path()).to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let engine = test_engine(cfg, dir.path()).with_media_roots(
+        dir.path().join("movies"),
+        dir.path().join("tv"),
+        dir.path().join("staging"),
+    );
+
+    // Flaky 1-stream upstream server: enforces strictly <= 1 active upstream TCP socket at a time,
+    // drops connection #1 after 6 chunks (testing max_connections=1 hub same-provider reconnect),
+    // and also recovers after an explicit hub session teardown (testing DVR re-subscribe grace window).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_conns = Arc::new(AtomicUsize::new(0));
+    let active_sockets = Arc::new(AtomicUsize::new(0));
+    let overlap_violations = Arc::new(AtomicUsize::new(0));
+    let server_cancel = CancellationToken::new();
+    let chunk = Arc::new(valid_ts_chunk(16));
+
+    let conns_c = Arc::clone(&upstream_conns);
+    let active_c = Arc::clone(&active_sockets);
+    let overlap_c = Arc::clone(&overlap_violations);
+    let srv_cancel = server_cancel.child_token();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = srv_cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let conn_num = conns_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let prev_active = active_c.fetch_add(1, Ordering::SeqCst);
+                    if prev_active > 0 {
+                        overlap_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let active_done = Arc::clone(&active_c);
+                    let chunk_c = Arc::clone(&chunk);
+                    let c_tok = srv_cancel.child_token();
+                    tokio::spawn(async move {
+                        struct Guard(Arc<AtomicUsize>);
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _g = Guard(active_done);
+                        let mut req_buf = [0u8; 1024];
+                        let _ = tokio::time::timeout(Duration::from_secs(1), sock.read(&mut req_buf)).await;
+                        if sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n").await.is_err() {
+                            return;
+                        }
+                        let max_chunks = if conn_num == 1 { 6usize } else { 10_000usize };
+                        for _ in 0..max_chunks {
+                            if sock.write_all(&chunk_c).await.is_err() || sock.flush().await.is_err() {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = c_tok.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let (_, channels) = seed_loopback_channels(&engine, port, "reconn").await;
+    let now = Utc::now().timestamp();
+    let id = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": channels[0].id,
+            "title": "Resilient Match",
+            "start_utc": now - 10,
+            "stop_utc": now + 1800,
+            "pre_pad_mins": 0,
+            "post_pad_mins": 0
+        }))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let capture = dir.path().join(format!("staging/dvr/{id}.ts"));
+
+    // 1. Wait until connection #1 drops mid-stream and hub reconnects on connection #2 without overlap.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while upstream_conns.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("1-stream hub should reconnect on same provider after mid-stream drop");
+    assert_eq!(
+        overlap_violations.load(Ordering::SeqCst),
+        0,
+        "dead upstream socket must close before reconnecting on max_connections=1 provider"
+    );
+
+    let size_before_hub_drop = std::fs::metadata(&capture).unwrap().len();
+    assert!(size_before_hub_drop > 0);
+
+    // 2. Force-close the active hub session (`shutdown_all`) to simulate a transient hub teardown,
+    //    verifying DVR re-subscribes within the grace window and continues writing TS bytes!
+    engine.hub().shutdown_all().await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let cur_len = std::fs::metadata(&capture).map(|m| m.len()).unwrap_or(0);
+            if upstream_conns.load(Ordering::SeqCst) >= 3 && cur_len > size_before_hub_drop + 3008 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DVR recording must re-subscribe and continue across transient hub teardown");
+
+    // 3. Stop recording normally -> completes cleanly WITHOUT ENDED_EARLY_NOTE!
+    engine.livetv_dvr_stop_recording(&id).await.unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = engine
+                .db()
+                .get_livetv_dvr_recording(&id)
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(row.status.as_str(), "recording" | "remuxing") {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(row.status, "completed");
+    assert_eq!(row.error_msg, None);
+
+    engine.shutdown_dvr_tasks().await;
+    engine.hub().shutdown_all().await;
+    server_cancel.cancel();
+    let _ = server_task.await;
+}

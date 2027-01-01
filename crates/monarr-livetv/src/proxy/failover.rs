@@ -6,11 +6,22 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FAILOVER_HOPS: usize = 6;
 pub const MAX_FAILOVER_WINDOW: Duration = Duration::from_secs(60);
+pub const MAX_SAME_PROVIDER_RETRIES: usize = 3;
 pub const STARVATION_MIN_BPS: u64 = 16 * 1024;
 pub const STARVATION_WINDOW: Duration = Duration::from_secs(10);
 pub const HEALTHY_RESET_DURATION: Duration = Duration::from_secs(60);
 pub const MAX_COOLDOWN_SECS: i64 = 900;
 pub const BASE_COOLDOWN_SECS: i64 = 30;
+
+/// Bounded exponential backoff (`100ms, 200ms, 400ms, ... <= 1500ms`) used before
+/// reconnecting to the same `max_connections == 1` upstream provider after its dead
+/// stream and provider permit have been explicitly closed/dropped.
+pub fn same_provider_backoff(attempt: usize) -> Duration {
+    let shift = u32::try_from(attempt.max(1).saturating_sub(1))
+        .unwrap_or(4)
+        .min(4);
+    Duration::from_millis(100u64.saturating_mul(1u64 << shift).min(1_500))
+}
 
 /// Explicit failover state machine states per active channel session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +49,7 @@ pub struct FailoverTracker {
     pub state: FailoverState,
     pub tried_streams: HashSet<String>,
     pub hop_count: usize,
+    pub same_provider_retries: usize,
     pub failover_window_start: Option<Instant>,
     pub healthy_since: Option<Instant>,
     pub health_reset_done: bool,
@@ -57,6 +69,7 @@ impl FailoverTracker {
             state: FailoverState::Connecting,
             tried_streams: HashSet::new(),
             hop_count: 0,
+            same_provider_retries: 0,
             failover_window_start: None,
             healthy_since: None,
             health_reset_done: false,
@@ -83,6 +96,7 @@ impl FailoverTracker {
                 if since.elapsed() >= HEALTHY_RESET_DURATION {
                     self.tried_streams.clear();
                     self.hop_count = 0;
+                    self.same_provider_retries = 0;
                     self.failover_window_start = None;
                     self.health_reset_done = true;
                     return true;
@@ -149,7 +163,60 @@ impl FailoverTracker {
     pub fn reset_for_reconnect(&mut self) {
         self.tried_streams.clear();
         self.hop_count = 0;
+        self.same_provider_retries = 0;
         self.failover_window_start = None;
         self.state = FailoverState::Connecting;
+    }
+
+    /// When all distinct candidates have been attempted in the current cycle (e.g. a
+    /// `max_connections == 1` single-stream provider dropped mid-stream), permit bounded
+    /// exponential-backoff reconnects on that same provider after its dead stream slot is freed.
+    pub fn begin_same_provider_retry(&mut self) -> Option<Duration> {
+        let within_window = self
+            .failover_window_start
+            .is_none_or(|start| start.elapsed() <= MAX_FAILOVER_WINDOW);
+        if self.same_provider_retries >= MAX_SAME_PROVIDER_RETRIES
+            || self.hop_count > MAX_FAILOVER_HOPS
+            || !within_window
+        {
+            return None;
+        }
+        self.same_provider_retries += 1;
+        self.tried_streams.clear();
+        self.state = FailoverState::FailingOver;
+        Some(same_provider_backoff(self.same_provider_retries))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_provider_retry_uses_bounded_exponential_backoff_and_caps_retries() {
+        let mut tracker = FailoverTracker::new();
+        assert!(tracker.register_failure("stream-1"));
+        assert!(tracker.tried_streams.contains("stream-1"));
+
+        assert_eq!(
+            tracker.begin_same_provider_retry(),
+            Some(Duration::from_millis(100))
+        );
+        assert!(tracker.tried_streams.is_empty());
+
+        assert!(tracker.register_failure("stream-1"));
+        assert_eq!(
+            tracker.begin_same_provider_retry(),
+            Some(Duration::from_millis(200))
+        );
+
+        assert!(tracker.register_failure("stream-1"));
+        assert_eq!(
+            tracker.begin_same_provider_retry(),
+            Some(Duration::from_millis(400))
+        );
+
+        assert!(tracker.register_failure("stream-1"));
+        assert_eq!(tracker.begin_same_provider_retry(), None);
     }
 }

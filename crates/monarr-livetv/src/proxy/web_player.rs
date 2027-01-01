@@ -512,7 +512,7 @@ pub(crate) async fn virtual_web_response(bin: &str, body: Body) -> Response {
 
 enum Fmp4PipeSource {
     LiveChannel(TsSource),
-    VodResponse(reqwest::Response, PassthroughGuard),
+    VodResponse(Box<(reqwest::Response, PassthroughGuard)>),
     #[cfg(test)]
     Empty,
 }
@@ -680,7 +680,8 @@ async fn spawn_ffmpeg_fmp4_response_with_timeouts(
                     }
                 }
             }
-            Fmp4PipeSource::VodResponse(mut resp, guard) => {
+            Fmp4PipeSource::VodResponse(boxed) => {
+                let (mut resp, guard) = *boxed;
                 let kick = guard.kick_token();
                 loop {
                     tokio::select! {
@@ -1149,7 +1150,7 @@ async fn open_vod_watch_stream(
         &args,
         transcode_permit,
         remux_permit,
-        Fmp4PipeSource::VodResponse(resp, guard),
+        Fmp4PipeSource::VodResponse(Box::new((resp, guard))),
     )
     .await
 }

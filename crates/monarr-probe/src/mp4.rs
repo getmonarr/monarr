@@ -236,35 +236,82 @@ fn non_aac_audio_channels(id: &[u8; 4], entry: &[u8]) -> Option<u8> {
     from_box.or_else(|| sample_entry_channels(entry))
 }
 
-fn stream(track: &[u8], index: usize) -> Option<Value> {
-    let media = atoms(single(&atoms(track)?, b"mdia")?)?;
-    let handler = single(&media, b"hdlr")?.get(8..12)?;
-    let minf = atoms(single(&media, b"minf")?)?;
-    let stbl = atoms(single(&minf, b"stbl")?)?;
-    let stsd = single(&stbl, b"stsd")?;
-    if u32_at(stsd, 4)? != 1 {
-        return None;
+enum TrackParse {
+    Stream(Value),
+    Skip,
+    Malformed,
+}
+
+#[cfg(test)]
+impl TrackParse {
+    fn unwrap(self) -> Value {
+        match self {
+            Self::Stream(v) => v,
+            _ => panic!("expected TrackParse::Stream"),
+        }
     }
-    let entries = atoms(stsd.get(8..)?)?;
+}
+
+fn stream(track: &[u8], index: usize) -> TrackParse {
+    let Some(track_atoms) = atoms(track) else {
+        return TrackParse::Malformed;
+    };
+    let Some(media) = single(&track_atoms, b"mdia").and_then(atoms) else {
+        return TrackParse::Malformed;
+    };
+    let Some(handler) = single(&media, b"hdlr").and_then(|h| h.get(8..12)) else {
+        return TrackParse::Malformed;
+    };
+    let Some(minf) = single(&media, b"minf").and_then(atoms) else {
+        return TrackParse::Malformed;
+    };
+    let Some(stbl) = single(&minf, b"stbl").and_then(atoms) else {
+        return TrackParse::Malformed;
+    };
+    let Some(stsd) = single(&stbl, b"stsd") else {
+        return TrackParse::Malformed;
+    };
+    let Some(entry_count) = u32_at(stsd, 4) else {
+        return TrackParse::Malformed;
+    };
+    if entry_count != 1 {
+        return if matches!(handler, b"vide" | b"soun") {
+            TrackParse::Malformed
+        } else {
+            TrackParse::Skip
+        };
+    }
+    let Some(entries) = stsd.get(8..).and_then(atoms) else {
+        return TrackParse::Malformed;
+    };
     let [(id, entry)] = entries.as_slice() else {
-        return None;
+        return if matches!(handler, b"vide" | b"soun") {
+            TrackParse::Malformed
+        } else {
+            TrackParse::Skip
+        };
     };
     let mut projection = match handler {
         b"vide" => {
             let codec = match id {
                 b"avc1" | b"avc3" => "h264",
-                b"hev1" | b"hvc1" => "hevc",
+                b"hev1" | b"hvc1" | b"dvhe" | b"dvh1" => "hevc",
                 b"av01" => "av1",
                 b"vp09" => "vp9",
                 b"mp4v" => "mpeg4",
-                _ => return None,
+                _ => return TrackParse::Skip,
             };
-            let wh = u32_at(entry, 24)?;
+            let Some(wh) = u32_at(entry, 24) else {
+                return TrackParse::Malformed;
+            };
             if entry.len() < 78 || wh >> 16 == 0 || wh & 0xffff == 0 {
-                return None;
+                return TrackParse::Malformed;
             }
             let mut video = json!({"codec_type": "video", "codec_name": codec, "width": wh >> 16, "height": wh & 0xffff});
-            for (name, data) in atoms(entry.get(78..)?)? {
+            let Some(child_atoms) = entry.get(78..).and_then(atoms) else {
+                return TrackParse::Malformed;
+            };
+            for (name, data) in child_atoms {
                 match &name {
                     b"colr" if matches!(data.get(..4), Some(b"nclc" | b"nclx")) => {
                         for (key, offset) in [
@@ -272,12 +319,13 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
                             ("color_transfer", 6),
                             ("color_space", 8),
                         ] {
-                            super::color_field(
-                                &mut video,
-                                key,
-                                u16::from_be_bytes(data.get(offset..offset + 2)?.try_into().ok()?)
-                                    as u64,
-                            );
+                            let Some(raw_bytes) = data.get(offset..offset + 2) else {
+                                return TrackParse::Malformed;
+                            };
+                            let Ok(pair) = raw_bytes.try_into() else {
+                                return TrackParse::Malformed;
+                            };
+                            super::color_field(&mut video, key, u16::from_be_bytes(pair) as u64);
                         }
                     }
                     b"hvcC" if data.len() >= 19 => {
@@ -300,17 +348,20 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
         }
         b"text" if id == b"text" => json!({"codec_type":"data","codec_name":"bin_data"}),
         b"soun" if id == b"mp4a" => {
-            let (rate, channels) = aac(entry, false)?;
+            let Some((rate, channels)) = aac(entry, false) else {
+                return TrackParse::Malformed;
+            };
             json!({"codec_type": "audio", "codec_name": "aac", "channels": channels, "sample_rate": rate.to_string()})
         }
         b"soun" => {
             let codec = match id {
                 b"ac-3" => "ac3",
                 b"ec-3" => "eac3",
+                b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => "dts",
                 b"Opus" => "opus",
                 b"fLaC" => "flac",
                 b"alac" => "alac",
-                _ => return None,
+                _ => return TrackParse::Skip,
             };
             let mut obj = json!({"codec_type": "audio", "codec_name": codec});
             if codec == "opus" {
@@ -337,18 +388,22 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
         b"sbtl" | b"text" if id == b"tx3g" => {
             json!({"codec_type": "subtitle", "codec_name": "mov_text"})
         }
-        _ => return None,
+        _ => return TrackParse::Skip,
     };
     projection["index"] = json!(index);
     if let Some(mdhd) = single(&media, b"mdhd") {
         if let Some(seconds) = duration(mdhd) {
             projection["duration"] = json!(format!("{seconds:.6}"));
             if let Some(stsz) = single(&stbl, b"stsz") {
-                let size = u32_at(stsz, 4)?;
-                let count = u32_at(stsz, 8)? as u64;
+                let Some(size) = u32_at(stsz, 4) else {
+                    return TrackParse::Malformed;
+                };
+                let Some(count) = u32_at(stsz, 8).map(u64::from) else {
+                    return TrackParse::Malformed;
+                };
                 let bytes = if size == 0 {
                     if stsz.len() as u64 != 12 + 4 * count {
-                        return None;
+                        return TrackParse::Malformed;
                     }
                     stsz[12..]
                         .as_chunks::<4>()
@@ -364,7 +419,9 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
                     projection["bit_rate"] =
                         json!(((bytes as f64 * 8.0 / seconds) as u64).to_string());
                     if handler == b"vide" {
-                        let scale = u32_at(mdhd, if mdhd[0] == 1 { 20 } else { 12 })?;
+                        let Some(scale) = u32_at(mdhd, if mdhd[0] == 1 { 20 } else { 12 }) else {
+                            return TrackParse::Malformed;
+                        };
                         let ticks = (seconds * scale as f64).round() as u64;
                         projection["avg_frame_rate"] =
                             json!(format!("{}/{}", count * scale as u64, ticks));
@@ -374,18 +431,29 @@ fn stream(track: &[u8], index: usize) -> Option<Value> {
         }
     }
     if let Some(mdhd) = single(&media, b"mdhd") {
-        let at = match mdhd.first()? {
+        let Some(ver) = mdhd.first() else {
+            return TrackParse::Malformed;
+        };
+        let at = match ver {
             0 => 20,
             1 => 32,
-            _ => return None,
+            _ => return TrackParse::Malformed,
         };
-        let code = u16::from_be_bytes(mdhd.get(at..at + 2)?.try_into().ok()?);
+        let Some(raw_lang) = mdhd.get(at..at + 2) else {
+            return TrackParse::Malformed;
+        };
+        let Ok(pair) = raw_lang.try_into() else {
+            return TrackParse::Malformed;
+        };
+        let code = u16::from_be_bytes(pair);
         let lang = [10, 5, 0].map(|shift| (((code >> shift) & 31_u16) as u8) + 96);
         if lang.iter().all(u8::is_ascii_lowercase) {
-            projection["tags"]["language"] = json!(std::str::from_utf8(&lang).ok()?);
+            if let Ok(lang_str) = std::str::from_utf8(&lang) {
+                projection["tags"]["language"] = json!(lang_str);
+            }
         }
     }
-    Some(projection)
+    TrackParse::Stream(projection)
 }
 
 // Nero chapter lists store start times in units of 100 ns. Keep the
@@ -507,15 +575,27 @@ pub(super) fn metadata(file: &mut File, file_len: u64) -> Option<Value> {
             }
             movie_tags(&children, &mut result)?;
             let mut streams = Vec::new();
+            let mut track_idx = 0usize;
+            let mut skipped_any = false;
             for (tag, body) in children {
                 if &tag == b"trak" {
-                    if streams.len() >= 64 {
+                    if track_idx >= 64 {
                         return None;
                     }
-                    streams.push(stream(body, streams.len())?);
+                    match stream(body, track_idx) {
+                        TrackParse::Stream(s) => streams.push(s),
+                        TrackParse::Skip => skipped_any = true,
+                        TrackParse::Malformed => return None,
+                    }
+                    track_idx += 1;
                 }
             }
-            if streams.is_empty() {
+            if streams.is_empty()
+                || (skipped_any
+                    && !streams
+                        .iter()
+                        .any(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio"))))
+            {
                 return None;
             }
             result["streams"] = Value::Array(streams);
@@ -773,4 +853,62 @@ fn audio_language_retag_preserves_original_audio_and_full_track_digest_input() {
     let mut wav = tempfile::tempfile().unwrap();
     assert_eq!(mono_wav(&output, 0, &mut wav, || false).unwrap(), 32_000);
     assert!(original_s32(&input, 48_000, channels, 100, |_| {}, || false).is_err());
+}
+
+#[test]
+fn mp4_metadata_skips_auxiliary_timecode_and_cover_tracks_gracefully() {
+    use std::io::Write;
+
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gray-silence.mp4");
+    let raw = std::fs::read(&fixture).unwrap();
+    // Locate top-level `moov` box in fixture and append an auxiliary `tmcd` (QuickTime timecode) `trak`.
+    let mut pos = 0usize;
+    let mut patched = Vec::with_capacity(raw.len() + 256);
+    let mut added = false;
+    while pos < raw.len() {
+        let head_end = raw.len().min(pos + 16);
+        let (name, prefix, sz_u64) = header(&raw[pos..head_end], (raw.len() - pos) as u64).unwrap();
+        let sz = sz_u64 as usize;
+        if &name == b"moov" {
+            let mut hdlr_payload = vec![0u8; 24];
+            hdlr_payload[8..12].copy_from_slice(b"tmcd");
+            let mut stsd_payload = vec![0u8; 8];
+            stsd_payload[7] = 1;
+            let tmcd_entry = {
+                let b = vec![0u8; 16];
+                let mut e = ((8 + b.len()) as u32).to_be_bytes().to_vec();
+                e.extend_from_slice(b"tmcd");
+                e.extend_from_slice(&b);
+                e
+            };
+            stsd_payload.extend_from_slice(&tmcd_entry);
+            let box_wrap = |t: &[u8; 4], body: &[u8]| {
+                let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+                v.extend_from_slice(t);
+                v.extend_from_slice(body);
+                v
+            };
+            let stbl = box_wrap(b"stbl", &box_wrap(b"stsd", &stsd_payload));
+            let minf = box_wrap(b"minf", &stbl);
+            let mdia = box_wrap(b"mdia", &[box_wrap(b"hdlr", &hdlr_payload), minf].concat());
+            let aux_trak = box_wrap(b"trak", &mdia);
+            let mut new_moov_body = raw[pos + prefix..pos + sz].to_vec();
+            new_moov_body.extend_from_slice(&aux_trak);
+            patched.extend_from_slice(&box_wrap(b"moov", &new_moov_body));
+            added = true;
+        } else {
+            patched.extend_from_slice(&raw[pos..pos + sz]);
+        }
+        pos += sz;
+    }
+    assert!(added);
+    let mut tmp = tempfile::tempfile().unwrap();
+    tmp.write_all(&patched).unwrap();
+    let report =
+        metadata(&mut tmp, patched.len() as u64).expect("auxiliary tmcd track should be skipped");
+    let streams = report["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[0]["codec_name"], "h264");
+    assert_eq!(streams[1]["codec_name"], "aac");
 }

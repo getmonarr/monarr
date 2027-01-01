@@ -764,7 +764,7 @@ async fn native_packet_copy_router() {
     )
     .await;
     assert!(packets.len() >= 4 * 188 && packets.len() % 188 == 0);
-    assert!(packets.chunks_exact(188).all(|p| p[0] == 0x47));
+    assert!(packets.as_chunks::<188>().0.iter().all(|p| p[0] == 0x47));
     let sid = ts["session_id"].as_str().unwrap();
     fetch(&app, "POST", &format!("/media/hls/sessions/{sid}/stop"), "").await;
 
@@ -845,8 +845,9 @@ async fn native_packet_copy_router() {
     assert_eq!(audio.audio().unwrap().sample_rate, 48000);
     assert_eq!(audio.sample_count, 19);
 
-    // Stream index 2 is the second audio track. A non-keyframe seek must
-    // retain it while the video path changes from copy to encoding.
+    // Stream index 2 is the second audio track. Non-keyframe seeks snap to
+    // the preceding video IDR keyframe (`0.25 -> 0.0`, `0.55 -> 0.4`) with
+    // 0%-CPU packet copy while retaining the selected audio track.
     let alt = fetch(
         &app,
         "POST",
@@ -856,6 +857,7 @@ async fn native_packet_copy_router() {
     .await;
     let alt: serde_json::Value = serde_json::from_slice(&alt).unwrap();
     assert_eq!(alt["negotiation"]["audio_stream_index"], 2);
+    assert_eq!(alt["actual_start_secs"], 0.0);
     let sid = alt["session_id"].as_str().unwrap();
     let moved = fetch(
         &app,
@@ -865,16 +867,33 @@ async fn native_packet_copy_router() {
     )
     .await;
     let moved: serde_json::Value = serde_json::from_slice(&moved).unwrap();
+    assert_eq!(moved["actual_start_secs"], 0.0);
     let updated = moved["session_id"].as_str().unwrap();
     let bytes = capture_fragments(&app, "surround").await;
     let out = containr::mp4::Demuxer::open(std::io::Cursor::new(bytes)).unwrap();
-    assert_eq!(out.tracks()[0].sample_count, 6);
+    assert_eq!(out.tracks()[0].sample_count, 8);
     let audio = out.tracks()[1].audio().unwrap();
     assert_eq!((audio.channels, audio.sample_rate), (1, 44_100));
+
+    let moved2 = fetch(
+        &app,
+        "POST",
+        &format!("/media/hls/sessions/{updated}/seek"),
+        r#"{"position_secs":0.55}"#,
+    )
+    .await;
+    let moved2: serde_json::Value = serde_json::from_slice(&moved2).unwrap();
+    assert!((moved2["actual_start_secs"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    let updated2 = moved2["session_id"].as_str().unwrap();
+    let bytes2 = capture_fragments(&app, "surround").await;
+    let out2 = containr::mp4::Demuxer::open(std::io::Cursor::new(bytes2)).unwrap();
+    assert_eq!(out2.tracks()[0].sample_count, 4);
+    let audio2 = out2.tracks()[1].audio().unwrap();
+    assert_eq!((audio2.channels, audio2.sample_rate), (1, 44_100));
     fetch(
         &app,
         "POST",
-        &format!("/media/hls/sessions/{updated}/stop"),
+        &format!("/media/hls/sessions/{updated2}/stop"),
         "",
     )
     .await;

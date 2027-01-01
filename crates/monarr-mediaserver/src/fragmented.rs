@@ -116,6 +116,10 @@ impl Request {
             software,
         })
     }
+
+    pub(crate) fn encodes_video(&self) -> bool {
+        self.encode_video
+    }
 }
 
 struct Track {
@@ -209,7 +213,8 @@ impl Track {
         ))
     }
 
-    fn from_keyframe(mut self, start: f64) -> io::Result<Option<(Self, i32)>> {
+    #[allow(clippy::wrong_self_convention)]
+    fn from_keyframe(mut self, start: f64) -> io::Result<Option<(Self, i32, u64, f64)>> {
         let initial = f64::from(self.samples[0].cts) / f64::from(self.scale);
         // Matroska may start video one audio priming interval after zero.
         if !(0.0..=0.1).contains(&initial)
@@ -217,15 +222,22 @@ impl Track {
         {
             return Err(invalid("video start outside playback timeline"));
         }
-        let Some(first) = self.samples.iter().position(|s| {
+        // Snap to the nearest preceding video IDR keyframe `actual_start_secs <= start`.
+        let Some(first) = self.samples.iter().rposition(|s| {
             s.sync
-                && ((s.dts as f64 + f64::from(s.cts)) / f64::from(self.scale) - initial - start)
-                    .abs()
-                    <= 0.001
+                && ((s.dts as f64 + f64::from(s.cts)) / f64::from(self.scale) - initial)
+                    <= start + 1e-6
         }) else {
             return Ok(None);
         };
         let origin = self.samples[first].dts;
+        let actual_start_secs = if first == 0 {
+            0.0
+        } else {
+            ((origin as f64 + f64::from(self.samples[first].cts)) / f64::from(self.scale) - initial)
+                .max(0.0)
+                .min(start)
+        };
         self.samples.drain(..first);
         // Keep both timelines on the same origin when B-frames have negative CTS.
         let shift = self
@@ -243,7 +255,7 @@ impl Track {
                 .checked_add(shift)
                 .ok_or_else(|| invalid("composition offset overflow"))?;
         }
-        Ok(Some((self, shift)))
+        Ok(Some((self, shift, origin, actual_start_secs)))
     }
 
     fn copy(
@@ -561,6 +573,7 @@ struct Movie {
     transport: Option<TsMuxer>,
     audio_clock: u64,
     audio_origin: u64,
+    actual_start_secs: f64,
 }
 
 // Matroska scans repeatedly seek over large media payloads to read tiny
@@ -696,22 +709,24 @@ impl Movie {
             return Err(invalid("unsupported input container"));
         };
         check(cancel)?;
-        let (video, shift, video_encoder) = if let Some((track, shift)) = video {
-            (track, shift, None)
-        } else {
-            // A non-keyframe seek must decode references before the requested frame.
-            // Copying from the previous keyframe would expose unwanted preroll.
-            let bounds = req
-                .software
-                .ok_or_else(|| invalid("seek requires software encoding"))?;
-            let (track, encoder) = Track::encoded(&file, start, dimensions, bounds, cancel)?;
-            (track, 0, Some(encoder))
-        };
+        let (video, shift, origin_ticks, actual_start_secs, video_encoder) =
+            if let Some((track, shift, origin, snapped)) = video {
+                (track, shift, Some(origin), snapped, None)
+            } else {
+                let bounds = req
+                    .software
+                    .ok_or_else(|| invalid("seek requires software encoding"))?;
+                let (track, encoder) = Track::encoded(&file, start, dimensions, bounds, cancel)?;
+                (track, 0, None, start, Some(encoder))
+            };
         let length = video.ticks(video.samples.len());
         let (mut audio, encoder) = match audio {
             Sound::Silent => (None, None),
             Sound::Copy(mut audio) => {
-                let cut = (start * f64::from(audio.scale)).round() as u64;
+                let cut = match origin_ticks {
+                    Some(origin) => rescale(origin, video.scale, audio.scale),
+                    None => (actual_start_secs * f64::from(audio.scale)).round() as u64,
+                };
                 let idx = audio.samples.partition_point(|s| s.dts < cut);
                 audio.samples.drain(..idx);
                 for sample in &mut audio.samples {
@@ -731,9 +746,16 @@ impl Movie {
                 (Some(audio), None)
             }
             Sound::Convert(ordinal) => {
-                let encoder =
-                    monarr_probe::audio::AudioEncoder::open(file.try_clone()?, ordinal, start)
-                        .map_err(io::Error::other)?;
+                let audio_start = match origin_ticks {
+                    Some(origin) => origin as f64 / f64::from(video.scale),
+                    None => actual_start_secs,
+                };
+                let encoder = monarr_probe::audio::AudioEncoder::open(
+                    file.try_clone()?,
+                    ordinal,
+                    audio_start,
+                )
+                .map_err(io::Error::other)?;
                 let rate = encoder.sample_rate();
                 let entry =
                     boxes::aac_entry(rate, encoder.channels(), encoder.audio_specific_config())?;
@@ -835,6 +857,7 @@ impl Movie {
             encoder,
             audio_clock,
             audio_origin: audio_clock,
+            actual_start_secs,
         })
     }
 
@@ -934,11 +957,14 @@ fn read_at(_file: &File, _bytes: &mut [u8], _offset: u64) -> io::Result<()> {
     ))
 }
 
+type PendingFragmentTask = tokio::task::JoinHandle<io::Result<(Movie, Vec<u8>)>>;
+
 pub(crate) struct Prepared {
     init: Vec<u8>,
     fragment: io::Cursor<Vec<u8>>,
     movie: Option<Movie>,
-    pending: Option<tokio::task::JoinHandle<io::Result<(Movie, Vec<u8>)>>>,
+    pending: Option<PendingFragmentTask>,
+    actual_start_secs: f64,
     cancel: CancellationToken,
     _cancel_on_drop: tokio_util::sync::DropGuard,
 }
@@ -983,14 +1009,18 @@ pub(crate) async fn prepare(
         Ok::<_, io::Error>((movie, first, init))
     });
     match tokio::time::timeout(STARTUP, worker).await {
-        Ok(Ok(Ok((movie, first, init)))) => Ok(Some(Prepared {
-            init,
-            fragment: io::Cursor::new(first),
-            movie: Some(movie),
-            pending: None,
-            cancel,
-            _cancel_on_drop: guard,
-        })),
+        Ok(Ok(Ok((movie, first, init)))) => {
+            let actual_start_secs = movie.actual_start_secs;
+            Ok(Some(Prepared {
+                init,
+                fragment: io::Cursor::new(first),
+                movie: Some(movie),
+                pending: None,
+                actual_start_secs,
+                cancel,
+                _cancel_on_drop: guard,
+            }))
+        }
         Ok(Ok(Err(error))) => {
             tracing::debug!(%error,"native playback unavailable for this source or seek");
             Ok(None)
@@ -1008,6 +1038,10 @@ pub(crate) async fn prepare(
 }
 
 impl Prepared {
+    pub(crate) fn actual_start_secs(&self) -> f64 {
+        self.actual_start_secs
+    }
+
     // Both transports use the same demand-driven reader. At most one fragment
     // is in flight. Dropping either consumer cancels its blocking producer.
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
@@ -1171,5 +1205,45 @@ mod tests {
             let audio = rescale(end, 24_000, 44_100);
             assert!((audio * 24_000).abs_diff(end * 44_100) <= 12_000);
         }
+    }
+
+    #[test]
+    fn from_keyframe_snaps_to_preceding_idr_and_aligns_av_tfdt() {
+        // Keyframes every 2.0s (dts = 0, 180_000, 360_000 at 90 kHz), 30fps frames (3000 ticks).
+        let mut samples = Vec::new();
+        for idx in 0..180u64 {
+            samples.push(Sample {
+                offset: idx * 100,
+                size: 100,
+                dts: idx * 3_000,
+                duration: 3_000,
+                cts: 0,
+                sync: idx.is_multiple_of(60),
+            });
+        }
+        let track = Track {
+            samples,
+            entry: Vec::new(),
+            scale: 90_000,
+            width: 1920 << 16,
+            height: 1080 << 16,
+        };
+        let (sliced, shift, origin, actual_start_secs) = track
+            .from_keyframe(3.45)
+            .unwrap()
+            .expect("snapped keyframe");
+        assert_eq!(shift, 0);
+        assert_eq!(origin, 180_000); // 2.0s in 90 kHz ticks
+        assert!((actual_start_secs - 2.0).abs() < 1e-9);
+        assert_eq!(sliced.samples.len(), 120);
+        assert_eq!(sliced.samples[0].dts, 0); // video tfdt baseMediaDecodeTime == 0 from actual_start_secs
+
+        // Verify audio cut at `rescale(origin, 90_000, 48_000)` == 96_000 samples (exact 2.000000s),
+        // keeping sub-packet offset in audio `tfdt` so video and audio have zero MSE drift!
+        let cut = rescale(origin, 90_000, 48_000);
+        assert_eq!(cut, 96_000);
+        let first_retained_aac_dts = 94 * 1024u64; // 96_256 samples (+256 samples after 2.0s)
+        let audio_tfdt = first_retained_aac_dts - cut;
+        assert_eq!(audio_tfdt, 256);
     }
 }

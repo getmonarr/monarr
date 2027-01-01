@@ -17,6 +17,7 @@ use crate::input::Input;
 
 const MAX_PIXELS: usize = 4096 * 2304;
 
+#[derive(Clone)]
 pub(crate) struct Picture {
     pub width: u32,
     pub height: u32,
@@ -149,6 +150,22 @@ pub(crate) enum Video {
     Av1(Box<fabric_av1::Decoder>),
 }
 
+fn validate_avc_sps(nal: &NalUnit<'_>) -> Result<rust_h264::nal::SpsInfo> {
+    let sps = parse_sps_info(nal).map_err(|_| anyhow!("bad AVC sequence"))?;
+    ensure!(
+        sps.progressive
+            && sps.chroma_format == 1
+            && sps.bit_depth_luma == 8
+            && sps.bit_depth_chroma == 8
+            && sps.coded_width <= 4096
+            && sps.coded_height <= 4096
+            && u64::from(sps.coded_width) * u64::from(sps.coded_height) <= MAX_PIXELS as u64
+            && sps.reference_frames <= 16,
+        "unsupported AVC sequence"
+    );
+    Ok(sps)
+}
+
 impl Video {
     pub(crate) fn open(t: &Track) -> Result<Self> {
         Self::open_with_threads(t, opt::thread_budget())
@@ -169,23 +186,19 @@ impl Video {
                 };
                 let config = parse_avcc_config(data).map_err(|e| anyhow!("{e}"))?;
                 ensure!(
-                    config.sps_nals.len() == 1 && !config.pps_nals.is_empty(),
+                    !config.sps_nals.is_empty()
+                        && config.sps_nals.len() <= 32
+                        && !config.pps_nals.is_empty(),
                     "ambiguous AVC parameter sets"
                 );
-                let sps =
-                    parse_sps_info(&config.sps_nals[0]).map_err(|_| anyhow!("bad AVC sequence"))?;
-                ensure!(
-                    sps.progressive
-                        && sps.chroma_format == 1
-                        && sps.bit_depth_luma == 8
-                        && sps.bit_depth_chroma == 8
-                        && sps.coded_width <= 4096
-                        && sps.coded_height <= 4096
-                        && u64::from(sps.coded_width) * u64::from(sps.coded_height)
-                            <= MAX_PIXELS as u64
-                        && sps.reference_frames <= 16,
-                    "unsupported AVC sequence"
-                );
+                let mut sps_opt = None;
+                for sps_nal in &config.sps_nals {
+                    let parsed = validate_avc_sps(sps_nal)?;
+                    if sps_opt.is_none() {
+                        sps_opt = Some(parsed);
+                    }
+                }
+                let sps = sps_opt.context("missing AVC SPS")?;
                 let no_reorder = (sps.profile == 66
                     && sps.max_reorder_frames.is_none_or(|r| r == 0))
                     || sps.max_reorder_frames == Some(0);
@@ -239,7 +252,9 @@ impl Video {
                     rbsp_scratch: Vec::new(),
                 })
             }
-            (Some("V_MPEGH/ISO/HEVC"), _, _) | (_, Some(CodecConfig::Hevc(_)), _) => {
+            (Some("V_MPEGH/ISO/HEVC"), _, _)
+            | (_, Some(CodecConfig::Hevc(_)), _)
+            | (_, _, Some(b"hev1" | b"hvc1" | b"dvhe" | b"dvh1")) => {
                 let data = match t.codec_config() {
                     Some(CodecConfig::Hevc(v)) => v.as_slice(),
                     _ => private.context("missing HEVC configuration")?,
@@ -262,7 +277,7 @@ impl Video {
                     let head = rest.get(..3).context("truncated HEVC array")?;
                     let kind = head[0] & 63;
                     ensure!(
-                        (32..=34).contains(&kind) || matches!(kind, 39 | 40),
+                        (32..=40).contains(&kind) || kind == 62,
                         "unexpected HEVC header NAL"
                     );
                     let count = u16::from_be_bytes([head[1], head[2]]);
@@ -275,11 +290,21 @@ impl Video {
                                 .try_into()?,
                         ) as usize;
                         let bytes = rest.get(2..2 + size).context("truncated HEVC header")?;
-                        let nal = rust_h265::parse_nal(bytes).context("invalid HEVC header")?;
                         ensure!(
-                            bytes[0] >> 1 & 63 == kind && nal.nuh_layer_id == 0,
-                            "inconsistent HEVC layer"
+                            !bytes.is_empty() && (bytes[0] >> 1 & 63) == kind,
+                            "inconsistent HEVC header NAL type"
                         );
+                        if matches!(kind, 35..=38 | 62) {
+                            rest = &rest[2 + size..];
+                            continue;
+                        }
+                        let nal = rust_h265::parse_nal(bytes).context("invalid HEVC header")?;
+                        if (32..=34).contains(&kind) {
+                            ensure!(nal.nuh_layer_id == 0, "inconsistent HEVC layer");
+                        } else if nal.nuh_layer_id != 0 {
+                            rest = &rest[2 + size..];
+                            continue;
+                        }
                         dec.decode_nal(&nal)
                             .map_err(|e| anyhow!("HEVC header: {e:?}"))?;
                         rest = &rest[2 + size..];
@@ -325,13 +350,12 @@ impl Video {
                         }
                         let nal_ref_idc = (header >> 5) & 0x03;
                         let nal_unit_type = NalUnitType::from(header & 0x1F);
-                        ensure!(
-                            nal_unit_type != NalUnitType::Sps,
-                            "in-band AVC configuration"
-                        );
                         if !matches!(
                             nal_unit_type,
-                            NalUnitType::Pps | NalUnitType::Slice | NalUnitType::SliceIdr
+                            NalUnitType::Sps
+                                | NalUnitType::Pps
+                                | NalUnitType::Slice
+                                | NalUnitType::SliceIdr
                         ) {
                             return Ok(());
                         }
@@ -341,6 +365,9 @@ impl Video {
                             nal_unit_type,
                             rbsp,
                         };
+                        if nal_unit_type == NalUnitType::Sps {
+                            validate_avc_sps(&nal)?;
+                        }
                         decoder.decode_nal(&nal, emit)
                     })?;
                 } else {
@@ -363,7 +390,15 @@ impl Video {
                 };
                 if let Some(bytes) = packet {
                     opt::iter_length_prefixed_nals(bytes, *prefix, |raw| {
+                        let nal_type = (raw[0] >> 1) & 63;
+                        // Skip non-VCL delimiter/filler and Dolby Vision RPU (`UNSPEC62`) NALs.
+                        if matches!(nal_type, 35..=38 | 62) {
+                            return Ok(());
+                        }
                         let nal = rust_h265::parse_nal(raw).context("bad HEVC sample")?;
+                        if matches!(nal_type, 39 | 40) && nal.nuh_layer_id != 0 {
+                            return Ok(());
+                        }
                         ensure!(nal.nuh_layer_id == 0, "unsupported HEVC layer");
                         dec.decode_nal(&nal)
                             .map_err(|e| anyhow!("HEVC decode: {e:?}"))?;
@@ -1409,5 +1444,145 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Video::flush({codec:?}) failed: {e}"));
             assert_eq!(decoded, frames, "{codec:?}: decoded frame count mismatch");
         }
+    }
+
+    #[test]
+    fn tolerates_repeated_and_in_band_avc_and_hevc_parameter_sets() {
+        use crate::encode::{Codec, Settings, VideoEncoder};
+        use containr::FourCc;
+
+        let input = Input::open(File::open(gray_silence_path()).unwrap()).unwrap();
+        let template = input
+            .tracks()
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .cloned()
+            .unwrap();
+
+        // 1. AVC with repeated SPS in avcC AND in-band SPS+PPS prepended to IDR packet
+        let mut avc_enc = VideoEncoder::new(
+            32,
+            32,
+            Settings {
+                codec: Codec::Avc,
+                fps: (24, 1),
+                quality: None,
+                preset: Some("veryfast"),
+                bitrate: None,
+            },
+        )
+        .unwrap();
+        let pic = Picture {
+            width: 32,
+            height: 32,
+            depth: 8,
+            planes: [
+                vec![90u8; 32 * 32],
+                vec![128u8; 16 * 16],
+                vec![128u8; 16 * 16],
+            ],
+        };
+        let mut avc_pkts: Vec<Vec<u8>> = avc_enc
+            .push(Some(pic.clone()))
+            .unwrap()
+            .into_iter()
+            .chain(avc_enc.push(None).unwrap())
+            .map(|u| u.data)
+            .collect();
+        // Extract raw SPS and PPS bytes from avcC (`[1, profile, compat, level, 0xff, 0xe1, sps_len_hi, sps_len_lo, ...]`):
+        let avcc = &avc_enc.config;
+        let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+        let sps_bytes = avcc[8..8 + sps_len].to_vec();
+        let pps_off = 8 + sps_len;
+        let pps_len = u16::from_be_bytes([avcc[pps_off + 1], avcc[pps_off + 2]]) as usize;
+        let pps_bytes = avcc[pps_off + 3..pps_off + 3 + pps_len].to_vec();
+
+        // Build avcC with 2 repeated SPS entries (`numOfSequenceParameterSets = 2`)
+        let mut dup_avcc = Vec::new();
+        dup_avcc.extend_from_slice(&avcc[..5]);
+        dup_avcc.push(0xe0 | 2);
+        for _ in 0..2 {
+            dup_avcc.extend_from_slice(&(sps_bytes.len() as u16).to_be_bytes());
+            dup_avcc.extend_from_slice(&sps_bytes);
+        }
+        dup_avcc.extend_from_slice(&avcc[pps_off..]);
+
+        // Prepend length-prefixed in-band SPS + PPS directly onto packet 0
+        let mut inband_pkt = Vec::new();
+        for ps in [&sps_bytes, &pps_bytes] {
+            inband_pkt.extend_from_slice(&(ps.len() as u32).to_be_bytes());
+            inband_pkt.extend_from_slice(ps);
+        }
+        inband_pkt.extend_from_slice(&avc_pkts[0]);
+        avc_pkts[0] = inband_pkt;
+
+        let mut avc_track = template.clone();
+        avc_track.sample_count = 1;
+        avc_track.sample_entries[0].fourcc = FourCc(*b"avc1");
+        avc_track.sample_entries[0].codec_config = Some(CodecConfig::Avc(dup_avcc));
+        for threads in [1, 4] {
+            let mut dec = Video::open_with_threads(&avc_track, threads).unwrap();
+            let mut count = 0usize;
+            dec.push(Some(&avc_pkts[0]), &mut |p| {
+                p.validate()?;
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            dec.push(None, &mut |p| {
+                p.validate()?;
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // 2. HEVC with in-band VPS/SPS/PPS + Dolby Vision RPU (`UNSPEC62`) NAL
+        let mut hevc_enc = VideoEncoder::new(
+            32,
+            32,
+            Settings {
+                codec: Codec::Hevc,
+                fps: (24, 1),
+                quality: None,
+                preset: Some("veryfast"),
+                bitrate: None,
+            },
+        )
+        .unwrap();
+        let mut hevc_pkts: Vec<Vec<u8>> = hevc_enc
+            .push(Some(pic))
+            .unwrap()
+            .into_iter()
+            .chain(hevc_enc.push(None).unwrap())
+            .map(|u| u.data)
+            .collect();
+        // Append a simulated DV RPU NAL (`nal_unit_type = 62` -> `(62 << 1) = 0x7c`, `0x01`)
+        let rpu_nal = [0x7cu8, 0x01, 0x19, 0x08, 0x00];
+        hevc_pkts[0].extend_from_slice(&(rpu_nal.len() as u32).to_be_bytes());
+        hevc_pkts[0].extend_from_slice(&rpu_nal);
+
+        let mut hevc_track = template;
+        hevc_track.sample_count = 1;
+        hevc_track.sample_entries[0].fourcc = FourCc(*b"dvh1");
+        hevc_track.sample_entries[0].codec_config = Some(CodecConfig::Hevc(hevc_enc.config));
+        let mut hevc_dec = Video::open(&hevc_track).unwrap();
+        let mut hevc_count = 0usize;
+        hevc_dec
+            .push(Some(&hevc_pkts[0]), &mut |p| {
+                p.validate()?;
+                hevc_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        hevc_dec
+            .push(None, &mut |p| {
+                p.validate()?;
+                hevc_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(hevc_count, 1);
     }
 }

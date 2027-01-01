@@ -40,6 +40,7 @@ struct ActiveDvrState {
 
 /// Note on a completed recording whose stream stopped before its end time.
 const ENDED_EARLY_NOTE: &str = "upstream stream ended before scheduled stop time";
+const DVR_RESUBSCRIBE_GRACE_WINDOW: Duration = Duration::from_secs(8);
 
 /// How long a yield request counts. A recording that still waits repeats it on every DVR tick.
 const YIELD_REQUEST_TTL: Duration = Duration::from_secs(45);
@@ -2107,9 +2108,9 @@ async fn run_dvr_capture_and_remux(
         _ = app_cancel.cancelled() => {
             return Err(MonarrError::Internal("recording interrupted by shutdown".into()));
         }
-        res = engine.hub().subscribe_channel(&channel, &profile, client) => {
+        res = engine.hub().subscribe_channel(&channel, &profile, client.clone()) => {
             match res? {
-                SubscribeOutcome::Stream(h) => *h,
+                SubscribeOutcome::Stream(h) => Some(*h),
                 SubscribeOutcome::Redirect(_) => {
                     return Err(MonarrError::Policy(
                         "DVR cannot record from redirect-only stream profile".into(),
@@ -2137,7 +2138,10 @@ async fn run_dvr_capture_and_remux(
     let mut wall_tick = tokio::time::interval(Duration::from_secs(2));
     wall_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    loop {
+    'capture: loop {
+        let Some(active_handle) = handle.as_mut() else {
+            break 'capture;
+        };
         tokio::select! {
             biased;
             _ = app_cancel.cancelled() => {
@@ -2150,12 +2154,12 @@ async fn run_dvr_capture_and_remux(
             _ = user_stop.cancelled() => {
                 user_stopped = true;
                 debug!(recording_id = %rec.id, bytes_written, "DVR stopped early by user; proceeding to remux");
-                break;
+                break 'capture;
             }
             _ = wall_tick.tick() => {
                 let now = Utc::now().timestamp();
                 if now >= stop_at {
-                    break;
+                    break 'capture;
                 }
                 if now >= core_stop && is_yield_requested(&rec.id) {
                     // The end may have moved since the last reload (sports overtime).
@@ -2163,12 +2167,12 @@ async fn run_dvr_capture_and_remux(
                         core_stop = fresh.stop_utc;
                         if now >= core_stop {
                             info!(recording_id = %rec.id, "ending post-padding for the next recording");
-                            break;
+                            break 'capture;
                         }
                     }
                 }
             }
-            chunk_opt = handle.next_chunk() => {
+            chunk_opt = active_handle.next_chunk() => {
                 match chunk_opt {
                     Some(bytes) => {
                         file.write_all(&bytes)
@@ -2198,16 +2202,131 @@ async fn run_dvr_capture_and_remux(
                         }
                     }
                     None => {
-                        if Utc::now().timestamp() + 10 < stop_at {
-                            ended_early_eof = true;
+                        // Drop the dead stream handle first so client_count & upstream slot release promptly.
+                        handle = None;
+                        let now_ts = Utc::now().timestamp();
+                        if now_ts >= stop_at {
+                            break 'capture;
                         }
-                        break;
+                        let remaining_secs = u64::try_from((stop_at - now_ts).max(0)).unwrap_or(0);
+                        let grace = DVR_RESUBSCRIBE_GRACE_WINDOW.min(Duration::from_secs(remaining_secs));
+                        let deadline = tokio::time::Instant::now() + grace;
+                        let mut attempt = 0u32;
+                        let mut recovered_chunk: Option<bytes::Bytes> = None;
+
+                        while tokio::time::Instant::now() < deadline {
+                            let backoff_ms = 150u64.saturating_mul(1u64 << attempt.min(4)).min(1_500);
+                            attempt = attempt.saturating_add(1);
+                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            let wait = Duration::from_millis(backoff_ms).min(rem);
+                            if !wait.is_zero() {
+                                tokio::select! {
+                                    biased;
+                                    _ = app_cancel.cancelled() => {
+                                        let _ = file.flush().await;
+                                        let _ = file.sync_all().await;
+                                        drop(file);
+                                        return Err(MonarrError::Internal("recording interrupted by shutdown".into()));
+                                    }
+                                    _ = user_stop.cancelled() => {
+                                        user_stopped = true;
+                                        break 'capture;
+                                    }
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                            if Utc::now().timestamp() >= stop_at {
+                                break 'capture;
+                            }
+                            if !engine.hub().has_active_session(&channel.id, &profile.id).await
+                                && engine.config().dvr_preempt_live_viewers
+                            {
+                                if let Ok(sources) = engine.dvr_channel_sources(&channel.id).await {
+                                    let slot_free = sources.iter().any(|(src, max_conns)| {
+                                        engine.hub().has_available_provider_slot(&src.id, *max_conns)
+                                    });
+                                    if !slot_free {
+                                        for (src, max_conns) in sources.iter().filter(|(s, _)| s.dvr_preempt_live) {
+                                            if engine.hub().preempt_lowest_priority_for_source(&src.id).await.is_some() {
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_millis(500),
+                                                    engine.wait_for_provider_slot(&src.id, *max_conns),
+                                                ).await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let sub_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if sub_rem.is_zero() {
+                                break;
+                            }
+                            let sub_res = tokio::select! {
+                                biased;
+                                _ = app_cancel.cancelled() => {
+                                    let _ = file.flush().await;
+                                    let _ = file.sync_all().await;
+                                    drop(file);
+                                    return Err(MonarrError::Internal("recording interrupted by shutdown".into()));
+                                }
+                                _ = user_stop.cancelled() => {
+                                    user_stopped = true;
+                                    break 'capture;
+                                }
+                                r = tokio::time::timeout(sub_rem, engine.hub().subscribe_channel(&channel, &profile, client.clone())) => r,
+                            };
+                            let Ok(Ok(SubscribeOutcome::Stream(mut new_h))) = sub_res else {
+                                continue;
+                            };
+                            let chunk_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if chunk_rem.is_zero() {
+                                break;
+                            }
+                            let first_chunk = tokio::select! {
+                                biased;
+                                _ = app_cancel.cancelled() => {
+                                    let _ = file.flush().await;
+                                    let _ = file.sync_all().await;
+                                    drop(file);
+                                    return Err(MonarrError::Internal("recording interrupted by shutdown".into()));
+                                }
+                                _ = user_stop.cancelled() => {
+                                    user_stopped = true;
+                                    break 'capture;
+                                }
+                                r = tokio::time::timeout(chunk_rem, new_h.next_chunk()) => r,
+                            };
+                            if let Ok(Some(first_bytes)) = first_chunk {
+                                info!(
+                                    recording_id = %rec.id,
+                                    attempt,
+                                    "DVR recording re-subscribed and resumed after transient hub disconnect"
+                                );
+                                handle = Some(*new_h);
+                                recovered_chunk = Some(first_bytes);
+                                break;
+                            }
+                        }
+
+                        if let Some(first_bytes) = recovered_chunk {
+                            file.write_all(&first_bytes)
+                                .await
+                                .map_err(|e| MonarrError::Internal(format!("write DVR TS: {e}")))?;
+                            bytes_written = bytes_written
+                                .saturating_add(i64::try_from(first_bytes.len()).unwrap_or(0));
+                        } else {
+                            if Utc::now().timestamp() + 10 < stop_at {
+                                ended_early_eof = true;
+                            }
+                            break 'capture;
+                        }
                     }
                 }
             }
         }
         if Utc::now().timestamp() >= stop_at {
-            break;
+            break 'capture;
         }
     }
 
@@ -2702,7 +2821,11 @@ pub(crate) mod tests {
             let body = axum::body::to_bytes(body, 2 * 1024 * 1024).await.unwrap();
             assert!(!body.is_empty());
             assert_eq!(body.len() % 188, 0);
-            assert!(body.chunks_exact(188).all(|packet| packet[0] == 0x47));
+            assert!(body
+                .as_chunks::<188>()
+                .0
+                .iter()
+                .all(|packet| packet[0] == 0x47));
             if format == "mp4" {
                 for mode_transcode in [false, true] {
                     let response = try_open_playout_stream_response(

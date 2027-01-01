@@ -1,6 +1,7 @@
 pub mod external;
 mod fragmented;
 pub mod hls;
+mod jellyfin;
 pub mod playback_plan;
 mod reader;
 mod text_tracks;
@@ -12,7 +13,7 @@ pub use playback_plan::{
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -37,7 +38,7 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-const JELLYFIN_TICKS_PER_SEC: f64 = 10_000_000.0;
+pub(crate) const JELLYFIN_TICKS_PER_SEC: f64 = 10_000_000.0;
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 
 /// Validate a VAAPI render-node device path (strictly `/dev/dri/<single-safe-node>`).
@@ -83,31 +84,31 @@ fn default_vaapi_device_from_env() -> String {
 type FeedAccessPolicy = Arc<dyn Fn() -> Option<Vec<PathBuf>> + Send + Sync>;
 
 const KV_JELLYFIN_SERVER_ID: &str = "mediaserver.jellyfin.server_id.v1";
-const DEFAULT_JELLYFIN_ITEMS_LIMIT: usize = 100;
-const MAX_JELLYFIN_ITEMS_LIMIT: usize = 500;
+pub(crate) const DEFAULT_JELLYFIN_ITEMS_LIMIT: usize = 100;
+pub(crate) const MAX_JELLYFIN_ITEMS_LIMIT: usize = 500;
 const PROGRESSIVE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(15);
-const MAX_VISIBILITY_CACHE_ENTRIES: usize = 65_536;
-pub const JELLYFIN_COMPAT_SHIM_SCOPE: &str = "minimal_9_route_progress_item_shim";
+pub(crate) const VISIBILITY_CACHE_TTL: Duration = Duration::from_secs(15);
+pub(crate) const MAX_VISIBILITY_CACHE_ENTRIES: usize = 65_536;
+pub const JELLYFIN_COMPAT_SHIM_SCOPE: &str = "playback_complete_jellyfin_v1";
 pub const DLNA_UNSUPPORTED_NOTE: &str =
     "DLNA SSDP/SOAP discovery is unsupported in Monarr; disable enable_dlna or use HTTP/Jellyfin shim";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VisibilityCacheKey {
-    is_feed: bool,
-    dev: u64,
-    ino: u64,
-    size_bytes: u64,
-    path: PathBuf,
+pub(crate) struct VisibilityCacheKey {
+    pub(crate) is_feed: bool,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size_bytes: u64,
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Default)]
-struct VisibilityCacheState {
-    policy_epoch: u64,
-    raw_roots: Vec<PathBuf>,
-    raw_feed_roots: Option<Option<Vec<PathBuf>>>,
-    roots_cached_at: Option<(std::time::Instant, Vec<PathBuf>, Option<Vec<PathBuf>>)>,
-    entries: HashMap<VisibilityCacheKey, (std::time::Instant, bool)>,
+pub(crate) struct VisibilityCacheState {
+    pub(crate) policy_epoch: u64,
+    pub(crate) raw_roots: Vec<PathBuf>,
+    pub(crate) raw_feed_roots: Option<Option<Vec<PathBuf>>>,
+    pub(crate) roots_cached_at: Option<(std::time::Instant, Vec<PathBuf>, Option<Vec<PathBuf>>)>,
+    pub(crate) entries: HashMap<VisibilityCacheKey, (std::time::Instant, bool)>,
 }
 
 struct LiveMediaState {
@@ -119,19 +120,20 @@ struct LiveMediaState {
 pub struct MediaServerEngine {
     live: Arc<RwLock<LiveMediaState>>,
     policy_epoch: Arc<AtomicU64>,
-    visibility_cache: Arc<std::sync::Mutex<VisibilityCacheState>>,
+    pub(crate) visibility_cache: Arc<std::sync::Mutex<VisibilityCacheState>>,
     jellyfin_server_id: Arc<tokio::sync::OnceCell<String>>,
-    db: Database,
+    pub(crate) db: Database,
     http: reqwest::Client,
-    hls: Arc<HlsSessionManager>,
+    pub(crate) hls: Arc<HlsSessionManager>,
     playback_readers: Arc<AtomicUsize>,
-    auth_tokens: Arc<HashMap<String, Option<String>>>,
-    allow_anonymous: bool,
-    feed_access_policy: Option<FeedAccessPolicy>,
+    pub(crate) auth_tokens: Arc<HashMap<String, Option<String>>>,
+    pub(crate) jellyfin_sessions: Arc<RwLock<HashMap<String, jellyfin::JellyfinIssuedSession>>>,
+    pub(crate) allow_anonymous: bool,
+    pub(crate) feed_access_policy: Option<FeedAccessPolicy>,
     trusted_internal_headers: Arc<Vec<(String, String)>>,
     vaapi_device: String,
     hw_sw_fallback: bool,
-    admission: Option<SharedAdmissionController>,
+    pub(crate) admission: Option<SharedAdmissionController>,
     reader_fallback_sem: Arc<tokio::sync::Semaphore>,
     reader_pages: Option<reader::ReaderPagesConfig>,
 }
@@ -380,6 +382,7 @@ impl MediaServerEngine {
             hls,
             playback_readers: Arc::new(AtomicUsize::new(0)),
             auth_tokens: Arc::new(HashMap::new()),
+            jellyfin_sessions: Arc::new(RwLock::new(HashMap::new())),
             allow_anonymous: false,
             feed_access_policy: None,
             trusted_internal_headers: Arc::new(Vec::new()),
@@ -590,7 +593,7 @@ impl MediaServerEngine {
         self
     }
 
-    fn has_auth_tokens(&self) -> bool {
+    pub(crate) fn has_auth_tokens(&self) -> bool {
         !self.auth_tokens.is_empty()
     }
 
@@ -672,7 +675,7 @@ impl MediaServerEngine {
         }
     }
 
-    fn begin_playback(&self) -> PlaybackLease {
+    pub(crate) fn begin_playback(&self) -> PlaybackLease {
         self.playback_readers.fetch_add(1, Ordering::AcqRel);
         PlaybackLease(self.playback_readers.clone())
     }
@@ -702,7 +705,7 @@ impl MediaServerEngine {
         })
     }
 
-    async fn jellyfin_server_id(&self) -> String {
+    pub(crate) async fn jellyfin_server_id(&self) -> String {
         if let Some(id) = self.jellyfin_server_id.get() {
             return id.clone();
         }
@@ -757,7 +760,7 @@ impl MediaServerEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_hls_delivery_args_with_codec(
+    pub(crate) fn build_hls_delivery_args_with_codec(
         &self,
         input: &Path,
         start_secs: f64,
@@ -1132,12 +1135,89 @@ impl MediaServerEngine {
         {
             router = router
                 .route("/System/Info/Public", get(jellyfin_public_info))
-                .route("/Items", get(jellyfin_list_items))
+                .route("/System/Info", get(jellyfin::system_info_handler))
+                .route(
+                    "/System/Ping",
+                    get(jellyfin::system_ping_handler).post(jellyfin::system_ping_handler),
+                )
+                .route(
+                    "/Users/AuthenticateByName",
+                    post(jellyfin::authenticate_by_name_handler),
+                )
+                .route("/Users/Public", get(jellyfin::users_public_handler))
+                .route("/Users/Me", get(jellyfin::users_me_handler))
+                .route("/Users/{uid}", get(jellyfin::users_by_id_handler))
+                .route("/UserViews", get(jellyfin::user_views_handler))
+                .route("/Users/{uid}/Views", get(jellyfin::users_uid_views_handler))
+                .route("/Items", get(jellyfin::list_items_handler))
+                .route("/Users/{uid}/Items", get(jellyfin::user_list_items_handler))
                 .route("/Items/Resume", get(resume_items_handler))
                 .route("/Users/{uid}/Items/Resume", get(user_resume_items_handler))
                 .route(
+                    "/Users/{uid}/Items/Latest",
+                    get(jellyfin::user_latest_items_handler),
+                )
+                .route("/Items/{id}", get(jellyfin::get_item_handler))
+                .route(
+                    "/Users/{uid}/Items/{id}",
+                    get(jellyfin::user_get_item_handler),
+                )
+                .route(
+                    "/Shows/{series_id}/Seasons",
+                    get(jellyfin::show_seasons_handler),
+                )
+                .route(
+                    "/Shows/{series_id}/Episodes",
+                    get(jellyfin::show_episodes_handler),
+                )
+                .route("/Shows/NextUp", get(jellyfin::shows_next_up_handler))
+                .route(
+                    "/Items/{id}/PlaybackInfo",
+                    get(jellyfin::playback_info_handler).post(jellyfin::playback_info_handler),
+                )
+                .route(
+                    "/Users/{uid}/Items/{id}/PlaybackInfo",
+                    get(jellyfin::user_playback_info_handler)
+                        .post(jellyfin::user_playback_info_handler),
+                )
+                .route(
+                    "/Items/{id}/Images/{image_type}",
+                    get(jellyfin::item_image_handler),
+                )
+                .route(
+                    "/Items/{id}/Images/{image_type}/{index}",
+                    get(jellyfin::item_image_index_handler),
+                )
+                .route(
+                    "/Videos/{id}/master.m3u8",
+                    get(jellyfin::video_master_m3u8_handler),
+                )
+                .route(
+                    "/Videos/{id}/main.m3u8",
+                    get(jellyfin::video_main_m3u8_handler),
+                )
+                .route("/Audio/{id}/stream", get(jellyfin::audio_stream_handler))
+                .route("/Audio/{id}/universal", get(jellyfin::audio_stream_handler))
+                .route(
+                    "/Videos/{id}/Trickplay/{width}/{resource}",
+                    get(jellyfin::trickplay_resource_handler),
+                )
+                .route(
+                    "/Sessions/Playing",
+                    post(jellyfin::sessions_playing_start_handler),
+                )
+                .route(
                     "/Sessions/Playing/Progress",
                     post(jellyfin_playing_progress_handler),
+                )
+                .route(
+                    "/Sessions/Playing/Stopped",
+                    post(jellyfin::sessions_playing_stopped_handler),
+                )
+                .route(
+                    "/Users/{uid}/PlayedItems/{id}",
+                    post(jellyfin::mark_item_played_handler)
+                        .delete(jellyfin::unmark_item_played_handler),
                 )
                 .route("/Sessions", get(jellyfin_list_sessions_handler))
                 .route(
@@ -1212,7 +1292,7 @@ fn push_hls_mux_args_ext(args: &mut Vec<String>, output_m3u8: &Path, fmp4: bool)
     args.push(output_m3u8.to_string_lossy().to_string());
 }
 
-fn jellyfin_type_for_parent(parent: Option<&CatalogItem>) -> &'static str {
+pub(crate) fn jellyfin_type_for_parent(parent: Option<&CatalogItem>) -> &'static str {
     match parent.map(|p| p.kind) {
         Some(monarr_core::MediaKind::Movie) | Some(monarr_core::MediaKind::Adult) => "Movie",
         Some(monarr_core::MediaKind::Tv) | Some(monarr_core::MediaKind::ChannelFeed) => "Episode",
@@ -1226,7 +1306,7 @@ fn jellyfin_type_for_parent(parent: Option<&CatalogItem>) -> &'static str {
     }
 }
 
-fn item_name_for_file(f: &MediaFileEntry, parent: Option<&CatalogItem>) -> String {
+pub(crate) fn item_name_for_file(f: &MediaFileEntry, parent: Option<&CatalogItem>) -> String {
     parent.map(|p| p.title.clone()).unwrap_or_else(|| {
         f.path
             .file_name()
@@ -1235,7 +1315,7 @@ fn item_name_for_file(f: &MediaFileEntry, parent: Option<&CatalogItem>) -> Strin
     })
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -1246,7 +1326,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
+pub(crate) fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -1266,7 +1346,7 @@ fn validate_uid(raw: &str) -> std::result::Result<String, Response> {
     Ok(trimmed.to_string())
 }
 
-fn parse_mediabrowser_field(header_val: &str, field_name: &str) -> Option<String> {
+pub(crate) fn parse_mediabrowser_field(header_val: &str, field_name: &str) -> Option<String> {
     let trimmed = header_val.trim();
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("mediabrowser ") && !lower.starts_with("emby ") {
@@ -1407,17 +1487,71 @@ fn extract_asserted_uid_headers(
     Ok(found)
 }
 
-fn verify_token<'a>(srv: &'a MediaServerEngine, presented: &str) -> Option<&'a Option<String>> {
-    let mut matched = None;
+fn percent_decode_query_val(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub(crate) fn extract_query_api_key(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("api_key") || k.eq_ignore_ascii_case("apikey") {
+            if let Some(decoded) = percent_decode_query_val(v) {
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_token_or_session(srv: &MediaServerEngine, presented: &str) -> Option<Option<String>> {
+    let mut matched: Option<Option<String>> = None;
     for (tok, bound_uid) in srv.auth_tokens.iter() {
         if ct_eq(tok.as_bytes(), presented.as_bytes()) {
-            matched = Some(bound_uid);
+            matched = Some(bound_uid.clone());
+        }
+    }
+    if srv.current_config().enable_jellyfin_compat {
+        let sessions = srv
+            .jellyfin_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        for (tok, sess) in sessions.iter() {
+            if ct_eq(tok.as_bytes(), presented.as_bytes()) && matched.is_none() {
+                matched = Some(Some(sess.uid.clone()));
+            }
         }
     }
     matched
 }
 
-fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
+pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
     const PROXY_HEADERS: &[&str] = &[
         "x-forwarded-for",
         "x-forwarded-host",
@@ -1443,27 +1577,36 @@ fn has_trusted_internal_header(srv: &MediaServerEngine, headers: &HeaderMap) -> 
     })
 }
 
-fn extract_authenticated_uid(
+pub(crate) fn extract_authenticated_uid_with_query(
     srv: &MediaServerEngine,
     headers: &HeaderMap,
+    query: Option<&str>,
     peer_ip: Option<IpAddr>,
 ) -> std::result::Result<Option<String>, Response> {
     let asserted_uid = extract_asserted_uid_headers(headers)?;
-    let presented_tok = extract_presented_token(headers)?;
+    let header_tok = extract_presented_token(headers)?;
+    let query_tok = if srv.current_config().enable_jellyfin_compat {
+        extract_query_api_key(query)
+    } else {
+        None
+    };
+    if let (Some(ref h), Some(ref q)) = (&header_tok, &query_tok) {
+        if !ct_eq(h.as_bytes(), q.as_bytes()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "conflicting authentication tokens" })),
+            )
+                .into_response());
+        }
+    }
+    let presented_tok = header_tok.or(query_tok);
 
     if has_trusted_internal_header(srv, headers) {
         return Ok(asserted_uid);
     }
 
-    if srv.has_auth_tokens() {
-        let Some(tok) = presented_tok else {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "authentication token required" })),
-            )
-                .into_response());
-        };
-        let Some(bound_uid) = verify_token(srv, &tok) else {
+    if let Some(ref tok) = presented_tok {
+        let Some(bound_uid) = verify_token_or_session(srv, tok) else {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "error": "invalid authentication token" })),
@@ -1472,7 +1615,7 @@ fn extract_authenticated_uid(
         };
         if let Some(expected_uid) = bound_uid {
             if let Some(ref claimed) = asserted_uid {
-                if claimed != expected_uid {
+                if claimed != &expected_uid {
                     return Err((
                         StatusCode::FORBIDDEN,
                         Json(serde_json::json!({ "error": "asserted user id does not match authenticated token" })),
@@ -1480,15 +1623,23 @@ fn extract_authenticated_uid(
                         .into_response());
                 }
             }
-            return Ok(Some(expected_uid.clone()));
+            return Ok(Some(expected_uid));
         }
         return Ok(asserted_uid);
+    }
+
+    if srv.has_auth_tokens() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "authentication token required" })),
+        )
+            .into_response());
     }
 
     // No tokens configured: fail closed unless explicitly opted in for direct loopback / tests.
     // Even with allow_anonymous=true, refuse non-loopback peers, proxy-forwarded requests,
     // and unverified user-identity or token assertions.
-    if asserted_uid.is_some() || presented_tok.is_some() {
+    if asserted_uid.is_some() {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -1528,12 +1679,42 @@ fn extract_authenticated_uid(
     Ok(None)
 }
 
+fn extract_authenticated_uid(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> std::result::Result<Option<String>, Response> {
+    extract_authenticated_uid_with_query(srv, headers, None, peer_ip)
+}
+
+pub(crate) fn require_authenticated_request_with_query(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+) -> std::result::Result<(), Response> {
+    extract_authenticated_uid_with_query(srv, headers, query, peer_ip).map(|_| ())
+}
+
+#[allow(dead_code)]
 fn require_authenticated_request(
     srv: &MediaServerEngine,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> std::result::Result<(), Response> {
-    extract_authenticated_uid(srv, headers, peer_ip).map(|_| ())
+    require_authenticated_request_with_query(srv, headers, None, peer_ip)
+}
+
+pub(crate) fn resolve_effective_uid_with_query(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    peer_ip: Option<IpAddr>,
+) -> std::result::Result<String, Response> {
+    Ok(
+        extract_authenticated_uid_with_query(srv, headers, query, peer_ip)?
+            .unwrap_or_else(|| "default".to_string()),
+    )
 }
 
 fn resolve_effective_uid(
@@ -1541,7 +1722,7 @@ fn resolve_effective_uid(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> std::result::Result<String, Response> {
-    Ok(extract_authenticated_uid(srv, headers, peer_ip)?.unwrap_or_else(|| "default".to_string()))
+    resolve_effective_uid_with_query(srv, headers, None, peer_ip)
 }
 
 /// Authenticate a reader viewer without permitting anonymous or global fallback identities.
@@ -1560,13 +1741,14 @@ pub(crate) fn resolve_reader_uid(
     }
 }
 
-fn resolve_profile_for_uid(
+pub(crate) fn resolve_profile_for_uid_with_query(
     srv: &MediaServerEngine,
     headers: &HeaderMap,
+    query: Option<&str>,
     peer_ip: Option<IpAddr>,
     requested_profile: Option<String>,
 ) -> std::result::Result<String, Response> {
-    match extract_authenticated_uid(srv, headers, peer_ip)? {
+    match extract_authenticated_uid_with_query(srv, headers, query, peer_ip)? {
         Some(auth_uid) => {
             if let Some(ref req_prof) = requested_profile {
                 if req_prof != &auth_uid {
@@ -1585,6 +1767,15 @@ fn resolve_profile_for_uid(
     }
 }
 
+fn resolve_profile_for_uid(
+    srv: &MediaServerEngine,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    requested_profile: Option<String>,
+) -> std::result::Result<String, Response> {
+    resolve_profile_for_uid_with_query(srv, headers, None, peer_ip, requested_profile)
+}
+
 fn is_safe_feed_root_spec(root: &Path) -> bool {
     if root.as_os_str().is_empty() || !root.is_absolute() {
         return false;
@@ -1597,7 +1788,7 @@ fn is_safe_feed_root_spec(root: &Path) -> bool {
     })
 }
 
-fn canonicalize_narrow_feed_root(root: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_narrow_feed_root(root: &Path) -> Option<PathBuf> {
     if !is_safe_feed_root_spec(root) {
         return None;
     }
@@ -1716,7 +1907,7 @@ async fn resolve_path_with_roots(
     })
 }
 
-async fn resolve_allowed_media_path_for_kind(
+pub(crate) async fn resolve_allowed_media_path_for_kind(
     srv: &MediaServerEngine,
     raw_path: &Path,
     kind: monarr_core::MediaKind,
@@ -1945,7 +2136,7 @@ fn revision_conflict_response() -> Response {
     )
 }
 
-fn verify_requested_revision(
+pub(crate) fn verify_requested_revision(
     requested: Option<&str>,
     entry: &MediaFileEntry,
     handle: &std::fs::File,
@@ -1962,7 +2153,7 @@ fn verify_requested_revision(
     Ok((internal_rev, token))
 }
 
-fn parse_csv_tokens(raw: Option<&str>, fallback: &[&str]) -> Vec<String> {
+pub(crate) fn parse_csv_tokens(raw: Option<&str>, fallback: &[&str]) -> Vec<String> {
     let Some(raw) = raw else {
         return fallback.iter().map(|s| (*s).to_string()).collect();
     };
@@ -2121,7 +2312,7 @@ impl StreamQuery {
 
 /// Prepare a verified descriptor for the encoder and return its revision with
 /// the input name that reads it. Fails closed where no descriptor name exists.
-fn verified_encoder_source(
+pub(crate) fn verified_encoder_source(
     entry: &MediaFileEntry,
     mut handle: std::fs::File,
 ) -> std::result::Result<(String, std::fs::File, &'static Path), Response> {
@@ -2140,7 +2331,7 @@ fn verified_encoder_source(
     Ok((revision, handle, Path::new(input)))
 }
 
-fn jellyfin_disabled_response() -> Response {
+pub(crate) fn jellyfin_disabled_response() -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({ "error": "Jellyfin compatibility API is disabled" })),
@@ -2148,7 +2339,7 @@ fn jellyfin_disabled_response() -> Response {
         .into_response()
 }
 
-fn hls_err_response(err: HlsError) -> Response {
+pub(crate) fn hls_err_response(err: HlsError) -> Response {
     let mut resp = match err {
         HlsError::Forbidden => (
             StatusCode::FORBIDDEN,
@@ -2266,7 +2457,7 @@ async fn jellyfin_public_info(State(srv): State<MediaServerEngine>) -> Response 
     .into_response()
 }
 
-fn media_file_visible_on_disk(file: &MediaFileEntry, canon_roots: &[PathBuf]) -> bool {
+pub(crate) fn media_file_visible_on_disk(file: &MediaFileEntry, canon_roots: &[PathBuf]) -> bool {
     if canon_roots.is_empty() {
         return false;
     }
@@ -2275,7 +2466,7 @@ fn media_file_visible_on_disk(file: &MediaFileEntry, canon_roots: &[PathBuf]) ->
     };
     if !meta.is_file() || file.size_bytes == 0 || meta.len() != file.size_bytes {
         return false;
-    }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2291,231 +2482,11 @@ fn media_file_visible_on_disk(file: &MediaFileEntry, canon_roots: &[PathBuf]) ->
 
 // Display metadata only, after the caller has authorized and selected the
 // response rows. A failed lookup must never grant or revoke media access.
-async fn display_file_badges(db: &Database, ids: &[String]) -> HashMap<String, MediaFileEntry> {
+pub(crate) async fn display_file_badges(
+    db: &Database,
+    ids: &[String],
+) -> HashMap<String, MediaFileEntry> {
     db.monarr_verified_files(ids).await.unwrap_or_default()
-}
-
-async fn jellyfin_list_items(
-    State(srv): State<MediaServerEngine>,
-    headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    Query(q): Query<ItemsQuery>,
-) -> Response {
-    if !srv.current_config().enable_jellyfin_compat {
-        return jellyfin_disabled_response();
-    }
-    if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
-        return resp;
-    }
-    let roots = srv.current_allowed_media_roots();
-    if roots.is_empty() && srv.feed_access_policy.is_none() {
-        return Json(serde_json::json!({
-            "TotalRecordCount": 0,
-            "Items": []
-        }))
-        .into_response();
-    }
-    let feed_roots_policy = srv.feed_access_policy.as_ref().map(|policy| policy());
-    let files = match srv.db.list_media_files(None).await {
-        Ok(files) => files,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let catalog = match srv.db.list_catalog_items(None).await {
-        Ok(catalog) => catalog,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let catalog_by_id: HashMap<&str, &CatalogItem> =
-        catalog.iter().map(|c| (c.id.as_str(), c)).collect();
-    let item_types_filter: Option<Vec<String>> = q.include_item_types.as_deref().map(|raw| {
-        raw.split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
-    let mut candidates: Vec<(MediaFileEntry, bool)> = files
-        .into_iter()
-        .filter_map(|f| {
-            let parent = catalog_by_id.get(f.catalog_item_id.as_str()).copied()?;
-            if parent.kind.is_restricted() {
-                return None;
-            }
-            if let Some(ref k) = q.kind {
-                if parent.kind.as_str() != k.as_str() {
-                    return None;
-                }
-            }
-            if let Some(ref pid) = q.parent_id {
-                if f.catalog_item_id != *pid {
-                    return None;
-                }
-            }
-            if let Some(ref types) = item_types_filter {
-                if !types.is_empty() {
-                    let jf_type = jellyfin_type_for_parent(Some(parent)).to_ascii_lowercase();
-                    if !types.iter().any(|t| t == &jf_type) {
-                        return None;
-                    }
-                }
-            }
-            Some((f, parent.kind == monarr_core::MediaKind::ChannelFeed))
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-    let epoch = srv.policy_epoch();
-    let vis_cache = Arc::clone(&srv.visibility_cache);
-    let visible = match tokio::task::spawn_blocking(move || {
-        let now = std::time::Instant::now();
-        let raw_roots_vec = (*roots).clone();
-        let (canon_roots, canon_feed_roots) = {
-            let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.policy_epoch != epoch
-                || guard.raw_roots != raw_roots_vec
-                || guard.raw_feed_roots != feed_roots_policy
-            {
-                guard.policy_epoch = epoch;
-                guard.raw_roots = raw_roots_vec.clone();
-                guard.raw_feed_roots = feed_roots_policy.clone();
-                guard.roots_cached_at = None;
-                guard.entries.clear();
-            }
-            if let Some((at, ref cr, ref cfr)) = guard.roots_cached_at {
-                if now.saturating_duration_since(at) < VISIBILITY_CACHE_TTL {
-                    (Some(cr.clone()), Some(cfr.clone()))
-                } else {
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            }
-        };
-        let (canon_roots, canon_feed_roots) = match (canon_roots, canon_feed_roots) {
-            (Some(cr), Some(cfr)) => (cr, cfr),
-            _ => {
-                let cr: Vec<PathBuf> = roots
-                    .iter()
-                    .filter_map(|r| std::fs::canonicalize(r).ok())
-                    .collect();
-                let cfr: Option<Vec<PathBuf>> = feed_roots_policy.as_ref().map(|opt| {
-                    opt.as_ref()
-                        .map(|raw| {
-                            raw.iter()
-                                .filter_map(|r| canonicalize_narrow_feed_root(r))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                });
-                let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.policy_epoch == epoch {
-                    guard.roots_cached_at = Some((now, cr.clone(), cfr.clone()));
-                }
-                (cr, cfr)
-            }
-        };
-
-        let mut updates: Vec<(VisibilityCacheKey, bool)> = Vec::new();
-        let mut out = Vec::with_capacity(candidates.len());
-        {
-            let guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (f, is_feed) in candidates {
-                let key = VisibilityCacheKey {
-                    is_feed,
-                    dev: f.dev,
-                    ino: f.ino,
-                    size_bytes: f.size_bytes,
-                    path: f.path.clone(),
-                };
-                let cached = guard.entries.get(&key).and_then(|(at, vis)| {
-                    (now.saturating_duration_since(*at) < VISIBILITY_CACHE_TTL).then_some(*vis)
-                });
-                let is_vis = if let Some(vis) = cached {
-                    vis
-                } else {
-                    let effective_roots = if is_feed {
-                        canon_feed_roots.as_deref().unwrap_or(&canon_roots)
-                    } else {
-                        &canon_roots
-                    };
-                    let vis = media_file_visible_on_disk(&f, effective_roots);
-                    updates.push((key, vis));
-                    vis
-                };
-                if is_vis {
-                    out.push(f);
-                }
-            }
-        }
-        if !updates.is_empty() {
-            let mut guard = vis_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.policy_epoch == epoch {
-                if guard.entries.len().saturating_add(updates.len()) > MAX_VISIBILITY_CACHE_ENTRIES
-                {
-                    guard.entries.retain(|_, (at, _)| {
-                        now.saturating_duration_since(*at) < VISIBILITY_CACHE_TTL
-                    });
-                    if guard.entries.len().saturating_add(updates.len())
-                        > MAX_VISIBILITY_CACHE_ENTRIES
-                    {
-                        guard.entries.clear();
-                    }
-                }
-                for (k, v) in updates {
-                    guard.entries.insert(k, (now, v));
-                }
-            }
-        }
-        out
-    })
-    .await
-    {
-        Ok(visible) => visible,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let total_record_count = visible.len();
-    let start = q.start_index.unwrap_or(0);
-    let limit = q
-        .limit
-        .unwrap_or(DEFAULT_JELLYFIN_ITEMS_LIMIT)
-        .min(MAX_JELLYFIN_ITEMS_LIMIT);
-    let page = visible.iter().skip(start).take(limit);
-    let ids: Vec<_> = page.clone().map(|f| f.id.clone()).collect();
-    let badges = display_file_badges(&srv.db, &ids).await;
-    let to_json = |f: &MediaFileEntry| {
-        let parent = catalog_by_id.get(f.catalog_item_id.as_str()).copied();
-        serde_json::json!({
-            "Id": f.id,
-            "Name": item_name_for_file(f, parent),
-            "Type": jellyfin_type_for_parent(parent),
-            "ProductionYear": parent.and_then(|p| p.year),
-            "Size": f.size_bytes,
-            "Quality": f.quality_label,
-            "monarrVerified": f.is_monarr_verified(&badges),
-            "StreamUrl": format!("/media/stream/{}", f.id),
-        })
-    };
-    let items: Vec<serde_json::Value> = page.map(to_json).collect();
-    Json(serde_json::json!({
-        "TotalRecordCount": total_record_count,
-        "Items": items
-    }))
-    .into_response()
 }
 
 async fn build_resume_items_response(
@@ -2633,6 +2604,7 @@ async fn home_resume_handler(
 
 async fn resume_items_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<ResumeQuery>,
@@ -2640,7 +2612,13 @@ async fn resume_items_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let profile = match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), q.profile) {
+    let profile = match resolve_profile_for_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+        q.profile,
+    ) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -2649,6 +2627,7 @@ async fn resume_items_handler(
 
 async fn user_resume_items_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(uid): AxumPath<String>,
@@ -2657,7 +2636,12 @@ async fn user_resume_items_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let auth_uid = match extract_authenticated_uid(&srv, &headers, extract_peer_ip(peer)) {
+    let auth_uid = match extract_authenticated_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+    ) {
         Ok(Some(u)) => u,
         Ok(None) => {
             return (
@@ -2793,6 +2777,7 @@ async fn update_progress_handler(
 
 async fn jellyfin_playing_progress_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<JellyfinPlayingProgress>,
@@ -2800,11 +2785,16 @@ async fn jellyfin_playing_progress_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    let profile_name =
-        match resolve_profile_for_uid(&srv, &headers, extract_peer_ip(peer), body.profile_name) {
-            Ok(p) => p,
-            Err(resp) => return resp,
-        };
+    let profile_name = match resolve_profile_for_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+        body.profile_name,
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let (entry, _, handle) = match open_playback_source(&srv, &body.item_id).await {
         Ok(source) => source,
         Err(resp) => return resp,
@@ -2871,6 +2861,7 @@ pub(crate) fn build_response(builder: axum::http::response::Builder, body: Body)
 
 async fn list_subtitles_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(id): AxumPath<String>,
@@ -2878,7 +2869,9 @@ async fn list_subtitles_handler(
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
+    if let Err(resp) =
+        require_authenticated_request_with_query(&srv, &headers, uri.query(), extract_peer_ip(peer))
+    {
         return resp;
     }
     let (entry, path, handle) = match open_playback_source(&srv, &id).await {
@@ -2908,15 +2901,27 @@ async fn list_subtitles_handler(
 
 async fn serve_subtitle_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    AxumPath((id, index)): AxumPath<(String, usize)>,
+    AxumPath((id, raw_index)): AxumPath<(String, String)>,
     Query(q): Query<RevisionQuery>,
 ) -> Response {
+    if let Some(idx_str) = raw_index.strip_suffix(".m3u8") {
+        let Ok(index) = idx_str.parse::<usize>() else {
+            return (StatusCode::BAD_REQUEST, "invalid subtitle track index").into_response();
+        };
+        return jellyfin::serve_video_subtitle_m3u8(srv, uri, headers, peer, id, index).await;
+    }
+    let Ok(index) = raw_index.parse::<usize>() else {
+        return (StatusCode::BAD_REQUEST, "invalid subtitle track index").into_response();
+    };
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
+    if let Err(resp) =
+        require_authenticated_request_with_query(&srv, &headers, uri.query(), extract_peer_ip(peer))
+    {
         return resp;
     }
     let (entry, path, handle) = match open_playback_source(&srv, &id).await {
@@ -2996,7 +3001,7 @@ fn extract_primary_video_codec(header: Option<&serde_json::Value>) -> Option<Str
     None
 }
 
-async fn plan_and_negotiate_from_verified_handle_with_mode(
+pub(crate) async fn plan_and_negotiate_from_verified_handle_with_mode(
     mut handle: std::fs::File,
     file_size: u64,
     session_bytes: u64,
@@ -3424,6 +3429,7 @@ async fn hls_start_handler(
                     "master_url": format!("/media/Videos/{id}/hls/master.m3u8"),
                     "reused": outcome.reused,
                     "position_secs": outcome.position_secs,
+                    "actual_start_secs": outcome.actual_start_secs,
                     "container": if fmp4 { "fmp4" } else { "mpegts" },
                     "audio_ordinal": negotiated.has_audio.then_some(audio_ordinal),
                     "negotiation": negotiated.summary(),
@@ -3437,6 +3443,7 @@ async fn hls_start_handler(
 
 async fn hls_master_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<RevisionQuery>,
     headers: HeaderMap,
@@ -3444,6 +3451,7 @@ async fn hls_master_handler(
 ) -> Response {
     serve_hls_segment(
         &srv,
+        uri.query(),
         &headers,
         extract_peer_ip(peer),
         &id,
@@ -3455,6 +3463,7 @@ async fn hls_master_handler(
 
 async fn hls_segment_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     AxumPath((id, segment)): AxumPath<(String, String)>,
     Query(q): Query<RevisionQuery>,
     headers: HeaderMap,
@@ -3462,6 +3471,7 @@ async fn hls_segment_handler(
 ) -> Response {
     serve_hls_segment(
         &srv,
+        uri.query(),
         &headers,
         extract_peer_ip(peer),
         &id,
@@ -3471,7 +3481,7 @@ async fn hls_segment_handler(
     .await
 }
 
-async fn verify_hls_session_grant(
+pub(crate) async fn verify_hls_session_grant(
     srv: &MediaServerEngine,
     uid: &str,
     media_file_id: &str,
@@ -3494,7 +3504,7 @@ async fn verify_hls_session_grant(
     }
 }
 
-async fn verify_hls_master_wait_grant(
+pub(crate) async fn verify_hls_master_wait_grant(
     srv: &MediaServerEngine,
     uid: &str,
     media_file_id: &str,
@@ -3542,6 +3552,7 @@ async fn verify_hls_master_wait_grant(
 
 async fn serve_hls_segment(
     srv: &MediaServerEngine,
+    query: Option<&str>,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     id: &str,
@@ -3551,7 +3562,7 @@ async fn serve_hls_segment(
     if let Err(resp) = require_playback_enabled(srv) {
         return resp;
     }
-    let uid = match resolve_effective_uid(srv, headers, peer_ip) {
+    let uid = match resolve_effective_uid_with_query(srv, headers, query, peer_ip) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -3672,13 +3683,19 @@ async fn serve_hls_segment(
 
 async fn list_hls_sessions_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
+    let uid = match resolve_effective_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+    ) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -3710,6 +3727,7 @@ async fn list_hls_sessions_handler(
 
 async fn inspect_hls_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
@@ -3717,7 +3735,12 @@ async fn inspect_hls_session_handler(
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
+    let uid = match resolve_effective_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+    ) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -3765,6 +3788,7 @@ fn parse_variant_key(raw: Option<&str>) -> (bool, usize, Option<&'static str>) {
 
 async fn seek_hls_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
@@ -3773,7 +3797,12 @@ async fn seek_hls_session_handler(
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
+    let uid = match resolve_effective_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+    ) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -3833,7 +3862,7 @@ async fn seek_hls_session_handler(
     }
 }
 
-async fn record_stopped_playback_history(
+pub(crate) async fn record_stopped_playback_history(
     srv: &MediaServerEngine,
     uid: &str,
     stopped: hls::StoppedPlayback,
@@ -3896,6 +3925,7 @@ async fn record_stopped_playback_history(
 
 async fn terminate_hls_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     AxumPath(session_id): AxumPath<String>,
@@ -3903,7 +3933,12 @@ async fn terminate_hls_session_handler(
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    let uid = match resolve_effective_uid(&srv, &headers, extract_peer_ip(peer)) {
+    let uid = match resolve_effective_uid_with_query(
+        &srv,
+        &headers,
+        uri.query(),
+        extract_peer_ip(peer),
+    ) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -3923,17 +3958,19 @@ async fn terminate_hls_session_handler(
 
 async fn jellyfin_list_sessions_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    list_hls_sessions_handler(State(srv), headers, peer).await
+    list_hls_sessions_handler(State(srv), uri, headers, peer).await
 }
 
 async fn jellyfin_inspect_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     path: AxumPath<String>,
@@ -3941,11 +3978,12 @@ async fn jellyfin_inspect_session_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    inspect_hls_session_handler(State(srv), headers, peer, path).await
+    inspect_hls_session_handler(State(srv), uri, headers, peer, path).await
 }
 
 async fn jellyfin_seek_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     path: AxumPath<String>,
@@ -3954,11 +3992,12 @@ async fn jellyfin_seek_session_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    seek_hls_session_handler(State(srv), headers, peer, path, body).await
+    seek_hls_session_handler(State(srv), uri, headers, peer, path, body).await
 }
 
 async fn jellyfin_terminate_session_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     path: AxumPath<String>,
@@ -3966,7 +4005,7 @@ async fn jellyfin_terminate_session_handler(
     if !srv.current_config().enable_jellyfin_compat {
         return jellyfin_disabled_response();
     }
-    terminate_hls_session_handler(State(srv), headers, peer, path).await
+    terminate_hls_session_handler(State(srv), uri, headers, peer, path).await
 }
 
 struct ProgressiveChildGuard {
@@ -4215,6 +4254,7 @@ fn progressive_response(
 
 async fn stream_media_handler(
     State(srv): State<MediaServerEngine>,
+    uri: Uri,
     method: axum::http::Method,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<StreamQuery>,
@@ -4224,7 +4264,9 @@ async fn stream_media_handler(
     if let Err(resp) = require_playback_enabled(&srv) {
         return resp;
     }
-    if let Err(resp) = require_authenticated_request(&srv, &headers, extract_peer_ip(peer)) {
+    if let Err(resp) =
+        require_authenticated_request_with_query(&srv, &headers, uri.query(), extract_peer_ip(peer))
+    {
         return resp;
     }
     let (entry, media_path, handle) = match open_playback_source(&srv, &id).await {
@@ -4363,7 +4405,7 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-struct PlaybackLease(Arc<AtomicUsize>);
+pub(crate) struct PlaybackLease(Arc<AtomicUsize>);
 
 impl Drop for PlaybackLease {
     fn drop(&mut self) {
@@ -4391,12 +4433,12 @@ struct VerifiedPlaybackCache {
     feed_roots: Option<Option<Vec<PathBuf>>>,
 }
 
-struct PlaybackAuthority {
-    srv: MediaServerEngine,
-    media_file_id: String,
-    expected_revision: String,
-    hls: Option<HlsPlaybackBinding>,
-    cache: Option<VerifiedPlaybackCache>,
+pub(crate) struct PlaybackAuthority {
+    pub(crate) srv: MediaServerEngine,
+    pub(crate) media_file_id: String,
+    pub(crate) expected_revision: String,
+    pub(crate) hls: Option<HlsPlaybackBinding>,
+    pub(crate) cache: Option<VerifiedPlaybackCache>,
 }
 
 type VerifyFuture = std::pin::Pin<
@@ -4739,7 +4781,7 @@ async fn serve_range_file(
     serve_open_range_file(f, path, range_hdr, None, None).await
 }
 
-async fn serve_open_range_file(
+pub(crate) async fn serve_open_range_file(
     mut f: tokio::fs::File,
     path: &Path,
     range_hdr: Option<&axum::http::HeaderValue>,
@@ -4807,7 +4849,7 @@ impl Module for MediaServerEngine {
     }
 
     fn description(&self) -> &'static str {
-        "Zero-rescan HTTP Range direct-play streamer, minimal 9-route Jellyfin progress/item shim, Web Player, optional ffmpeg HW transcode, and Plex refresh hooks (DLNA unsupported)"
+        "Zero-rescan HTTP Range direct-play streamer, playback-complete Jellyfin API surface, Web Player, optional ffmpeg HW transcode, and Plex refresh hooks (DLNA unsupported)"
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
@@ -12549,7 +12591,7 @@ mod tests {
         assert_eq!(st.jellyfin_compat_scope, JELLYFIN_COMPAT_SHIM_SCOPE);
         assert!(!st.dlna_supported);
         assert_eq!(st.dlna_status_note, Some(DLNA_UNSUPPORTED_NOTE));
-        assert!(srv.description().contains("minimal 9-route Jellyfin"));
+        assert!(srv.description().contains("playback-complete Jellyfin"));
     }
 }
 

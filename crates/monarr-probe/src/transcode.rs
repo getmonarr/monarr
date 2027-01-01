@@ -406,7 +406,7 @@ fn resize(mut pic: Picture, width: u16, height: u16) -> Result<Picture> {
     Ok(pic)
 }
 mod mux;
-mod tone;
+pub(crate) mod tone;
 
 /// One CPU recipe. An empty stream list retains every stream.
 pub struct Options {
