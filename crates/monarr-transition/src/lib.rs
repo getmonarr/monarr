@@ -10,6 +10,7 @@ pub mod harvesters;
 pub mod lidarr;
 pub mod parity;
 pub mod plan;
+pub mod quiescence;
 pub mod readarr;
 pub mod topology;
 pub mod types;
@@ -26,19 +27,22 @@ pub use dispatcharr::{
     new_dispatcharr_discovered_app, rollback_dispatcharr_import, DispatcharrCredentials,
     DispatcharrImportDiff, DispatcharrImportOutcome, DispatcharrRollbackOutcome,
 };
-pub use eligibility::{instance_capabilities, InstanceCapability};
+pub use eligibility::{instance_capabilities, join_url_base, InstanceCapability};
 pub use fence::{
     canonical_paths_overlap, collect_protected_resources, compute_fence_fingerprints,
-    compute_plan_digest, evaluate_cutover_exclusivity, normalize_canonical_root,
-    required_writer_ids_for_cutover, required_writer_ids_for_journal, revalidate_journal_for_write,
-    revalidate_journal_static_checks, validate_fence_observer_evidence, ExclusivityCheckInput,
-    ExclusivityVerdict, ExpectedPriorValues, ExternalHighWaterMark, ExternalHookClaim,
-    ExternalSchedulerClaim, FenceEvidenceInput, FenceEvidenceValidation, FenceFingerprints,
-    FenceValidationContext, FencedCutoverPlan, ObservedFenceRecord, ObservedWriterStatus,
-    ProtectedResourceClaim, ProtectedResourceGraph, ProtectedResourceId, ReadbackVerification,
-    ResourceConflict, ResourceConflictKind, ResourceEffect, ResourceSourceKind, StepOutcome,
-    StepStatus, WriterFenceJournal, WriterOwnershipState, WriterRuntimeState,
-    DEFAULT_MAX_FENCE_AGE_SECONDS, WRITER_FENCE_JOURNAL_KV_KEY,
+    compute_plan_digest, evaluate_cutover_exclusivity, is_local_quiescence_observer,
+    normalize_canonical_root, required_writer_ids_for_cutover, required_writer_ids_for_journal,
+    revalidate_journal_for_write, revalidate_journal_static_checks,
+    validate_fence_observer_evidence, ExclusivityCheckInput, ExclusivityVerdict,
+    ExpectedPriorValues, ExternalHighWaterMark, ExternalHookClaim, ExternalSchedulerClaim,
+    FenceEvidenceInput, FenceEvidenceValidation, FenceFingerprints, FenceValidationContext,
+    FencedCutoverPlan, ObservedFenceRecord, ObservedWriterStatus, ProtectedResourceClaim,
+    ProtectedResourceGraph, ProtectedResourceId, ReadbackVerification, ResourceConflict,
+    ResourceConflictKind, ResourceEffect, ResourceSourceKind, StepOutcome, StepStatus,
+    WriterFenceJournal, WriterOwnershipState, WriterRuntimeState,
+    DEFAULT_LOCAL_QUIESCENCE_REFRESH_SECONDS, DEFAULT_MAX_FENCE_AGE_SECONDS,
+    LOCAL_QUIESCENCE_OBSERVER_ID, LOCAL_QUIESCENCE_OBSERVER_KIND,
+    LOCAL_QUIESCENCE_VERIFICATION_METHOD, WRITER_FENCE_JOURNAL_KV_KEY,
 };
 pub use harvesters::{
     harvest_all_apps, is_strict_whitelist_domain, open_sqlite_snapshot, scrub_url_secrets,
@@ -49,6 +53,11 @@ pub use plan::{
     build_proxy_snippets_for_target, build_runbooks, build_transition_plan,
     build_transition_plan_with_options, catalog_proxy_snippets, module_config_key,
     preferred_default_backend,
+};
+pub use quiescence::{
+    local_baseline_high_water_mark, probe_local_arr_quiescence,
+    probe_local_arr_quiescence_with_options, LocalQuiescenceProbeOptions,
+    LocalQuiescenceProbeReport, LocalQuiescenceStatus, DEFAULT_LOCAL_QUIESCENCE_PROBE_TIMEOUT,
 };
 pub use topology::{analyze_topology, translate_container_path};
 pub use types::*;

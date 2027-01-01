@@ -28,16 +28,16 @@ use monarr_transition::{
     build_transition_plan_with_options, catalog_proxy_snippets, collect_protected_resources,
     collect_unresolved_secrets, compute_fence_fingerprints, compute_parity_scorecard,
     compute_plan_digest, discover_and_harvest, evaluate_cutover_exclusivity, instance_capabilities,
-    is_running_in_container, required_writer_ids_for_cutover, required_writer_ids_for_journal,
-    revalidate_journal_for_write, revalidate_journal_static_checks, scrub_url_secrets,
-    validate_fence_observer_evidence, CutoverDomain, CutoverOptions, CutoverReadiness,
-    CutoverRequest, CutoverResult, DiscoverRequest, DiscoveredApp, DiscoveryReport,
-    ExclusivityCheckInput, ExclusivityVerdict, ExpectedPriorValues, ExternalHighWaterMark,
-    FenceEvidenceInput, FenceFingerprints, FenceValidationContext, MonarrLiveSnapshot,
-    ObservedFenceRecord, ProtectedResourceClaim, ProtectedResourceGraph, ReadbackVerification,
-    RollbackResult, StepOutcome, StepStatus, TopologyReport, TransitionPhase,
-    TransitionPlanOptions, UpstreamAppKind, WriterFenceJournal, WriterOwnershipState,
-    WRITER_FENCE_JOURNAL_KV_KEY,
+    is_running_in_container, join_url_base, probe_local_arr_quiescence,
+    required_writer_ids_for_cutover, required_writer_ids_for_journal, revalidate_journal_for_write,
+    revalidate_journal_static_checks, scrub_url_secrets, validate_fence_observer_evidence,
+    CutoverDomain, CutoverOptions, CutoverReadiness, CutoverRequest, CutoverResult,
+    DiscoverRequest, DiscoveredApp, DiscoveryReport, ExclusivityCheckInput, ExclusivityVerdict,
+    ExpectedPriorValues, ExternalHighWaterMark, FenceEvidenceInput, FenceFingerprints,
+    FenceValidationContext, MonarrLiveSnapshot, ObservedFenceRecord, ProtectedResourceClaim,
+    ProtectedResourceGraph, ReadbackVerification, RollbackResult, StepOutcome, StepStatus,
+    TopologyReport, TransitionPhase, TransitionPlanOptions, UpstreamAppKind, WriterFenceJournal,
+    WriterOwnershipState, DEFAULT_LOCAL_QUIESCENCE_REFRESH_SECONDS, WRITER_FENCE_JOURNAL_KV_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -933,6 +933,16 @@ pub(crate) fn compute_unfenced_dual_writer_warnings(
     cfg: &MonarrConfig,
     journal: Option<&WriterFenceJournal>,
 ) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(j) = journal {
+        if j.ownership_state == WriterOwnershipState::UnresolvedHoldBothStopped {
+            if let Some(reason) = j.invalidation_reason.as_deref() {
+                if reason.contains("split-brain") || reason.contains("actively unfenced") {
+                    warnings.push(reason.to_string());
+                }
+            }
+        }
+    }
     let live_tv_writes =
         cfg.modules.media_tv && cfg.media.tv_automation_enabled && !cfg.media.tv_automation_dry_run;
     let live_movie_writes = cfg.modules.media_movies
@@ -946,7 +956,7 @@ pub(crate) fn compute_unfenced_dual_writer_warnings(
         || !(live_tv_writes || live_movie_writes || live_auto_import)
         || cfg.storage.media_roots.is_empty()
     {
-        return Vec::new();
+        return warnings;
     }
     let fence_active = journal.is_some_and(|j| {
         matches!(
@@ -955,13 +965,14 @@ pub(crate) fn compute_unfenced_dual_writer_warnings(
         )
     });
     if fence_active {
-        return Vec::new();
+        return warnings;
     }
     let source_ids: Vec<&str> = enabled_arr_sources.iter().map(|s| s.id.as_str()).collect();
-    vec![format!(
+    warnings.push(format!(
         "active *arr source(s) [{}] configured alongside writable Monarr media roots without an active transition:writer_fence_journal; fence or stop legacy *arr writers before enabling live imports/automation to prevent dual-writer races",
         source_ids.join(", ")
-    )]
+    ));
+    warnings
 }
 
 // One journal authorizes the entire session. Replacing it with proofs for only
@@ -1566,6 +1577,158 @@ fn fence_observer_hooks() -> &'static std::sync::RwLock<
     FENCE_OBSERVER_HOOKS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
+struct LocalQuiescenceRuntimeCache {
+    verified_binding: std::sync::RwLock<Option<(String, u64, std::time::Instant)>>,
+    refresh_inflight: std::sync::atomic::AtomicBool,
+    consecutive_read_timeouts: std::sync::atomic::AtomicUsize,
+    split_brain_reason: std::sync::RwLock<Option<(String, u64, String)>>,
+    refresh_interval: std::sync::RwLock<std::time::Duration>,
+    monitor_token: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+}
+
+impl LocalQuiescenceRuntimeCache {
+    fn new() -> Self {
+        Self {
+            verified_binding: std::sync::RwLock::new(None),
+            refresh_inflight: std::sync::atomic::AtomicBool::new(false),
+            consecutive_read_timeouts: std::sync::atomic::AtomicUsize::new(0),
+            split_brain_reason: std::sync::RwLock::new(None),
+            refresh_interval: std::sync::RwLock::new(std::time::Duration::from_secs(
+                DEFAULT_LOCAL_QUIESCENCE_REFRESH_SECONDS as u64,
+            )),
+            monitor_token: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn record_verified(&self, session_id: &str, generation: u64) {
+        if let Ok(mut guard) = self.verified_binding.write() {
+            *guard = Some((
+                session_id.to_string(),
+                generation,
+                std::time::Instant::now(),
+            ));
+        }
+        self.consecutive_read_timeouts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut sb) = self.split_brain_reason.write() {
+            *sb = None;
+        }
+    }
+
+    fn record_split_brain(&self, session_id: &str, generation: u64, reason: String) {
+        if let Ok(mut sb) = self.split_brain_reason.write() {
+            *sb = Some((session_id.to_string(), generation, reason));
+        }
+    }
+
+    fn clear_for_reset(&self) {
+        if let Ok(mut guard) = self.verified_binding.write() {
+            *guard = None;
+        }
+        self.consecutive_read_timeouts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut sb) = self.split_brain_reason.write() {
+            *sb = None;
+        }
+    }
+
+    fn split_brain_for(&self, session_id: &str, generation: u64) -> Option<String> {
+        self.split_brain_reason
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().cloned())
+            .and_then(|(s, gen, reason)| (s == session_id && gen == generation).then_some(reason))
+    }
+
+    fn current_interval(&self) -> std::time::Duration {
+        self.refresh_interval
+            .read()
+            .map(|g| *g)
+            .unwrap_or_else(|_| {
+                std::time::Duration::from_secs(DEFAULT_LOCAL_QUIESCENCE_REFRESH_SECONDS as u64)
+            })
+    }
+
+    fn is_refresh_due(&self, journal: &WriterFenceJournal) -> bool {
+        let interval = self.current_interval();
+        if let Ok(guard) = self.verified_binding.read() {
+            if let Some((ref s, gen, ts)) = *guard {
+                if s == &journal.session_id && gen == journal.generation {
+                    if ts.elapsed() < interval {
+                        // Also check persisted `verified_at` so simulated/backdated clocks trigger refresh.
+                        if let Some(ref obs) = journal.observed_fence {
+                            let age = (Utc::now() - obs.verified_at).num_milliseconds();
+                            if age >= 0 && (age as u128) < interval.as_millis() {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct QuiescenceRefreshInflightGuard(std::sync::Arc<LocalQuiescenceRuntimeCache>);
+
+impl Drop for QuiescenceRefreshInflightGuard {
+    fn drop(&mut self) {
+        self.0
+            .refresh_inflight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static LOCAL_QUIESCENCE_CACHES: std::sync::OnceLock<
+    std::sync::RwLock<
+        std::collections::HashMap<PathBuf, std::sync::Arc<LocalQuiescenceRuntimeCache>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn local_quiescence_cache_for(data_dir: &Path) -> std::sync::Arc<LocalQuiescenceRuntimeCache> {
+    let lock = LOCAL_QUIESCENCE_CACHES
+        .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    if let Ok(read_map) = lock.read() {
+        if let Some(existing) = read_map.get(data_dir) {
+            return std::sync::Arc::clone(existing);
+        }
+    }
+    let mut write_map = lock.write().unwrap_or_else(|e| e.into_inner());
+    std::sync::Arc::clone(
+        write_map
+            .entry(data_dir.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::new(LocalQuiescenceRuntimeCache::new())),
+    )
+}
+
+fn is_own_servarr_api_key_slot(kind: UpstreamAppKind, slot: &str) -> bool {
+    let low = slot.trim().to_ascii_lowercase();
+    match kind {
+        UpstreamAppKind::Sonarr => {
+            low == "web.sonarr_compat_api_key"
+                || (low.starts_with("web.sonarr_compat.") && low.ends_with(".api_key"))
+                || (low.starts_with("arr_sync.") && low.ends_with(".api_key"))
+        }
+        UpstreamAppKind::Radarr => {
+            low == "web.radarr_compat_api_key"
+                || (low.starts_with("web.radarr_compat.") && low.ends_with(".api_key"))
+                || (low.starts_with("arr_sync.") && low.ends_with(".api_key"))
+        }
+        UpstreamAppKind::Lidarr => {
+            low == "web.lidarr_compat_api_key"
+                || (low.starts_with("arr_sync.") && low.ends_with(".api_key"))
+        }
+        UpstreamAppKind::Prowlarr => {
+            low == "prowlarr.api_key" || (low.starts_with("arr_sync.") && low.ends_with(".api_key"))
+        }
+        _ => low.starts_with("arr_sync.") && low.ends_with(".api_key"),
+    }
+}
+
 fn scoped_hold_domains(
     disc: Option<&DiscoveryReport>,
     claims: Option<&[ProtectedResourceClaim]>,
@@ -1908,12 +2071,8 @@ impl MonarrRuntime {
                 continue;
             };
             let scrubbed = scrub_url_secrets(raw_url);
-            let probe_url = format!(
-                "{}{}{}",
-                scrubbed.trim_end_matches('/'),
-                app.url_base.as_deref().unwrap_or(""),
-                app.kind.ping_path()
-            );
+            let base = join_url_base(&scrubbed, app.url_base.as_deref());
+            let probe_url = format!("{}{}", base, app.kind.ping_path());
             if validate_http_url_with_policy(
                 &probe_url,
                 IpScopePolicy::AllowPrivateButBlockMetadata,
@@ -1937,6 +2096,652 @@ impl MonarrRuntime {
             }
         }
         Ok(())
+    }
+
+    async fn collect_app_api_keys(&self, apps: &[DiscoveredApp]) -> BTreeMap<String, SecretString> {
+        let mut vs = VaultSlotReader::new(&self.db, &self.vault);
+        let mut out = BTreeMap::new();
+        for app in apps {
+            let mut candidate_slots: Vec<String> = app
+                .vault_slots
+                .iter()
+                .filter(|s| is_own_servarr_api_key_slot(app.kind, s))
+                .cloned()
+                .collect();
+            let fallback_slots: Vec<String> = match app.kind {
+                UpstreamAppKind::Sonarr => vec![
+                    "web.sonarr_compat_api_key".into(),
+                    format!("arr_sync.{}.api_key", sanitize_slot_id(&app.id)),
+                ],
+                UpstreamAppKind::Radarr => vec![
+                    "web.radarr_compat_api_key".into(),
+                    format!("arr_sync.{}.api_key", sanitize_slot_id(&app.id)),
+                ],
+                UpstreamAppKind::Lidarr => vec![
+                    "web.lidarr_compat_api_key".into(),
+                    format!("arr_sync.{}.api_key", sanitize_slot_id(&app.id)),
+                ],
+                UpstreamAppKind::Prowlarr => vec![
+                    format!("arr_sync.{}.api_key", sanitize_slot_id(&app.id)),
+                    "prowlarr.api_key".into(),
+                ],
+                _ => vec![format!("arr_sync.{}.api_key", sanitize_slot_id(&app.id))],
+            };
+            for fb in fallback_slots {
+                if !candidate_slots.contains(&fb) {
+                    candidate_slots.push(fb);
+                }
+            }
+            for slot in candidate_slots {
+                if let Some(secret) = vs.open(&slot).await {
+                    out.insert(app.id.clone(), secret);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_local_quiescence_monitor_interval(&self, interval: std::time::Duration) {
+        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+        let mut guard = cache
+            .refresh_interval
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = interval.max(std::time::Duration::from_millis(10));
+    }
+
+    async fn persist_refreshed_local_quiescence_journal(
+        db: &Database,
+        expected_session_id: &str,
+        expected_generation: u64,
+        refreshed_fence: ObservedFenceRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<WriterFenceJournal>> {
+        let sess_id = expected_session_id.to_string();
+        db.with_conn(move |conn| {
+            use monarr_db::rusqlite::TransactionBehavior;
+            let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let Some(raw) = Self::read_optional_kv_tx(
+                &tx,
+                WRITER_FENCE_JOURNAL_KV_KEY,
+                "invalid writer fence journal",
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut stored: WriterFenceJournal = serde_json::from_value(raw)
+                .map_err(|e| MonarrError::Parse(format!("corrupt journal: {e}")))?;
+            if stored.session_id != sess_id
+                || stored.generation != expected_generation
+                || stored.ownership_state != WriterOwnershipState::SuccessorActive
+                || !stored.is_local_quiescence_fence()
+            {
+                return Ok(Some(stored));
+            }
+            stored.observed_fence = Some(refreshed_fence);
+            stored.updated_at = now;
+            let now_s = now.to_rfc3339();
+            Self::write_writer_fence_journal_tx(&tx, &stored, &now_s)?;
+            tx.commit().map_err(db_err)?;
+            Ok(Some(stored))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_detached_split_brain_hold(
+        db: &Database,
+        config: &std::sync::Arc<tokio::sync::RwLock<MonarrConfig>>,
+        live_web_cfg: &std::sync::Arc<tokio::sync::RwLock<monarr_core::config::WebConfig>>,
+        registry: &monarr_kernel::ModuleRegistry,
+        journal: &WriterFenceJournal,
+        disc: Option<&DiscoveryReport>,
+        current_fp: FenceFingerprints,
+        reason: &str,
+    ) {
+        let (hold_tv, hold_movies, hold_crossseed, hold_racer) = scoped_hold_domains(
+            disc,
+            Some(&journal.protected_resources),
+            Some(&journal.intended_owner),
+            false,
+        );
+        let patch_opt = {
+            let mut cfg = config.write().await;
+            let mut modules_obj = serde_json::Map::new();
+            let mut media_obj = serde_json::Map::new();
+            let mut patch_obj = serde_json::Map::new();
+            let mut disable_ids = Vec::new();
+            if hold_tv {
+                media_obj.insert("tv_automation_enabled".into(), json!(false));
+                media_obj.insert("tv_automation_dry_run".into(), json!(true));
+                if registry.is_compiled_sync(ModuleId::MediaTv) {
+                    modules_obj.insert("media_tv".into(), json!(false));
+                    disable_ids.push(ModuleId::MediaTv);
+                }
+            }
+            if hold_movies {
+                media_obj.insert("movie_automation_enabled".into(), json!(false));
+                media_obj.insert("movie_automation_dry_run".into(), json!(true));
+                if registry.is_compiled_sync(ModuleId::MediaMovies) {
+                    modules_obj.insert("media_movies".into(), json!(false));
+                    disable_ids.push(ModuleId::MediaMovies);
+                }
+            }
+            if hold_crossseed {
+                patch_obj.insert("crossseed".into(), json!({ "enabled_on_complete": false }));
+                if registry.is_compiled_sync(ModuleId::CrossSeed) {
+                    modules_obj.insert("crossseed".into(), json!(false));
+                    disable_ids.push(ModuleId::CrossSeed);
+                }
+            }
+            if hold_racer {
+                patch_obj.insert("racer".into(), json!({ "listen_only": true }));
+                if registry.is_compiled_sync(ModuleId::Racer) {
+                    modules_obj.insert("racer".into(), json!(false));
+                    disable_ids.push(ModuleId::Racer);
+                }
+            }
+            if !modules_obj.is_empty() {
+                patch_obj.insert("modules".into(), Value::Object(modules_obj));
+            }
+            if !media_obj.is_empty() {
+                patch_obj.insert("media".into(), Value::Object(media_obj));
+            }
+            let patch_val = Value::Object(patch_obj);
+            let _ = cfg.apply_json_patch(&patch_val);
+            *live_web_cfg.write().await = cfg.web.clone();
+            (patch_val, disable_ids)
+        };
+        for id in patch_opt.1 {
+            let _ = registry.set_enabled(id, false).await;
+        }
+        let sanitized = sanitize_config_patch_for_overlay(&patch_opt.0);
+        if sanitized.as_object().is_some_and(|m| !m.is_empty()) {
+            if let Ok(existing) = db.get_kv("runtime:config_overlay").await {
+                let mut overlay = existing
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({}));
+                merge_json_overlay(&mut overlay, &sanitized);
+                let _ = db.set_kv("runtime:config_overlay", &overlay).await;
+            }
+        }
+
+        let expected_sess = journal.session_id.clone();
+        let expected_gen = journal.generation;
+        let reason_owned = reason.to_string();
+        let fp_clone = current_fp;
+        let _ = db
+            .with_conn(move |conn| {
+                use monarr_db::rusqlite::TransactionBehavior;
+                let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                let Some(raw) = Self::read_optional_kv_tx(
+                    &tx,
+                    WRITER_FENCE_JOURNAL_KV_KEY,
+                    "invalid writer fence journal",
+                )?
+                else {
+                    return Ok(());
+                };
+                let mut stored: WriterFenceJournal = serde_json::from_value(raw)
+                    .map_err(|e| MonarrError::Parse(format!("corrupt journal: {e}")))?;
+                if stored.session_id != expected_sess
+                    || stored.generation != expected_gen
+                    || stored.ownership_state != WriterOwnershipState::SuccessorActive
+                {
+                    return Ok(());
+                }
+                let next_gen = stored.generation.saturating_add(1);
+                stored.generation = next_gen;
+                stored.ownership_state = WriterOwnershipState::UnresolvedHoldBothStopped;
+                stored.intended_owner = "none:unresolved_hold_both_stopped".into();
+                stored.invalidation_fingerprints = fp_clone;
+                stored.last_readback = None;
+                stored.invalidation_reason = Some(reason_owned.clone());
+                stored.updated_at = Utc::now();
+                stored.step_outcomes.push(StepOutcome {
+                    step_name: "local_quiescence_split_brain_hold".into(),
+                    phase: WriterOwnershipState::UnresolvedHoldBothStopped
+                        .as_str()
+                        .into(),
+                    generation: next_gen,
+                    status: StepStatus::Blocked,
+                    detail: reason_owned,
+                    recorded_at: Utc::now(),
+                });
+                let now_s = Utc::now().to_rfc3339();
+                Self::write_writer_fence_journal_tx(&tx, &stored, &now_s)?;
+                tx.commit().map_err(db_err)?;
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn run_detached_local_quiescence_tick(
+        db: &Database,
+        config: &std::sync::Arc<tokio::sync::RwLock<MonarrConfig>>,
+        live_web_cfg: &std::sync::Arc<tokio::sync::RwLock<monarr_core::config::WebConfig>>,
+        registry: &monarr_kernel::ModuleRegistry,
+        cache: &std::sync::Arc<LocalQuiescenceRuntimeCache>,
+        api_keys: &BTreeMap<String, SecretString>,
+    ) {
+        let Ok(Some(journal)) = db
+            .get_kv(WRITER_FENCE_JOURNAL_KV_KEY)
+            .await
+            .map(|opt| opt.and_then(|v| serde_json::from_value::<WriterFenceJournal>(v).ok()))
+        else {
+            return;
+        };
+        if journal.ownership_state != WriterOwnershipState::SuccessorActive
+            || !journal.is_local_quiescence_fence()
+        {
+            return;
+        }
+        let Ok(Some(sess)) = db.get_latest_transition_session().await else {
+            return;
+        };
+        let Ok(disc) = serde_json::from_value::<DiscoveryReport>(sess.discovery_json.clone())
+        else {
+            return;
+        };
+        let topo = analyze_topology(&disc);
+        let graph = collect_protected_resources(&disc, &topo);
+        let current_fp = {
+            let cfg = config.read().await;
+            Self::compute_runtime_fence_fingerprints(
+                &cfg,
+                &disc,
+                &topo,
+                &graph,
+                &journal.intended_owner,
+                journal.generation,
+                &journal.plan_digest,
+            )
+        };
+        let scoped_ids: HashSet<&str> = journal
+            .protected_resources
+            .iter()
+            .map(|r| r.app_id.as_str())
+            .collect();
+        let scoped_apps: Vec<DiscoveredApp> = disc
+            .apps
+            .iter()
+            .filter(|a| scoped_ids.contains(a.id.as_str()))
+            .cloned()
+            .collect();
+        if scoped_apps.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let report = probe_local_arr_quiescence(
+            &scoped_apps,
+            api_keys,
+            &journal.plan_digest,
+            journal.generation,
+            now,
+        )
+        .await;
+
+        if report.all_quiesced_or_stopped() {
+            let required_ids = required_writer_ids_for_journal(&journal);
+            let validation = validate_fence_observer_evidence(
+                &report.evidence,
+                &FenceValidationContext {
+                    expected_plan_digest: &journal.plan_digest,
+                    expected_generation: journal.generation,
+                    required_writer_ids: &required_ids,
+                    committed_fence: journal.observed_fence.as_ref(),
+                    committed_high_water_mark: journal.external_high_water_mark.as_ref(),
+                    now,
+                },
+            );
+            if let Ok((refreshed_fence, _)) = validation.into_result() {
+                let _ = Self::persist_refreshed_local_quiescence_journal(
+                    db,
+                    &journal.session_id,
+                    journal.generation,
+                    refreshed_fence,
+                    now,
+                )
+                .await;
+                cache.record_verified(&journal.session_id, journal.generation);
+                return;
+            }
+        }
+
+        if report.only_transient_read_timeouts {
+            let streak = cache
+                .consecutive_read_timeouts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if streak < 3 {
+                tracing::warn!(
+                    streak,
+                    session_id = %journal.session_id,
+                    "transient HTTP read timeout during background local *arr quiescence check; retaining lease until next poll"
+                );
+                return;
+            }
+        }
+
+        let details: Vec<String> = report
+            .evidence
+            .writer_statuses
+            .iter()
+            .filter(|st| !st.cannot_write)
+            .map(|st| {
+                st.detail.clone().unwrap_or_else(|| {
+                    format!("former writer '{}' is {:?}", st.writer_id, st.state)
+                })
+            })
+            .collect();
+        let reason = format!(
+            "split-brain detected by background local quiescence monitor: {}",
+            if details.is_empty() {
+                "retired *arr writer state unverifiable".to_string()
+            } else {
+                details.join("; ")
+            }
+        );
+        tracing::error!(reason = %reason, "holding protected Monarr writers stopped due to retired *arr split-brain");
+        cache.record_split_brain(&journal.session_id, journal.generation, reason.clone());
+        Self::apply_detached_split_brain_hold(
+            db,
+            config,
+            live_web_cfg,
+            registry,
+            &journal,
+            Some(&disc),
+            current_fp,
+            &reason,
+        )
+        .await;
+    }
+
+    fn trigger_off_path_local_quiescence_refresh(
+        &self,
+        api_keys: std::sync::Arc<BTreeMap<String, SecretString>>,
+    ) {
+        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+        if cache
+            .refresh_inflight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let guard = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&cache));
+        let db = self.db.clone();
+        let config = std::sync::Arc::clone(&self.config);
+        let live_web_cfg = std::sync::Arc::clone(&self.live_web_cfg);
+        let registry = self.registry.clone();
+        let cancel = self.core_cancel.clone();
+        tokio::spawn(async move {
+            let _inflight = guard;
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = Self::run_detached_local_quiescence_tick(
+                    &db,
+                    &config,
+                    &live_web_cfg,
+                    &registry,
+                    &cache,
+                    &api_keys,
+                ) => {}
+            }
+        });
+    }
+
+    async fn ensure_local_quiescence_monitor_started(&self, scoped_apps: &[DiscoveredApp]) {
+        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+        {
+            let mut tok_guard = cache
+                .monitor_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref existing) = *tok_guard {
+                if !existing.is_cancelled() {
+                    return;
+                }
+            }
+            *tok_guard = Some(self.core_cancel.clone());
+        }
+        let api_keys = std::sync::Arc::new(self.collect_app_api_keys(scoped_apps).await);
+        let db = self.db.clone();
+        let config = std::sync::Arc::clone(&self.config);
+        let live_web_cfg = std::sync::Arc::clone(&self.live_web_cfg);
+        let registry = self.registry.clone();
+        let cancel = self.core_cancel.clone();
+        let cache_clone = std::sync::Arc::clone(&cache);
+        let handle = tokio::spawn(async move {
+            loop {
+                let sleep_dur = cache_clone.current_interval();
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+                if cache_clone
+                    .refresh_inflight
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                let _inflight = QuiescenceRefreshInflightGuard(std::sync::Arc::clone(&cache_clone));
+                Self::run_detached_local_quiescence_tick(
+                    &db,
+                    &config,
+                    &live_web_cfg,
+                    &registry,
+                    &cache_clone,
+                    &api_keys,
+                )
+                .await;
+            }
+        });
+        self.register_core_task("transition_local_quiescence_monitor", handle)
+            .await;
+    }
+
+    /// Perform an explicit live local `*arr` quiescence check (used at startup, in
+    /// `transition_status`, and by health monitors) — refreshing `verified_at` when still
+    /// stopped/quiesced or enforcing `UnresolvedHoldBothStopped` immediately on split-brain.
+    pub(crate) async fn refresh_local_quiescence_fence_health(
+        &self,
+        fail_closed_on_timeout: bool,
+    ) -> Result<Option<WriterFenceJournal>> {
+        Box::pin(self.refresh_local_quiescence_fence_health_inner(fail_closed_on_timeout)).await
+    }
+
+    async fn refresh_local_quiescence_fence_health_inner(
+        &self,
+        fail_closed_on_timeout: bool,
+    ) -> Result<Option<WriterFenceJournal>> {
+        let Some(journal) = self.load_writer_fence_journal().await? else {
+            return Ok(None);
+        };
+        if journal.ownership_state != WriterOwnershipState::SuccessorActive
+            || !journal.is_local_quiescence_fence()
+        {
+            return Ok(Some(journal));
+        }
+        let sess = self.db.get_latest_transition_session().await?;
+        let Some(ref s) = sess else {
+            return Ok(Some(journal));
+        };
+        let disc: DiscoveryReport = serde_json::from_value(s.discovery_json.clone())
+            .map_err(|e| MonarrError::Parse(format!("corrupt discovery_json: {e}")))?;
+        let topo = analyze_topology(&disc);
+        let graph = collect_protected_resources(&disc, &topo);
+        let current_fp = {
+            let cfg = self.config.read().await;
+            Self::compute_runtime_fence_fingerprints(
+                &cfg,
+                &disc,
+                &topo,
+                &graph,
+                &journal.intended_owner,
+                journal.generation,
+                &journal.plan_digest,
+            )
+        };
+        if let Err(reason) = check_session_fence(&journal, &current_fp, Some(s)) {
+            self.enforce_hold_both_stopped(
+                &reason,
+                "local_quiescence_health_check",
+                &journal.session_id,
+                journal.generation.saturating_add(1),
+                "none:unresolved_hold_both_stopped",
+                &journal.actor,
+                &journal.plan_digest,
+                current_fp,
+                journal.observed_fence.clone(),
+                journal.external_high_water_mark.clone(),
+                journal.protected_resources.clone(),
+                journal.expected_prior_values.clone(),
+            )
+            .await?;
+            return Err(MonarrError::Policy(reason));
+        }
+
+        let scoped_ids: HashSet<&str> = journal
+            .protected_resources
+            .iter()
+            .map(|r| r.app_id.as_str())
+            .collect();
+        let scoped_apps: Vec<DiscoveredApp> = disc
+            .apps
+            .iter()
+            .filter(|a| scoped_ids.contains(a.id.as_str()))
+            .cloned()
+            .collect();
+        let api_keys = self.collect_app_api_keys(&scoped_apps).await;
+        let now = Utc::now();
+        let report = probe_local_arr_quiescence(
+            &scoped_apps,
+            &api_keys,
+            &journal.plan_digest,
+            journal.generation,
+            now,
+        )
+        .await;
+        let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+
+        if report.all_quiesced_or_stopped() {
+            let required_ids = required_writer_ids_for_journal(&journal);
+            let validation = validate_fence_observer_evidence(
+                &report.evidence,
+                &FenceValidationContext {
+                    expected_plan_digest: &journal.plan_digest,
+                    expected_generation: journal.generation,
+                    required_writer_ids: &required_ids,
+                    committed_fence: journal.observed_fence.as_ref(),
+                    committed_high_water_mark: journal.external_high_water_mark.as_ref(),
+                    now,
+                },
+            );
+            match validation.into_result() {
+                Ok((refreshed_fence, _)) => {
+                    let updated = Self::persist_refreshed_local_quiescence_journal(
+                        &self.db,
+                        &journal.session_id,
+                        journal.generation,
+                        refreshed_fence,
+                        now,
+                    )
+                    .await?;
+                    cache.record_verified(&journal.session_id, journal.generation);
+                    return Ok(updated);
+                }
+                Err(reason) => {
+                    self.enforce_hold_both_stopped(
+                        &reason,
+                        "local_quiescence_health_check",
+                        &journal.session_id,
+                        journal.generation.saturating_add(1),
+                        "none:unresolved_hold_both_stopped",
+                        &journal.actor,
+                        &journal.plan_digest,
+                        current_fp,
+                        journal.observed_fence.clone(),
+                        journal.external_high_water_mark.clone(),
+                        journal.protected_resources.clone(),
+                        journal.expected_prior_values.clone(),
+                    )
+                    .await?;
+                    return Err(MonarrError::Policy(reason));
+                }
+            }
+        }
+
+        if !fail_closed_on_timeout && report.only_transient_read_timeouts {
+            let streak = cache
+                .consecutive_read_timeouts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if streak < 3 {
+                tracing::warn!(
+                    streak,
+                    session_id = %journal.session_id,
+                    "transient HTTP read timeout during local *arr quiescence health check; retaining lease"
+                );
+                return Ok(Some(journal));
+            }
+        }
+
+        let details: Vec<String> = report
+            .evidence
+            .writer_statuses
+            .iter()
+            .filter(|st| !st.cannot_write)
+            .map(|st| {
+                st.detail.clone().unwrap_or_else(|| {
+                    format!("former writer '{}' is {:?}", st.writer_id, st.state)
+                })
+            })
+            .collect();
+        let reason = format!(
+            "split-brain detected: {}",
+            if details.is_empty() {
+                "retired *arr writer state unverifiable".to_string()
+            } else {
+                details.join("; ")
+            }
+        );
+        cache.record_split_brain(&journal.session_id, journal.generation, reason.clone());
+        self.enforce_hold_both_stopped(
+            &reason,
+            "local_quiescence_split_brain_hold",
+            &journal.session_id,
+            journal.generation.saturating_add(1),
+            "none:unresolved_hold_both_stopped",
+            &journal.actor,
+            &journal.plan_digest,
+            current_fp,
+            journal.observed_fence.clone(),
+            journal.external_high_water_mark.clone(),
+            journal.protected_resources.clone(),
+            journal.expected_prior_values.clone(),
+        )
+        .await?;
+        Err(MonarrError::Policy(reason))
     }
 
     async fn verify_cutover_readback(
@@ -2360,6 +3165,10 @@ impl MonarrRuntime {
     /// `UnresolvedHoldBothStopped` and disabling protected successor writer modules on
     /// stale, missing, interrupted, or restarted state.
     pub(crate) async fn revalidate_writer_fence_on_startup(&self) -> Result<()> {
+        Box::pin(self.revalidate_writer_fence_on_startup_inner()).await
+    }
+
+    async fn revalidate_writer_fence_on_startup_inner(&self) -> Result<()> {
         let journal = self.load_writer_fence_journal().await?;
         let sess = self.db.get_latest_transition_session().await?;
         let strict = self
@@ -2498,10 +3307,20 @@ impl MonarrRuntime {
                     }
                     Err(MonarrError::Policy(reason))
                 }
-                WriterOwnershipState::SuccessorActive => self
-                    .revalidate_writer_fence_before_write(None)
-                    .await
-                    .map(|_| ()),
+                WriterOwnershipState::SuccessorActive => {
+                    if j.is_local_quiescence_fence() {
+                        self.revalidate_writer_fence_before_write(None).await?;
+                        self.refresh_local_quiescence_fence_health(true).await?;
+                        let scoped_apps = self.scoped_apps_for_journal(&j).await;
+                        self.ensure_local_quiescence_monitor_started(&scoped_apps)
+                            .await;
+                        Ok(())
+                    } else {
+                        self.revalidate_writer_fence_before_write(None)
+                            .await
+                            .map(|_| ())
+                    }
+                }
             },
         }
     }
@@ -2616,6 +3435,13 @@ impl MonarrRuntime {
         &self,
         live_observer: Option<&FenceEvidenceInput>,
     ) -> Result<WriterFenceJournal> {
+        Box::pin(self.revalidate_writer_fence_before_write_inner(live_observer)).await
+    }
+
+    async fn revalidate_writer_fence_before_write_inner(
+        &self,
+        live_observer: Option<&FenceEvidenceInput>,
+    ) -> Result<WriterFenceJournal> {
         let Some(journal) = self.load_writer_fence_journal().await? else {
             return Err(MonarrError::Policy(
                 "No durable writer fence journal on record; both writers must remain stopped until independent fence verification completes".into(),
@@ -2704,17 +3530,27 @@ impl MonarrRuntime {
                 .iter()
                 .map(|r| r.app_id.as_str())
                 .collect();
-            let scoped_refs: Vec<&DiscoveredApp> = disc
-                .apps
+            disc.apps
                 .iter()
                 .filter(|a| scoped_ids.contains(a.id.as_str()))
-                .collect();
-            if let Err(err) = self.probe_former_endpoints_stopped(&scoped_refs).await {
-                let reason = err.to_string();
+                .cloned()
+                .collect()
+        } else {
+            self.scoped_apps_for_journal(&journal).await
+        };
+
+        if journal.is_local_quiescence_fence() && live_observer.is_none() {
+            // Hot protected-write path in local *arr quiescence mode:
+            // ZERO synchronous HTTP calls! Validate strictly against local/cached journal,
+            // fingerprints, and background-refreshed split-brain state, spawning an asynchronous
+            // non-blocking refresh off-path only when the background interval is due.
+            let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+            if let Some(sb_reason) = cache.split_brain_for(&journal.session_id, journal.generation)
+            {
                 let _ = self
                     .enforce_hold_both_stopped(
-                        &reason,
-                        "revalidate_former_endpoint_probe",
+                        &sb_reason,
+                        "revalidate_before_write_split_brain",
                         &journal.session_id,
                         journal.generation + 1,
                         "none:unresolved_hold_both_stopped",
@@ -2727,12 +3563,37 @@ impl MonarrRuntime {
                         journal.expected_prior_values.clone(),
                     )
                     .await;
-                return Err(err);
+                return Err(MonarrError::Policy(sb_reason));
             }
-            scoped_refs.into_iter().cloned().collect()
-        } else {
-            self.scoped_apps_for_journal(&journal).await
-        };
+
+            if let Err(reason) =
+                revalidate_journal_for_write(&journal, &current_fp, sess_id, None, Utc::now())
+            {
+                let _ = self
+                    .enforce_hold_both_stopped(
+                        &reason,
+                        "revalidate_before_write",
+                        &journal.session_id,
+                        journal.generation + 1,
+                        "none:unresolved_hold_both_stopped",
+                        &journal.actor,
+                        &journal.plan_digest,
+                        current_fp,
+                        journal.observed_fence.clone(),
+                        journal.external_high_water_mark.clone(),
+                        journal.protected_resources.clone(),
+                        journal.expected_prior_values.clone(),
+                    )
+                    .await;
+                return Err(MonarrError::Policy(reason));
+            }
+
+            if cache.is_refresh_due(&journal) && !scoped_apps.is_empty() {
+                let api_keys = std::sync::Arc::new(self.collect_app_api_keys(&scoped_apps).await);
+                self.trigger_off_path_local_quiescence_refresh(api_keys);
+            }
+            return Ok(journal);
+        }
 
         let resolved_live_observer = if live_observer.is_none() {
             let required_ids = required_writer_ids_for_journal(&journal);
@@ -2860,6 +3721,10 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_status_impl(&self) -> Result<Value> {
+        Box::pin(self.transition_status_inner()).await
+    }
+
+    async fn transition_status_inner(&self) -> Result<Value> {
         let mut sess = self.db.get_latest_transition_session().await?;
         let mut capabilities = Vec::new();
         let mut protected_graph = ProtectedResourceGraph::default();
@@ -2927,6 +3792,22 @@ impl MonarrRuntime {
                     if let Err(reason) = check_session_fence(j, &current_fp, Some(s)) {
                         j.ownership_state = WriterOwnershipState::UnresolvedHoldBothStopped;
                         j.invalidation_reason = Some(reason);
+                    } else if j.is_local_quiescence_fence() {
+                        match self.refresh_local_quiescence_fence_health(false).await {
+                            Ok(Some(refreshed)) => {
+                                *j = refreshed;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                if let Ok(Some(held)) = self.load_writer_fence_journal().await {
+                                    *j = held;
+                                } else {
+                                    j.ownership_state =
+                                        WriterOwnershipState::UnresolvedHoldBothStopped;
+                                    j.invalidation_reason = Some(err.to_string());
+                                }
+                            }
+                        }
                     } else {
                         let scoped_ids: HashSet<&str> = j
                             .protected_resources
@@ -3050,6 +3931,10 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_discover_impl(&self, req_val: Value) -> Result<Value> {
+        Box::pin(self.transition_discover_inner(req_val)).await
+    }
+
+    async fn transition_discover_inner(&self, req_val: Value) -> Result<Value> {
         // Discovery persists a new session and can replace vault entries.
         let _guard = self.try_acquire_transition_write_gate("transition_discover")?;
         self.ensure_mutations_allowed("transition_discover").await?;
@@ -3400,6 +4285,10 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_shadow_sync_impl(&self, req_val: Value) -> Result<Value> {
+        Box::pin(self.transition_shadow_sync_inner(req_val)).await
+    }
+
+    async fn transition_shadow_sync_inner(&self, req_val: Value) -> Result<Value> {
         // MCP and the CLI treat an omitted flag as preview. Only an explicit
         // boolean false may change local settings, snapshots or the session.
         let dry_run = match req_val.get("dry_run") {
@@ -3737,6 +4626,10 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_cutover_impl(&self, req_val: Value) -> Result<Value> {
+        Box::pin(self.transition_cutover_inner(req_val)).await
+    }
+
+    async fn transition_cutover_inner(&self, req_val: Value) -> Result<Value> {
         let review = MigrationReview::parse(&req_val)?;
         let control_meta = parse_cutover_control_meta(&req_val)?;
         let req = parse_cutover_request(req_val)?;
@@ -3812,6 +4705,22 @@ impl MonarrRuntime {
 
         let cutover_required_ids =
             required_writer_ids_for_cutover(&discovery, &graph, &cut_plan.domains);
+        let scoped_cutover_apps: Vec<DiscoveredApp> = discovery
+            .apps
+            .iter()
+            .filter(|app| {
+                cutover_required_ids.contains(app.id.trim())
+                    || app
+                        .kind
+                        .cutover_domain()
+                        .is_some_and(|d| cut_plan.domains.contains(&d))
+                    || (app.kind == UpstreamAppKind::Sonarr
+                        && cut_plan.config_patch["web"]["enable_sonarr_compat"] == true)
+                    || (app.kind == UpstreamAppKind::Radarr
+                        && cut_plan.config_patch["web"]["enable_radarr_compat"] == true)
+            })
+            .cloned()
+            .collect();
         let mut dry_run_observer_err: Option<String> = None;
         let observer_from_url = if control_meta.fence_evidence.is_none() {
             if let Some(ref url) = control_meta.observer_url {
@@ -3843,12 +4752,32 @@ impl MonarrRuntime {
         } else {
             None
         };
-        let effective_fence_evidence = control_meta
+        let explicit_external_evidence = control_meta
             .fence_evidence
             .as_ref()
             .or(observer_from_url.as_ref());
 
         if req.dry_run {
+            let local_preview_probe = if explicit_external_evidence.is_none()
+                && dry_run_observer_err.is_none()
+                && !scoped_cutover_apps.is_empty()
+            {
+                let api_keys = self.collect_app_api_keys(&scoped_cutover_apps).await;
+                Some(
+                    probe_local_arr_quiescence(
+                        &scoped_cutover_apps,
+                        &api_keys,
+                        &plan_digest,
+                        next_generation,
+                        Utc::now(),
+                    )
+                    .await
+                    .evidence,
+                )
+            } else {
+                None
+            };
+            let preview_evidence = explicit_external_evidence.or(local_preview_probe.as_ref());
             let live_preview = self.collect_live_snapshot().await.unwrap_or_default();
             let preview_scorecard = self.transition_scorecard(&discovery, &topology, &live_preview);
             let modules = self.registry.list().await;
@@ -3871,7 +4800,7 @@ impl MonarrRuntime {
                 modules: &modules,
                 scorecard: &preview_scorecard,
                 live_snapshot: &live_preview,
-                fence_evidence: effective_fence_evidence,
+                fence_evidence: preview_evidence,
                 previous_fingerprints: None,
                 current_fingerprints: &pre_fp,
                 expected_generation: Some(next_generation),
@@ -4025,10 +4954,29 @@ impl MonarrRuntime {
             }
         }
 
-        // Probe configured HTTP/RPC endpoints of former writers outside DB/config locks:
-        // a still-active endpoint blocks the switch regardless of stale local signals.
-        let selected_refs: Vec<&DiscoveredApp> = selected.apps.iter().collect();
-        self.probe_former_endpoints_stopped(&selected_refs).await?;
+        let local_cutover_probe = if explicit_external_evidence.is_some() {
+            // When external observer evidence is supplied, still ensure no former endpoint
+            // claimed stopped is actively responding unfenced.
+            let selected_refs: Vec<&DiscoveredApp> = selected.apps.iter().collect();
+            self.probe_former_endpoints_stopped(&selected_refs).await?;
+            None
+        } else {
+            // Default 1-click local *arr cutover: establish exclusivity directly via built-in
+            // local quiescence probing (stopped container/service OR API-verified quiescence).
+            let api_keys = self.collect_app_api_keys(&scoped_cutover_apps).await;
+            Some(
+                probe_local_arr_quiescence(
+                    &scoped_cutover_apps,
+                    &api_keys,
+                    &plan_digest,
+                    next_generation,
+                    Utc::now(),
+                )
+                .await
+                .evidence,
+            )
+        };
+        let effective_fence_evidence = explicit_external_evidence.or(local_cutover_probe.as_ref());
 
         let (pre_fingerprints, prior_values, prev_unrelated_snap) = {
             let cfg = self.config.read().await;
@@ -4380,6 +5328,8 @@ impl MonarrRuntime {
                             Some(&v),
                             &now_s,
                         )?;
+                    } else if journal_for_tx.is_local_quiescence_fence() {
+                        Self::restore_optional_kv_tx(&tx, FENCE_OBSERVER_URL_KV_KEY, None, &now_s)?;
                     }
                     Self::write_writer_fence_journal_tx(&tx, &journal_for_tx, &now_s)?;
                     Database::upsert_transition_session_tx(&tx, &sess_for_tx)?;
@@ -4425,6 +5375,13 @@ impl MonarrRuntime {
             }
         };
 
+        if committed_journal.is_local_quiescence_fence() {
+            let cache = local_quiescence_cache_for(&self.base_config.general.data_dir);
+            cache.record_verified(&committed_journal.session_id, committed_journal.generation);
+            self.ensure_local_quiescence_monitor_started(&scoped_cutover_apps)
+                .await;
+        }
+
         // External BitTorrent transfer migration is performed explicitly via `monarr bt-migrate`
         // or the `/api/v1/transfers/migrate` control plane.
         let transfer_migration = if req.migrate_non_whitelist_transfers {
@@ -4468,6 +5425,10 @@ impl MonarrRuntime {
     }
 
     pub(crate) async fn transition_rollback_impl(&self, req_val: Value) -> Result<Value> {
+        Box::pin(self.transition_rollback_inner(req_val)).await
+    }
+
+    async fn transition_rollback_inner(&self, req_val: Value) -> Result<Value> {
         let dry_run = req_val
             .get("dry_run")
             .and_then(Value::as_bool)
@@ -4935,6 +5896,7 @@ impl MonarrRuntime {
                 return Err(err);
             }
         };
+        local_quiescence_cache_for(&self.base_config.general.data_dir).clear_for_reset();
 
         #[cfg(feature = "indexers")]
         {
@@ -13591,5 +14553,600 @@ root_path = "/data/media/feeds"
             updated_at: Utc::now(),
         };
         assert!(compute_unfenced_dual_writer_warnings(&cfg, Some(&fenced)).is_empty());
+    }
+
+    struct ConfigurableMockServarr {
+        port: u16,
+        http_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        rss_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        auto_search_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        client_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        artificial_delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl ConfigurableMockServarr {
+        async fn start_on(port: u16, api_key: &'static str) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            let actual_port = listener.local_addr().unwrap().port();
+            let http_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let rss_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let auto_search_enabled =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let client_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let artificial_delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+            let hits_c = std::sync::Arc::clone(&http_hits);
+            let rss_c = std::sync::Arc::clone(&rss_enabled);
+            let auto_c = std::sync::Arc::clone(&auto_search_enabled);
+            let dc_c = std::sync::Arc::clone(&client_enabled);
+            let delay_c = std::sync::Arc::clone(&artificial_delay_ms);
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let rss = rss_c.load(std::sync::atomic::Ordering::SeqCst);
+                    let auto_s = auto_c.load(std::sync::atomic::Ordering::SeqCst);
+                    let dc = dc_c.load(std::sync::atomic::Ordering::SeqCst);
+                    let delay_ms = delay_c.load(std::sync::atomic::Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let low = req.to_ascii_lowercase();
+                        let expected_hdr = format!("x-api-key: {}", api_key.to_ascii_lowercase());
+                        let authed = low.contains(&expected_hdr);
+                        let (status_line, body) = if req.contains("GET /ping") {
+                            ("HTTP/1.1 200 OK", r#"{"status":"OK"}"#.to_string())
+                        } else if !authed {
+                            (
+                                "HTTP/1.1 401 Unauthorized",
+                                r#"{"message":"Unauthorized"}"#.to_string(),
+                            )
+                        } else if req.contains("GET /api/v3/system/status") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"appName":"Sonarr","version":"4.0.8.1874"}"#.to_string(),
+                            )
+                        } else if req.contains("GET /api/v3/indexer") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                format!(
+                                    r#"[{{"id":1,"name":"BTN","enableRss":{rss},"enableAutomaticSearch":{auto_s},"enableInteractiveSearch":true}}]"#
+                                ),
+                            )
+                        } else if req.contains("GET /api/v3/downloadclient") {
+                            (
+                                "HTTP/1.1 200 OK",
+                                format!(r#"[{{"id":1,"name":"qBittorrent","enable":{dc}}}]"#),
+                            )
+                        } else if req.contains("GET /api/v3/command") {
+                            ("HTTP/1.1 200 OK", "[]".to_string())
+                        } else {
+                            ("HTTP/1.1 404 Not Found", "{}".to_string())
+                        };
+                        let resp = format!(
+                            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            Self {
+                port: actual_port,
+                http_hits,
+                rss_enabled,
+                auto_search_enabled,
+                client_enabled,
+                artificial_delay_ms,
+                handle: Some(handle),
+            }
+        }
+
+        async fn stop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                h.abort();
+                let _ = h.await;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wave1_local_arr_cutover_stopped_and_api_quiesced_succeed_without_external_observer_stay_writable_past_300s_and_do_zero_hot_write_http(
+    ) {
+        if !cfg!(all(feature = "media-tv", feature = "web")) {
+            return;
+        }
+        use monarr_transition::{LOCAL_QUIESCENCE_OBSERVER_ID, LOCAL_QUIESCENCE_OBSERVER_KIND};
+        use std::sync::atomic::Ordering;
+
+        let base_tmp = std::env::temp_dir().join(format!("monarr-wave1-local-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let _cleanup = TempCleanup(base_tmp.clone());
+
+        let data_dir = base_tmp.join("data");
+        let tv_root = base_tmp.join("media/tv");
+        let sonarr_dir = base_tmp.join("apps/sonarr");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+
+        let reserved_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        {
+            let db = monarr_db::rusqlite::Connection::open(sonarr_dir.join("sonarr.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE Series(Id INTEGER PRIMARY KEY, Title TEXT);
+                 INSERT INTO Series VALUES (1, 'Severance');
+                 CREATE TABLE RootFolders(Path TEXT NOT NULL);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO RootFolders VALUES (?1)",
+                [tv_root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            format!(
+                "<Config><Port>{reserved_port}</Port><ApiKey>wave1-local-sonarr-key</ApiKey><InstanceName>Sonarr</InstanceName></Config>"
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = test_monarr_config(&data_dir);
+        cfg.modules.set_enabled(ModuleId::Usenet, false);
+        cfg.modules.set_enabled(ModuleId::MediaTv, false);
+        cfg.media.tv_root = tv_root.clone();
+
+        let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+        let now = Utc::now();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "tv-1".into(),
+                kind: MediaKind::Tv,
+                title: "Severance".into(),
+                year: Some(2022),
+                external_id: Some("tvdb:371980".into()),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: tv_root.join("Severance"),
+                status: "continuing".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        rt.transition_discover(json!({
+            "search_roots": [base_tmp.join("apps")],
+            "probe_localhost": false,
+            "use_default_paths": false,
+            "docker_host": format!("unix://{}", base_tmp.join("absent.sock").display())
+        }))
+        .await
+        .unwrap();
+
+        // Simulate discovery having seen the Docker container running when first scanned,
+        // before the operator stopped/quiesced it for cutover.
+        {
+            let mut sess = rt
+                .db
+                .get_latest_transition_session()
+                .await
+                .unwrap()
+                .unwrap();
+            sess.discovery_json["apps"][0]["container_running"] = json!(true);
+            rt.db.upsert_transition_session(&sess).await.unwrap();
+        }
+        rt.transition_shadow_sync(json!({ "dry_run": false }))
+            .await
+            .unwrap();
+        rt.transition_parity().await.unwrap();
+
+        // === Mode A: Stopped-instance 1-click local cutover (NO observer_url, NO fence_evidence) ===
+        let cut_stopped = rt
+            .transition_cutover(json!({
+                "domains": ["tv"],
+                "dry_run": false,
+            }))
+            .await
+            .expect("1-click local cutover must succeed when retired Sonarr is stopped");
+        assert_eq!(
+            cut_stopped["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+        assert_eq!(
+            cut_stopped["writer_fence"]["observed_fence"]["observer_id"],
+            LOCAL_QUIESCENCE_OBSERVER_ID
+        );
+        assert_eq!(
+            cut_stopped["writer_fence"]["observed_fence"]["observer_kind"],
+            LOCAL_QUIESCENCE_OBSERVER_KIND
+        );
+        assert_eq!(
+            cut_stopped["writer_fence"]["observed_fence"]["writer_statuses"][0]["state"],
+            "stopped"
+        );
+        assert!(rt
+            .db
+            .get_kv(FENCE_OBSERVER_URL_KV_KEY)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Simulate >300s clock advance (backdate persisted fence timestamps by 2 hours = 7200s >> 300s).
+        {
+            let mut j = rt.load_writer_fence_journal().await.unwrap().unwrap();
+            let two_hours_ago = Utc::now() - chrono::Duration::seconds(7200);
+            if let Some(ref mut obs) = j.observed_fence {
+                obs.observed_at = two_hours_ago;
+                obs.verified_at = two_hours_ago;
+                for st in &mut obs.writer_statuses {
+                    st.observed_at = two_hours_ago;
+                }
+            }
+            if let Some(ref mut hwm) = j.external_high_water_mark {
+                hwm.observed_at = two_hours_ago;
+            }
+            j.updated_at = two_hours_ago;
+            rt.save_writer_fence_journal(&j).await.unwrap();
+        }
+
+        // Protected writes AND transition_status must remain active/writable past 300s!
+        let added_stopped = ControlPlane::add_library_item(
+            rt.as_ref(),
+            json!({
+                "kind": "tv",
+                "title": "Andor",
+                "year": 2022,
+                "external_id": "tvdb:393189",
+                "monitored": true,
+                "root_path": tv_root.join("Andor"),
+            }),
+        )
+        .await
+        .expect("protected write must stay valid well past 300s without external observer");
+        assert_eq!(added_stopped.title, "Andor");
+        let st_after_2h = rt.transition_status().await.unwrap();
+        assert_eq!(
+            st_after_2h["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+
+        // Clean restart also preserves SuccessorActive without external observer.
+        rt.shutdown(std::time::Duration::from_secs(5)).await;
+        drop(rt);
+        let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+        assert_eq!(
+            rt.transition_status().await.unwrap()["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+
+        // === Mode B: API-Quiesced *arr 1-click local cutover + ZERO HTTP on hot write path ===
+        rt.transition_rollback(json!({ "dry_run": false }))
+            .await
+            .unwrap();
+        rt.transition_shadow_sync(json!({ "dry_run": false }))
+            .await
+            .unwrap();
+        rt.transition_parity().await.unwrap();
+
+        let mut mock_sonarr =
+            ConfigurableMockServarr::start_on(reserved_port, "wave1-local-sonarr-key").await;
+        let cut_api_q = rt
+            .transition_cutover(json!({
+                "domains": ["tv"],
+                "dry_run": false,
+            }))
+            .await
+            .expect("1-click local cutover must succeed when retired Sonarr API is quiesced");
+        assert_eq!(
+            cut_api_q["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+        assert_eq!(
+            cut_api_q["writer_fence"]["observed_fence"]["writer_statuses"][0]["state"],
+            "quiesced"
+        );
+        assert!(
+            mock_sonarr.http_hits.load(Ordering::SeqCst) >= 3,
+            "cutover should probe retired *arr API once during cutover"
+        );
+
+        // Reset HTTP hit counter and perform protected writes on the hot write path:
+        // MUST perform ZERO synchronous HTTP requests!
+        mock_sonarr.http_hits.store(0, Ordering::SeqCst);
+        let added_hot = ControlPlane::add_library_item(
+            rt.as_ref(),
+            json!({
+                "kind": "tv",
+                "title": "Silo",
+                "year": 2023,
+                "external_id": "tvdb:403294",
+                "monitored": true,
+                "root_path": tv_root.join("Silo"),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_hot.title, "Silo");
+        rt.enforce_production_writer_fence("racer_dispatch", Some(MediaKind::Tv))
+            .await
+            .unwrap();
+        rt.enforce_production_writer_fence("archive_watch_inbox", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mock_sonarr.http_hits.load(Ordering::SeqCst),
+            0,
+            "protected hot write path must perform ZERO synchronous HTTP requests"
+        );
+
+        // Even when cached verification is >300s old (1 hour ago) and the retired endpoint
+        // stalls for 2,000ms, the hot protected write completes immediately without blocking on HTTP!
+        mock_sonarr
+            .artificial_delay_ms
+            .store(2000, Ordering::SeqCst);
+        {
+            let mut j = rt.load_writer_fence_journal().await.unwrap().unwrap();
+            let one_hour_ago = Utc::now() - chrono::Duration::seconds(3600);
+            if let Some(ref mut obs) = j.observed_fence {
+                obs.observed_at = one_hour_ago;
+                obs.verified_at = one_hour_ago;
+                for st in &mut obs.writer_statuses {
+                    st.observed_at = one_hour_ago;
+                }
+            }
+            j.updated_at = one_hour_ago;
+            rt.save_writer_fence_journal(&j).await.unwrap();
+        }
+        let write_started = std::time::Instant::now();
+        let added_nonblocking = ControlPlane::add_library_item(
+            rt.as_ref(),
+            json!({
+                "kind": "tv",
+                "title": "Foundation",
+                "year": 2021,
+                "external_id": "tvdb:366972",
+                "monitored": true,
+                "root_path": tv_root.join("Foundation"),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(added_nonblocking.title, "Foundation");
+        assert!(
+            write_started.elapsed() < std::time::Duration::from_millis(500),
+            "hot protected write blocked on off-path HTTP refresh ({:?})",
+            write_started.elapsed()
+        );
+        mock_sonarr.artificial_delay_ms.store(0, Ordering::SeqCst);
+
+        // Operator later stops the API-quiesced Sonarr container completely:
+        // health refresh transitions Quiesced -> Stopped cleanly while keeping SuccessorActive.
+        mock_sonarr.stop().await;
+        let st_stopped_after_q = rt.transition_status().await.unwrap();
+        assert_eq!(
+            st_stopped_after_q["writer_fence"]["ownership_state"],
+            "successor_active"
+        );
+        assert_eq!(
+            st_stopped_after_q["writer_fence"]["observed_fence"]["writer_statuses"][0]["state"],
+            "stopped"
+        );
+
+        rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn wave1_local_quiescence_split_brain_detection_holds_when_retired_arr_is_reachable_and_unfenced(
+    ) {
+        if !cfg!(all(feature = "media-tv", feature = "web")) {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+
+        let base_tmp = std::env::temp_dir().join(format!("monarr-wave1-split-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let _cleanup = TempCleanup(base_tmp.clone());
+
+        let data_dir = base_tmp.join("data");
+        let tv_root = base_tmp.join("media/tv");
+        let sonarr_dir = base_tmp.join("apps/sonarr");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+
+        let mut mock_sonarr = ConfigurableMockServarr::start_on(0, "wave1-split-sonarr-key").await;
+        {
+            let db = monarr_db::rusqlite::Connection::open(sonarr_dir.join("sonarr.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE Series(Id INTEGER PRIMARY KEY, Title TEXT);
+                 INSERT INTO Series VALUES (1, 'Shogun');
+                 CREATE TABLE RootFolders(Path TEXT NOT NULL);",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO RootFolders VALUES (?1)",
+                [tv_root.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            format!(
+                "<Config><Port>{}</Port><ApiKey>wave1-split-sonarr-key</ApiKey><InstanceName>Sonarr</InstanceName></Config>",
+                mock_sonarr.port
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = test_monarr_config(&data_dir);
+        cfg.modules.set_enabled(ModuleId::Usenet, false);
+        cfg.modules.set_enabled(ModuleId::MediaTv, false);
+        cfg.media.tv_root = tv_root.clone();
+
+        let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+        rt.set_local_quiescence_monitor_interval(std::time::Duration::from_millis(40));
+
+        let now = Utc::now();
+        rt.db
+            .upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "tv-1".into(),
+                kind: MediaKind::Tv,
+                title: "Shogun".into(),
+                year: Some(2024),
+                external_id: Some("tvdb:392256".into()),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: tv_root.join("Shogun"),
+                status: "continuing".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        rt.transition_discover(json!({
+            "search_roots": [base_tmp.join("apps")],
+            "probe_localhost": false,
+            "use_default_paths": false,
+            "docker_host": format!("unix://{}", base_tmp.join("absent.sock").display())
+        }))
+        .await
+        .unwrap();
+        rt.transition_shadow_sync(json!({ "dry_run": false }))
+            .await
+            .unwrap();
+        rt.transition_parity().await.unwrap();
+
+        // 1. Pre-cutover split-brain blocks when any of RSS, automatic search, or download client is enabled.
+        for (rss, auto_s, dc, label) in [
+            (true, false, false, "rss_enabled"),
+            (false, true, false, "auto_search_enabled"),
+            (false, false, true, "download_client_enabled"),
+        ] {
+            mock_sonarr.rss_enabled.store(rss, Ordering::SeqCst);
+            mock_sonarr
+                .auto_search_enabled
+                .store(auto_s, Ordering::SeqCst);
+            mock_sonarr.client_enabled.store(dc, Ordering::SeqCst);
+            let err = rt
+                .transition_cutover(json!({ "domains": ["tv"], "dry_run": false }))
+                .await
+                .expect_err(&format!("{label} must block cutover"));
+            assert!(
+                err.to_string().contains("active") || err.to_string().contains("unfenced"),
+                "{label}: {err}"
+            );
+        }
+
+        // 2. Quiesce all three on retired Sonarr -> cutover succeeds!
+        mock_sonarr.rss_enabled.store(false, Ordering::SeqCst);
+        mock_sonarr
+            .auto_search_enabled
+            .store(false, Ordering::SeqCst);
+        mock_sonarr.client_enabled.store(false, Ordering::SeqCst);
+        let cut = rt
+            .transition_cutover(json!({ "domains": ["tv"], "dry_run": false }))
+            .await
+            .unwrap();
+        assert_eq!(cut["writer_fence"]["ownership_state"], "successor_active");
+        assert!(rt.registry.is_enabled_sync(ModuleId::MediaTv));
+
+        // 3. Post-cutover split-brain: retired Sonarr re-enables RSS + download client while Monarr is active!
+        // The periodic background monitor automatically detects split-brain, holds both stopped, and blocks writes.
+        mock_sonarr.rss_enabled.store(true, Ordering::SeqCst);
+        mock_sonarr.client_enabled.store(true, Ordering::SeqCst);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let j = rt.load_writer_fence_journal().await.unwrap().unwrap();
+            if j.ownership_state == WriterOwnershipState::UnresolvedHoldBothStopped {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background local quiescence monitor to detect split-brain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let held_journal = rt.load_writer_fence_journal().await.unwrap().unwrap();
+        assert_eq!(
+            held_journal.ownership_state,
+            WriterOwnershipState::UnresolvedHoldBothStopped
+        );
+        assert!(
+            held_journal
+                .invalidation_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("split-brain")),
+            "expected split-brain invalidation reason, got {:?}",
+            held_journal.invalidation_reason
+        );
+        assert!(!rt.registry.is_enabled_sync(ModuleId::MediaTv));
+        assert!(rt.config.read().await.media.tv_automation_dry_run);
+
+        let status = rt.transition_status().await.unwrap();
+        assert_eq!(
+            status["writer_fence"]["ownership_state"],
+            "unresolved_hold_both_stopped"
+        );
+        assert!(
+            status["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("split-brain"))),
+            "expected split-brain alert in transition_status warnings: {status}"
+        );
+
+        let blocked_write = ControlPlane::add_library_item(
+            rt.as_ref(),
+            json!({
+                "kind": "tv",
+                "title": "Blocked Dual Writer Show",
+                "year": 2025,
+                "external_id": "tvdb:999777",
+                "monitored": true,
+                "root_path": tv_root.join("Blocked Dual Writer Show"),
+            }),
+        )
+        .await
+        .expect_err("split-brain hold must block protected writes");
+        assert!(
+            matches!(
+                blocked_write,
+                MonarrError::Policy(_) | MonarrError::ModuleDisabled(ModuleId::MediaTv)
+            ),
+            "expected Policy or ModuleDisabled(MediaTv), got {blocked_write:?}"
+        );
+        let fence_err = rt
+            .enforce_production_writer_fence("racer_dispatch", Some(MediaKind::Tv))
+            .await
+            .expect_err("production writer fence must reject under split-brain hold");
+        assert!(
+            matches!(fence_err, MonarrError::Policy(_)),
+            "expected Policy error from fence gate, got {fence_err:?}"
+        );
+
+        mock_sonarr.stop().await;
+        rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 }

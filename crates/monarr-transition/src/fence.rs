@@ -25,6 +25,21 @@ pub const WRITER_FENCE_JOURNAL_KV_KEY: &str = "transition:writer_fence_journal";
 /// Default maximum age (seconds) for an independent observer fence attestation.
 pub const DEFAULT_MAX_FENCE_AGE_SECONDS: i64 = 300;
 
+/// Built-in local `*arr` quiescence verifier observer identity, kind, and method.
+pub const LOCAL_QUIESCENCE_OBSERVER_ID: &str = "monarr-local-quiescence-verifier";
+pub const LOCAL_QUIESCENCE_OBSERVER_KIND: &str = "local_arr_quiescence";
+pub const LOCAL_QUIESCENCE_VERIFICATION_METHOD: &str = "local_arr_quiescence_probe";
+
+/// Default background refresh cadence (seconds) for off-path local `*arr` quiescence monitoring.
+pub const DEFAULT_LOCAL_QUIESCENCE_REFRESH_SECONDS: i64 = 300;
+
+/// Return true when `(observer_id, observer_kind)` identifies Monarr's built-in local `*arr`
+/// quiescence verifier rather than an external HTTP/hook referee.
+pub fn is_local_quiescence_observer(observer_id: &str, observer_kind: &str) -> bool {
+    observer_id.trim() == LOCAL_QUIESCENCE_OBSERVER_ID
+        && observer_kind.trim() == LOCAL_QUIESCENCE_OBSERVER_KIND
+}
+
 /// Specific write or side-effect capability exercised on a protected resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +165,7 @@ pub struct ExternalHookClaim {
 #[serde(rename_all = "snake_case")]
 pub enum WriterRuntimeState {
     Stopped,
+    Quiesced,
     Active,
     Restarting,
     Unverifiable,
@@ -241,6 +257,12 @@ pub struct ObservedFenceRecord {
     pub evidence_digest: String,
     pub all_former_writers_stopped: bool,
     pub writer_statuses: Vec<ObservedWriterStatus>,
+}
+
+impl ObservedFenceRecord {
+    pub fn is_local_quiescence(&self) -> bool {
+        is_local_quiescence_observer(&self.observer_id, &self.observer_kind)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +391,14 @@ pub struct WriterFenceJournal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidation_reason: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl WriterFenceJournal {
+    pub fn is_local_quiescence_fence(&self) -> bool {
+        self.observed_fence
+            .as_ref()
+            .is_some_and(ObservedFenceRecord::is_local_quiescence)
+    }
 }
 
 pub struct ExclusivityCheckInput<'a> {
@@ -550,20 +580,6 @@ fn extract_external_schedulers(
                 active,
             });
         }
-    }
-    // Live running container/daemon for a cutover candidate app is itself an external scheduler tick loop.
-    if app.container_running == Some(true)
-        && app.kind.disposition() == "candidate"
-        && !out.iter().any(|s| s.scheduler_id == app.id)
-    {
-        out.push(ExternalSchedulerClaim {
-            scheduler_id: app.id.clone(),
-            source_app_id: app.id.clone(),
-            canonical_root: default_root,
-            category: default_cat,
-            schedule_spec: "container_running".to_string(),
-            active: true,
-        });
     }
     out
 }
@@ -1375,8 +1391,12 @@ pub fn validate_fence_observer_evidence(
 
     let obs_id = ev.observer_id.trim();
     let obs_kind = ev.observer_kind.trim();
+    let is_local_quiescence = is_local_quiescence_observer(obs_id, obs_kind);
+    let partial_local_quiescence = !is_local_quiescence
+        && (obs_id == LOCAL_QUIESCENCE_OBSERVER_ID || obs_kind == LOCAL_QUIESCENCE_OBSERVER_KIND);
     if obs_id.is_empty()
         || obs_kind.is_empty()
+        || partial_local_quiescence
         || is_non_independent_observer_label(obs_id)
         || is_non_independent_observer_label(obs_kind)
     {
@@ -1558,6 +1578,17 @@ pub fn validate_fence_observer_evidence(
                     must_hold_both_stopped = true;
                     blockers.push(format!(
                         "former writer '{}' reported stopped but has not proven cannot_write + process_stopped + schedule_disabled + queue_quiesced",
+                        st.writer_id
+                    ));
+                }
+            }
+            WriterRuntimeState::Quiesced => {
+                if !st.cannot_write || !st.schedule_disabled || !st.queue_quiesced {
+                    all_stopped = false;
+                    active_or_restarting_former = true;
+                    must_hold_both_stopped = true;
+                    blockers.push(format!(
+                        "former writer '{}' reported quiesced but has not proven cannot_write + schedule_disabled + queue_quiesced",
                         st.writer_id
                     ));
                 }
@@ -1784,12 +1815,17 @@ pub fn validate_fence_observer_evidence(
     }
 
     let valid = blockers.is_empty() && all_stopped;
+    let verification_method = if is_local_quiescence {
+        LOCAL_QUIESCENCE_VERIFICATION_METHOD.to_string()
+    } else {
+        "independent_observer_attestation".to_string()
+    };
     let observed_fence = ObservedFenceRecord {
         observer_id: ev.observer_id.clone(),
         observer_kind: ev.observer_kind.clone(),
         observed_at: ev.observed_at,
         verified_at: ctx.now,
-        verification_method: "independent_observer_attestation".to_string(),
+        verification_method,
         evidence_digest: ev.evidence_digest.clone(),
         all_former_writers_stopped: valid,
         writer_statuses: ev.writer_statuses.clone(),
@@ -2096,14 +2132,54 @@ pub fn revalidate_journal_for_write(
         "writer fence invalidated: persisted external high-water mark is missing".to_string()
     })?;
 
+    let required_writer_ids = required_writer_ids_for_journal(journal);
     let Some(ev) = live_observer else {
+        if recorded.is_local_quiescence() {
+            // Local *arr quiescence fencing validates synchronously against the cached/persisted
+            // journal & fingerprints with zero HTTP calls on the hot write path, and remains valid
+            // past 300s while periodic off-path background probes monitor for split-brain drift.
+            if required_writer_ids.is_empty() {
+                return Err(
+                    "writer fence invalidated: required protected former-writer set is empty"
+                        .to_string(),
+                );
+            }
+            for req_id in &required_writer_ids {
+                let Some(st) = recorded
+                    .writer_statuses
+                    .iter()
+                    .find(|w| w.app_id.trim() == req_id || w.writer_id.trim() == req_id)
+                else {
+                    return Err(format!(
+                        "writer fence invalidated: missing persisted local quiescence status for former writer '{req_id}'"
+                    ));
+                };
+                let state_ok = match st.state {
+                    WriterRuntimeState::Stopped => {
+                        st.cannot_write
+                            && st.process_stopped
+                            && st.schedule_disabled
+                            && st.queue_quiesced
+                    }
+                    WriterRuntimeState::Quiesced => {
+                        st.cannot_write && st.schedule_disabled && st.queue_quiesced
+                    }
+                    _ => false,
+                };
+                if !state_ok {
+                    return Err(format!(
+                        "writer fence invalidated: former writer '{req_id}' is not quiesced ({:?})",
+                        st.state
+                    ));
+                }
+            }
+            return Ok(());
+        }
         return Err(
             "writer fence invalidated: live independent observer evidence is required before writes"
                 .to_string(),
         );
     };
-
-    let required_writer_ids = required_writer_ids_for_journal(journal);
     let validation = validate_fence_observer_evidence(
         ev,
         &FenceValidationContext {
@@ -3072,5 +3148,232 @@ mod tests {
             "{:?}",
             res.blockers
         );
+    }
+
+    #[test]
+    fn local_quiescence_fence_supports_stopped_and_api_quiesced_survives_past_300s_and_catches_split_brain(
+    ) {
+        let sonarr: DiscoveredApp = serde_json::from_value(json!({
+            "id": "sonarr",
+            "kind": "sonarr",
+            "name": "Sonarr",
+            "family": "core_arr",
+            "sources": [DiscoverySource::DockerSocket],
+            "url": "http://127.0.0.1:8989",
+            "reachable": true,
+            "container_running": true,
+            "mounts": [],
+            "root_folders": ["/synthetic/local-q/tv"],
+            "download_dirs": [],
+            "vault_slots": ["web.sonarr_compat_api_key"],
+            "auth_status": AuthHarvestStatus::HarvestedFromConfig,
+            "notes": [],
+            "metadata": { "db_series_count": 12 }
+        }))
+        .unwrap();
+        let report = DiscoveryReport {
+            discovered_at: Utc::now(),
+            docker_available: true,
+            docker_error: None,
+            apps: vec![sonarr],
+            ecosystem: Default::default(),
+            secrets_sealed_count: 1,
+            unresolved_secrets: vec![],
+            warnings: vec![],
+        };
+        let cut_plan = crate::cutover::build_cutover_patch(
+            &report,
+            &crate::types::CutoverRequest {
+                domains: vec![CutoverDomain::Tv],
+                enable_compat_shims: true,
+                migrate_non_whitelist_transfers: false,
+                dry_run: false,
+            },
+        );
+        assert_eq!(cut_plan.domains, vec![CutoverDomain::Tv]);
+        let graph = collect_protected_resources(&report, &TopologyReport::default());
+        assert!(
+            graph.conflicts.is_empty(),
+            "discovery-time container_running must not poison static resource conflicts: {:?}",
+            graph.conflicts
+        );
+        let plan_digest = compute_plan_digest(&cut_plan, None, &graph);
+        let cfg = json!({"modules": {"media_tv": true}});
+        let fp = compute_fence_fingerprints(
+            &cfg,
+            &report,
+            &TopologyReport::default(),
+            &[],
+            "monarr:tv",
+            1,
+            &graph,
+            &plan_digest,
+        );
+        let t0 = Utc::now();
+        let scorecard = ParityScorecard {
+            evaluated_at: t0,
+            overall_score: 100,
+            readiness: CutoverReadiness::Ready,
+            dimensions: vec![],
+            unresolved_secrets: vec![],
+            blockers: vec![],
+            warnings: vec![],
+        };
+
+        let mk_local_ev = |state: WriterRuntimeState, cannot_write: bool, ts: DateTime<Utc>| {
+            let hwm_map = BTreeMap::from([
+                ("kind".into(), json!("sonarr")),
+                ("db_series_count".into(), json!(12)),
+                ("root_folders_count".into(), json!(1)),
+            ]);
+            let mut ev = FenceEvidenceInput {
+                observer_id: LOCAL_QUIESCENCE_OBSERVER_ID.into(),
+                observer_kind: LOCAL_QUIESCENCE_OBSERVER_KIND.into(),
+                observed_at: ts,
+                max_age_seconds: Some(300),
+                expected_plan_digest: Some(plan_digest.clone()),
+                expected_generation: Some(1),
+                writer_statuses: vec![ObservedWriterStatus {
+                    writer_id: "sonarr".into(),
+                    app_id: "sonarr".into(),
+                    state,
+                    cannot_write,
+                    process_stopped: state == WriterRuntimeState::Stopped,
+                    schedule_disabled: cannot_write,
+                    queue_quiesced: cannot_write,
+                    pid: None,
+                    endpoint: Some("http://127.0.0.1:8989".into()),
+                    high_water_mark: hwm_map.clone(),
+                    observed_at: ts,
+                    detail: Some("local quiescence check".into()),
+                }],
+                external_high_water_mark: ExternalHighWaterMark {
+                    observed_at: ts,
+                    writer_marks: BTreeMap::from([("sonarr".into(), json!(hwm_map))]),
+                    mark_digest: String::new(),
+                }
+                .with_digest(),
+                evidence_digest: String::new(),
+            };
+            ev.evidence_digest = ev.compute_canonical_digest();
+            ev
+        };
+
+        // Partial or self observer identities remain rejected.
+        for (bad_id, bad_kind) in [
+            ("monarr", LOCAL_QUIESCENCE_OBSERVER_KIND),
+            (LOCAL_QUIESCENCE_OBSERVER_ID, "self"),
+            (LOCAL_QUIESCENCE_OBSERVER_ID, "wrong_kind"),
+        ] {
+            let mut bad_ev = mk_local_ev(WriterRuntimeState::Stopped, true, t0);
+            bad_ev.observer_id = bad_id.into();
+            bad_ev.observer_kind = bad_kind.into();
+            bad_ev.evidence_digest = bad_ev.compute_canonical_digest();
+            let v = evaluate_cutover_exclusivity(&ExclusivityCheckInput {
+                discovery: &report,
+                topology: &TopologyReport::default(),
+                cut_plan: &cut_plan,
+                modules: &[],
+                scorecard: &scorecard,
+                live_snapshot: &MonarrLiveSnapshot::default(),
+                fence_evidence: Some(&bad_ev),
+                previous_fingerprints: None,
+                current_fingerprints: &fp,
+                expected_generation: Some(1),
+                now: t0,
+            });
+            assert!(!v.allowed, "({bad_id}, {bad_kind}) must be rejected");
+        }
+
+        // Both API-Quiesced (process running, cannot_write=true) and Stopped modes grant FencedVerified.
+        for valid_state in [WriterRuntimeState::Quiesced, WriterRuntimeState::Stopped] {
+            let ev = mk_local_ev(valid_state, true, t0);
+            let verdict = evaluate_cutover_exclusivity(&ExclusivityCheckInput {
+                discovery: &report,
+                topology: &TopologyReport::default(),
+                cut_plan: &cut_plan,
+                modules: &[],
+                scorecard: &scorecard,
+                live_snapshot: &MonarrLiveSnapshot::default(),
+                fence_evidence: Some(&ev),
+                previous_fingerprints: None,
+                current_fingerprints: &fp,
+                expected_generation: Some(1),
+                now: t0,
+            });
+            assert!(verdict.allowed, "{valid_state:?}: {verdict:?}");
+            assert_eq!(
+                verdict
+                    .observed_fence
+                    .as_ref()
+                    .unwrap()
+                    .verification_method
+                    .as_str(),
+                LOCAL_QUIESCENCE_VERIFICATION_METHOD
+            );
+
+            let journal = WriterFenceJournal {
+                session_id: "local-q-sess".into(),
+                generation: 1,
+                ownership_state: WriterOwnershipState::SuccessorActive,
+                intended_owner: "monarr:tv".into(),
+                actor: "operator".into(),
+                plan_digest: plan_digest.clone(),
+                expected_prior_values: ExpectedPriorValues::default(),
+                observed_fence: verdict.observed_fence.clone(),
+                external_high_water_mark: verdict.external_high_water_mark.clone(),
+                invalidation_fingerprints: fp.clone(),
+                protected_resources: verdict.protected_resources.clone(),
+                step_outcomes: vec![],
+                last_readback: None,
+                invalidation_reason: None,
+                updated_at: t0,
+            };
+            assert!(journal.is_local_quiescence_fence());
+
+            // Cached hot-write revalidation (live_observer = None) performs zero network calls
+            // and stays valid well past 300s (10 min, 2 hours, 7 days).
+            for advance in [
+                Duration::seconds(600),
+                Duration::hours(2),
+                Duration::days(7),
+            ] {
+                assert!(
+                    revalidate_journal_for_write(
+                        &journal,
+                        &fp,
+                        Some("local-q-sess"),
+                        None,
+                        t0 + advance
+                    )
+                    .is_ok(),
+                    "local quiescence fence must remain valid past 300s ({advance:?})"
+                );
+            }
+
+            // Periodic background refresh transitioning Quiesced -> Stopped remains valid.
+            let t_refresh = t0 + Duration::hours(1);
+            let stopped_refresh = mk_local_ev(WriterRuntimeState::Stopped, true, t_refresh);
+            assert!(revalidate_journal_for_write(
+                &journal,
+                &fp,
+                Some("local-q-sess"),
+                Some(&stopped_refresh),
+                t_refresh
+            )
+            .is_ok());
+
+            // Split-brain detection: retired *arr coming back online Active fails closed!
+            let split_brain_ev = mk_local_ev(WriterRuntimeState::Active, false, t_refresh);
+            let err = revalidate_journal_for_write(
+                &journal,
+                &fp,
+                Some("local-q-sess"),
+                Some(&split_brain_ev),
+                t_refresh,
+            )
+            .expect_err("split-brain active former writer must invalidate fence");
+            assert!(err.contains("active"), "{err}");
+        }
     }
 }

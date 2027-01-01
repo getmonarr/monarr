@@ -90,7 +90,7 @@ pub(crate) fn inventory_count(report: &DiscoveryReport, app: &DiscoveredApp) -> 
 
 /// These checks are shared by preview, parity and apply. Never trust the module
 /// list in an old session, or infer ownership from aggregate catalog counts.
-pub(crate) fn join_url_base(raw_url: &str, url_base: Option<&str>) -> String {
+pub fn join_url_base(raw_url: &str, url_base: Option<&str>) -> String {
     let base_trimmed = raw_url.trim().trim_end_matches('/');
     let Some(ub) = url_base
         .map(str::trim)

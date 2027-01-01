@@ -594,7 +594,7 @@ async fn discover_docker_unix(
 }
 
 #[cfg(unix)]
-async fn docker_unix_get_json(sock_path: &Path, path: &str) -> Result<Value> {
+pub(crate) async fn docker_unix_get_json(sock_path: &Path, path: &str) -> Result<Value> {
     if !path.starts_with('/')
         || path.contains("..")
         || path
