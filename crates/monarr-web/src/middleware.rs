@@ -123,7 +123,7 @@ pub(crate) fn allows_zero_user_direct_loopback(
     }
 }
 
-fn allows_zero_user_direct_loopback_with_peer(
+pub(crate) fn allows_zero_user_direct_loopback_with_peer(
     cfg: &WebConfig,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -352,7 +352,7 @@ pub(crate) fn trusted_forwarded_proto(
     }
 }
 
-fn expected_origin_scheme(
+pub(crate) fn expected_origin_scheme(
     cfg: &WebConfig,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -404,6 +404,7 @@ fn is_body_login_route(method: &axum::http::Method, path: &str) -> bool {
         && (matches!(
             path,
             "/api/v1/auth/login"
+                | "/api/v1/auth/bootstrap"
                 | "/api/v1/auth/invite/redeem"
                 | "/api/v1/invites/redeem"
                 | "/seerr/api/v1/auth/local"

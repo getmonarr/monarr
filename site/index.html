@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Monarr — Self-hosted media automation</title>
-  <meta name="description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
+  <title>Monarr — Consolidate 8+ *arr containers into one &lt;256 MiB Rust binary</title>
+  <meta name="description" content="Replace 8+ *arr containers and 3–4 GB of idle RAM (Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, Overseerr, Maintainerr/Tautulli + built-in HLS/Jellyfin media server) with one &lt;256 MiB single-binary Rust app featuring Transition Studio shadow-mode verification and 1-click local cutover.">
   <meta name="theme-color" content="#070a0f">
   <link rel="canonical" href="https://getmonarr.com/">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Monarr">
-  <meta property="og:title" content="Monarr — Self-hosted media automation">
-  <meta property="og:description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
+  <meta property="og:title" content="Monarr — Consolidate 8+ *arr containers into one &lt;256 MiB Rust binary">
+  <meta property="og:description" content="Replace 8+ *arr containers and 3–4 GB of idle RAM with one &lt;256 MiB single-binary Rust app featuring Transition Studio shadow-mode verification, 1-click local quiescence cutover, and a built-in HLS/Jellyfin media server.">
   <meta property="og:url" content="https://getmonarr.com/">
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
-  <meta property="og:image:alt" content="Monarr — Your media, on your server. Three illustrated media covers.">
+  <meta property="og:image:alt" content="Monarr — Consolidate your entire *arr stack into one Rust binary.">
 
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Monarr — Self-hosted media automation">
-  <meta name="twitter:description" content="Browse your media, track new episodes and manage downloads and playback on your own server. Get started with Docker Compose or Rust.">
+  <meta name="twitter:title" content="Monarr — Consolidate 8+ *arr containers into one &lt;256 MiB Rust binary">
+  <meta name="twitter:description" content="Replace 8+ *arr containers and 3–4 GB of idle RAM with one &lt;256 MiB single-binary Rust app featuring Transition Studio shadow-mode verification and 1-click local cutover.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
 
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
@@ -93,14 +93,14 @@
     <section class="hero-section" aria-labelledby="hero-heading">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="section-eyebrow">Self-hosted media automation</p>
-          <h1 id="hero-heading" class="hero-title">Your media,<br><span class="hero-title-accent">on your server.</span></h1>
-          <p class="hero-lead">Monarr brings your library, downloads and playback together. Browse what you own, follow a series and choose which episodes to download automatically.</p>
+          <p class="section-eyebrow">8+ containers &amp; ~3–4 GB idle RAM → one &lt;256 MiB Rust binary</p>
+          <h1 id="hero-heading" class="hero-title">One Rust binary.<br><span class="hero-title-accent">Your entire *arr stack.</span></h1>
+          <p class="hero-lead">Consolidate Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, Overseerr, Maintainerr/Tautulli, and a built-in HLS &amp; Jellyfin-compatible media server into a single &lt;256 MiB app — with Transition Studio shadow-mode verification and 1-click local *arr quiescence cutover (zero external referee service required).</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart">Set up Monarr <span aria-hidden="true">↓</span></a>
-            <a class="btn btn-secondary" href="https://github.com/getmonarr/monarr/blob/main/docs/MONARR_IN_PLAIN_ENGLISH.md">Read the guide</a>
+            <a class="btn btn-secondary" href="#transition">Explore Transition Studio</a>
           </div>
-          <p class="hero-meta">Open source <span aria-hidden="true">·</span> Built in Rust <span aria-hidden="true">·</span> Docker or Cargo</p>
+          <p class="hero-meta">&lt;256 MiB ceiling <span aria-hidden="true">·</span> 1-click *arr cutover <span aria-hidden="true">·</span> Built in Rust (Docker or Cargo)</p>
         </div>
         <div class="hero-art">
           <img src="assets/brand/monarr-library.svg" alt="" width="640" height="520" fetchpriority="high">
@@ -112,20 +112,20 @@
       <div class="container tour-grid">
         <article>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 11h18"/></svg>
-          <h2>Start with a folder</h2>
-          <p>Preview the titles Monarr finds in your library. You can browse them before connecting a download client.</p>
-          <a href="https://github.com/getmonarr/monarr/blob/main/docs/MONARR_FIRST_USE_REVIEW.md">Tour the library →</a>
+          <h2>Consolidate 8+ services</h2>
+          <p>Replace Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, Overseerr, and Maintainerr/Tautulli without juggling 3–4 GB of idle Mono/.NET and Node runtimes.</p>
+          <a href="#transition">See Transition Studio →</a>
         </article>
         <article>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7m5 0h6M3 12h12m5 0h1M3 18h2m5 0h11"/><circle cx="12.5" cy="6" r="2.5"/><circle cx="17.5" cy="12" r="2.5"/><circle cx="7.5" cy="18" r="2.5"/></svg>
-          <h2>Choose what to follow</h2>
-          <p>Try one show with qBittorrent. Pick a release by hand or let your quality profile guide future downloads.</p>
+          <h2>Shadow-verify, then cut over</h2>
+          <p>Compare live catalog parity, hard links, and qBittorrent routes in shadow mode before running a 1-click local quiescence cutover — zero external referee needed.</p>
           <a href="https://github.com/getmonarr/monarr/blob/main/docs/TV_WITH_QBITTORRENT.md">Connect a client →</a>
         </article>
         <article>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 8 6 4-6 4Z"/></svg>
-          <h2>Play it in your browser</h2>
-          <p>Stream a compatible file directly, select an audio track or add captions. Monarr can convert the sound while keeping the original video.</p>
+          <h2>Built-in HLS &amp; Jellyfin playback</h2>
+          <p>Stream direct-compatible video with zero-CPU packet copy, let household members watch from the Requests portal, or connect native Jellyfin TV &amp; mobile apps.</p>
           <a href="https://github.com/getmonarr/monarr/blob/main/docs/NATIVE_PLAYBACK.md">Check playback support →</a>
         </article>
       </div>
@@ -154,8 +154,8 @@
             <p>Run these commands on the machine that will host Monarr. Docker stores settings in <code>./config</code> and mounts <code>./data</code> at <code>/data</code>.</p>
             <ul>
               <li>Wait for <code>docker compose ps</code> to show a healthy service.</li>
-              <li>Open <code>http://127.0.0.1:8787</code> on that machine. Choose <strong>Admin token</strong> and read <code>./config/bootstrap.token</code> privately.</li>
-              <li>In Setup, choose <strong>Browse my existing library</strong>.</li>
+              <li>Open <code>http://127.0.0.1:8787</code> on that machine to create your admin account in one screen (or use <code>./config/bootstrap.token</code> if signing in across your LAN).</li>
+              <li>Launch <strong>1-click *arr Transition Studio</strong> or <strong>Add media folders</strong>.</li>
             </ul>
           </div>
           <div class="code-block">
@@ -613,40 +613,40 @@ gh attestation verify "${ARCHIVE:?Set ARCHIVE to your tarball}" \
     <section id="transition" class="section-band" aria-labelledby="transition-heading">
       <div class="container">
         <div class="section-head">
-          <span class="section-eyebrow">Transition Studio</span>
-          <h2 id="transition-heading" class="section-title">Move one service at a time</h2>
+          <span class="section-eyebrow">Transition Studio · Zero External Referee</span>
+          <h2 id="transition-heading" class="section-title">Shadow-verify, then cut over in 1 click</h2>
           <p class="section-lead">
-            Start with a read-only inventory. Keep the original service and a tested backup until you have verified the new workflow.
+            Retire 8+ *arr containers safely. Monarr inventories your existing stack read-only, proves parity in shadow mode, and fences legacy writers during local quiescence cutover with instant snapshot rollback.
           </p>
         </div>
 
         <div class="transition-grid">
           <article class="transition-step">
             <span class="step-num">STEP 01 · READ-ONLY</span>
-            <h3 class="step-title">Find existing services</h3>
-            <p class="step-desc">Inspect Compose files, Unraid templates and configuration snapshots for Sonarr, Radarr, Prowlarr and download clients.</p>
+            <h3 class="step-title">Auto-discover your *arr stack</h3>
+            <p class="step-desc">Inspect local Compose stacks, Unraid templates, and SQLite/config snapshots across Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, Overseerr, and download clients.</p>
             <span class="step-endpoint">POST /api/v1/transition/discover</span>
           </article>
 
           <article class="transition-step">
-            <span class="step-num">STEP 02 · VALIDATE</span>
-            <h3 class="step-title">Compare settings</h3>
-            <p class="step-desc">Check folder mappings, hard links, client routes and missing titles before changing anything.</p>
+            <span class="step-num">STEP 02 · PARITY</span>
+            <h3 class="step-title">Verify paths &amp; quality rules</h3>
+            <p class="step-desc">Score folder mappings, hard-link filesystems, client categories, custom formats, and missing episodes before touching a single file.</p>
             <span class="step-endpoint">POST /api/v1/transition/parity</span>
           </article>
 
           <article class="transition-step">
-            <span class="step-num">STEP 03 · DRY-RUN</span>
-            <h3 class="step-title">Preview the changes</h3>
-            <p class="step-desc">Review the proposed catalog and policy changes. Resolve mismatches before allowing Monarr to manage the queue.</p>
+            <span class="step-num">STEP 03 · SHADOW MODE</span>
+            <h3 class="step-title">Prove decisions side-by-side</h3>
+            <p class="step-desc">Run Monarr in read-only shadow mode alongside your active *arr apps to compare release scoring and queue state with zero duplicate grabs.</p>
             <span class="step-endpoint">POST /api/v1/transition/shadow</span>
           </article>
 
           <article class="transition-step">
-            <span class="step-num">STEP 04 · ROLLBACK</span>
-            <h3 class="step-title">Plan a way back</h3>
-            <p class="step-desc">Keep a snapshot and a rollback plan. Verify downloads, imports and active seeds before retiring a service.</p>
-            <span class="step-endpoint">POST /api/v1/transition/rollback</span>
+            <span class="step-num">STEP 04 · 1-CLICK CUTOVER</span>
+            <h3 class="step-title">Local quiescence &amp; rollback</h3>
+            <p class="step-desc">Quiesce legacy *arr writers locally (no external referee service required), hand queue authority to Monarr, and keep a 1-click rollback snapshot.</p>
+            <span class="step-endpoint">POST /api/v1/transition/cutover</span>
           </article>
         </div>
       </div>

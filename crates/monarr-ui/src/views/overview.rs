@@ -298,14 +298,20 @@ pub fn overview_view() -> AnyView {
                 )
             };
             let mut actions = if tx_first_boot {
-                vec![
-                    btn("btn sm primary", "Set up Monarr", move || {
-                        app.navigate(Route::Settings(SettingsTab::Setup))
+                let mut first_actions = vec![
+                    btn("btn sm primary", "Add media folders", move || {
+                        app.open_setup(crate::state::SetupTarget::Folders)
                     }),
-                    btn("btn sm", "Move from another app", move || {
+                    btn("btn sm", "1-click *arr Transition Studio", move || {
                         app.navigate(Route::Settings(SettingsTab::Transition))
                     }),
-                ]
+                ];
+                if app.auth.with(|a| a.setup_required) {
+                    first_actions.push(btn("btn sm", "Create admin account", move || {
+                        app.navigate(Route::Requests(crate::state::RequestsTab::Users))
+                    }));
+                }
+                first_actions
             } else {
                 vec![btn("btn sm primary", "Continue migration", move || {
                     app.navigate(Route::Settings(SettingsTab::Transition))

@@ -99,13 +99,32 @@ impl Goal {
     }
 }
 
+pub(super) fn swarm_goal_visible(modules: &[Value], status: &Value) -> bool {
+    if !modules.is_empty() {
+        crate::state::module_active_in(modules, "swarm")
+    } else if !status.is_null() {
+        status
+            .pointer("/modules/swarm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
 pub(super) fn current(app: AppState, choice: RwSignal<String>) -> Goal {
-    Goal::chosen(
+    let swarm_on = app
+        .modules
+        .with(|m| app.status.with(|s| swarm_goal_visible(m, s)));
+    let chosen = Goal::chosen(
         &choice.get(),
-        app.module_active("swarm")
-            && !app.module_active("bt-external")
-            && !app.module_active("usenet"),
-    )
+        swarm_on && !app.module_active("bt-external") && !app.module_active("usenet"),
+    );
+    if chosen.private() && !swarm_on {
+        Goal::Download
+    } else {
+        chosen
+    }
 }
 
 pub(super) fn selector(choice: RwSignal<String>, app: AppState) -> AnyView {
@@ -121,16 +140,23 @@ pub(super) fn selector(choice: RwSignal<String>, app: AppState) -> AnyView {
                 crate::api::set_stored("monarr_setup_goal", &key, false);
                 choice.set(key);
             }),
-            Box::new(|| {
-                [
-                    ("download", "Find and download titles"),
-                    ("monitor", "Monitor existing downloads"),
-                    ("library", "Browse my existing library"),
-                    ("stage", "Save a private Mycelium torrent for later"),
-                    ("share", "Share files with Mycelium"),
-                ]
-                .map(|(k, v)| (k.into(), v.into()))
-                .into()
+            Box::new(move || {
+                let mut opts = vec![
+                    ("download".into(), "Find and download titles".into()),
+                    ("monitor".into(), "Monitor existing downloads".into()),
+                    ("library".into(), "Browse my existing library".into()),
+                ];
+                if app
+                    .modules
+                    .with(|m| app.status.with(|s| swarm_goal_visible(m, s)))
+                {
+                    opts.push((
+                        "stage".into(),
+                        "Save a private Mycelium torrent for later".into(),
+                    ));
+                    opts.push(("share".into(), "Share files with Mycelium".into()));
+                }
+                opts
             }),
         ),
     )
@@ -261,5 +287,25 @@ mod tests {
             "Live"
         );
         assert!(checked_source(&json!({"items":[{"enabled":true}]})).is_none());
+    }
+    #[test]
+    fn hides_mycelium_goals_when_swarm_is_compiled_out_or_disabled() {
+        assert!(!swarm_goal_visible(&[], &Value::Null));
+        assert!(!swarm_goal_visible(
+            &[json!({"id":"swarm","compiled":false,"state":"not_compiled"})],
+            &json!({"modules":{"swarm":true}}),
+        ));
+        assert!(!swarm_goal_visible(
+            &[json!({"id":"swarm","compiled":true,"state":"disabled","enabled":false})],
+            &Value::Null,
+        ));
+        assert!(!swarm_goal_visible(
+            &[],
+            &json!({"modules":{"swarm":false}}),
+        ));
+        assert!(swarm_goal_visible(
+            &[json!({"id":"swarm","compiled":true,"state":"running","enabled":true})],
+            &Value::Null,
+        ));
     }
 }

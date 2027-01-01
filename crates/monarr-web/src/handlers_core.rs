@@ -339,7 +339,8 @@ pub(crate) async fn index_html(
                 .replace(
                     "<title>Monarr — Media &amp; Acquisition Control Plane</title>",
                     "<title>Monarr Requests</title>",
-                );
+                )
+                .replace("<title>Monarr</title>", "<title>Monarr Requests</title>");
             let accepts_gzip = headers
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok())

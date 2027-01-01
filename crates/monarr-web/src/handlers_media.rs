@@ -2786,15 +2786,75 @@ pub(crate) async fn api_artwork_pin(
     json_control_result(res)
 }
 
+fn project_playback_provenance(raw: &Value) -> Value {
+    let mut item_out = serde_json::Map::new();
+    if let Some(it) = raw.get("item").and_then(Value::as_object) {
+        for key in ["id", "title", "kind", "year"] {
+            if let Some(v) = it.get(key) {
+                item_out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    let files_out: Vec<Value> = raw
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| {
+                    let mid = f
+                        .get("media_file_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let raw_path = f.get("path").and_then(Value::as_str).unwrap_or(mid);
+                    let basename = raw_path
+                        .rsplit(['/', '\\'])
+                        .find(|seg| !seg.is_empty())
+                        .unwrap_or(mid);
+                    Some(json!({
+                        "media_file_id": mid,
+                        "path": basename,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "item": Value::Object(item_out),
+        "files": files_out,
+    })
+}
+
 pub(crate) async fn api_library_provenance(
     State(st): State<WebAppState>,
+    principal_ext: Option<axum::extract::Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    let principal = principal_ext.and_then(|axum::extract::Extension(p)| p);
+    let is_admin = check_auth(&st.cfg, &headers) || principal.as_ref().is_some_and(|p| p.is_admin);
+    if is_admin {
+        return catalog_json_control_result(st.control.library_item_provenance(&id).await);
     }
-    catalog_json_control_result(st.control.library_item_provenance(&id).await)
+    if principal
+        .as_ref()
+        .is_some_and(crate::auth::AuthPrincipal::allows_media_playback)
+    {
+        return match st.control.library_item_provenance(&id).await {
+            Ok(v) => crate::auth::with_no_store_private(
+                Json(project_playback_provenance(&v)).into_response(),
+            ),
+            Err(e) => catalog_err_response(&e),
+        };
+    }
+    if principal.is_some() {
+        json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: playback permission required",
+        )
+    } else {
+        json_err(StatusCode::UNAUTHORIZED, "unauthorized")
+    }
 }
 
 pub(crate) async fn api_library_search(
@@ -4031,6 +4091,7 @@ mod tests {
             "provenance" => {
                 api_library_provenance(
                     State(st.clone()),
+                    None,
                     HeaderMap::new(),
                     AxumPath(id.to_string()),
                 )

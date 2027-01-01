@@ -1375,6 +1375,22 @@ pub(crate) fn reveal_modal(
     )
 }
 
+pub(crate) fn provider_setup(app: AppState, title: &'static str, detail: &'static str) -> AnyView {
+    dom::empty_state_actions(
+        title,
+        detail,
+        vec![dom::btn(
+            "btn primary",
+            "Open Sources & Clients",
+            move || {
+                app.navigate(crate::state::Route::Ops(crate::state::OpsTab::LiveTv(
+                    crate::state::LiveTvSubTab::Endpoints,
+                )));
+            },
+        )],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,20 +1513,4 @@ mod tests {
         assert_eq!(classify_watch_error("MSE codec unsupported").0, "browser");
         assert_eq!(classify_watch_error("HTTP 503 Off Air").0, "server");
     }
-}
-
-pub(crate) fn provider_setup(app: AppState, title: &'static str, detail: &'static str) -> AnyView {
-    dom::empty_state_actions(
-        title,
-        detail,
-        vec![dom::btn(
-            "btn primary",
-            "Open Sources & Clients",
-            move || {
-                app.navigate(crate::state::Route::Ops(crate::state::OpsTab::LiveTv(
-                    crate::state::LiveTvSubTab::Endpoints,
-                )));
-            },
-        )],
-    )
 }

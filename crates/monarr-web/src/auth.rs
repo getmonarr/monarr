@@ -944,6 +944,7 @@ pub(crate) fn is_public_unauth_route(method: &Method, path: &str) -> bool {
     }
     *method == Method::POST
         && (path == "/api/v1/auth/login"
+            || path == "/api/v1/auth/bootstrap"
             || path == "/api/v1/auth/logout"
             || path == "/api/v1/auth/plex/pin"
             || path == "/api/v1/auth/invite/redeem"
@@ -1365,6 +1366,14 @@ fn is_single_media_segment(seg: &str) -> bool {
     !seg.is_empty() && !seg.contains('/') && !seg.contains('\\') && seg != "." && seg != ".."
 }
 
+fn is_library_playback_provenance_route(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && path
+            .strip_prefix("/api/v1/library/")
+            .and_then(|rest| rest.strip_suffix("/provenance"))
+            .is_some_and(is_single_media_segment)
+}
+
 /// Strictly scopes non-admin playback-granted requester sessions to viewer playback,
 /// subtitle/HLS/stream, playback progress, reader page/progress, and the requester’s own
 /// resume routes; admin-only/unmatched paths (like `/media/test.mkv` or foreign users) stay denied.
@@ -1383,17 +1392,35 @@ fn is_requester_playback_route(method: &Method, path: &str, principal_uid: Optio
             Method::GET | Method::HEAD => {
                 matches!(
                     tail,
-                    "stream" | "subtitles" | "media-info" | "hls/master.m3u8"
+                    "stream"
+                        | "subtitles"
+                        | "media-info"
+                        | "hls/master.m3u8"
+                        | "master.m3u8"
+                        | "main.m3u8"
                 ) || tail
                     .strip_prefix("subtitles/")
                     .is_some_and(is_single_media_segment)
                     || tail
                         .strip_prefix("hls/")
                         .is_some_and(is_single_media_segment)
+                    || tail.strip_prefix("Trickplay/").is_some_and(|tp| {
+                        tp.split_once('/').is_some_and(|(w, seg)| {
+                            is_single_media_segment(w) && is_single_media_segment(seg)
+                        })
+                    })
             }
             Method::POST => tail == "hls/start",
             _ => false,
         };
+    }
+    if let Some(rest) = sub.strip_prefix("/Audio/") {
+        let Some((id, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        return is_single_media_segment(id)
+            && matches!(*method, Method::GET | Method::HEAD)
+            && matches!(tail, "stream" | "universal");
     }
     if let Some(id) = sub.strip_prefix("/stream/") {
         return is_single_media_segment(id) && matches!(*method, Method::GET | Method::HEAD);
@@ -1440,15 +1467,25 @@ fn is_requester_playback_route(method: &Method, path: &str, principal_uid: Optio
         let Some((req_uid, tail)) = rest.split_once('/') else {
             return false;
         };
-        return *method == Method::GET
-            && is_single_media_segment(req_uid)
-            && principal_uid == Some(req_uid)
-            && tail == "Items/Resume";
+        if !is_single_media_segment(req_uid) || principal_uid != Some(req_uid) {
+            return false;
+        }
+        if *method == Method::GET && tail == "Items/Resume" {
+            return true;
+        }
+        if let Some(item_id) = tail.strip_prefix("PlayedItems/") {
+            return is_single_media_segment(item_id)
+                && matches!(*method, Method::POST | Method::DELETE);
+        }
+        return false;
     }
     if sub == "/Sessions" {
         return *method == Method::GET;
     }
-    if sub == "/Sessions/Playing/Progress" {
+    if matches!(
+        sub,
+        "/Sessions/Playing" | "/Sessions/Playing/Progress" | "/Sessions/Playing/Stopped"
+    ) {
         return *method == Method::POST;
     }
     if let Some(rest) = sub.strip_prefix("/Sessions/") {
@@ -1860,9 +1897,10 @@ pub(crate) async fn session_rbac_middleware(
                 && (p.is_admin || seerr_session_allowed_route(&method, &path, false, is_manager))
         } else {
             let is_manager = p.role.eq_ignore_ascii_case("manager");
-            let requester_media_allowed = is_media_path
-                && p.allows_media_playback()
-                && is_requester_playback_route(&method, &path, p.user_id.as_deref());
+            let requester_media_allowed = p.allows_media_playback()
+                && ((is_media_path
+                    && is_requester_playback_route(&method, &path, p.user_id.as_deref()))
+                    || is_library_playback_provenance_route(&method, &path));
             p.is_admin
                 || is_portal_allowed_route(&method, &path)
                 || (is_manager && is_manager_allowed_route(&method, &path))
@@ -2095,6 +2133,7 @@ pub(crate) fn require_authenticated(
 pub fn router() -> Router<WebAppState> {
     Router::new()
         .route("/api/v1/auth/me", get(api_auth_me))
+        .route("/api/v1/auth/bootstrap", post(api_auth_bootstrap))
         .route("/api/v1/auth/ws-ticket", post(api_auth_ws_ticket))
         .route("/api/v1/auth/login", post(api_auth_login))
         .route("/api/v1/auth/logout", post(api_auth_logout))
@@ -2293,11 +2332,18 @@ async fn api_auth_ws_ticket(
 
 async fn api_auth_me(
     State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
     headers: HeaderMap,
 ) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_peer_ip = connect_info.map(|Extension(ConnectInfo(sa))| sa.ip());
     if let Some(p) = principal {
-        if check_auth(&st.cfg, &headers) || p.kind == "session" {
+        if check_auth(eff_cfg, &headers) || p.kind == "session" {
             // The member portal cannot fetch the admin module list. Its existing
             // quota check already tells us whether Requests is explicitly off.
             let (quota, requests_available) = if let Some(ref uid) = p.user_id {
@@ -2309,14 +2355,31 @@ async fn api_auth_me(
             } else {
                 (None, None)
             };
+            let setup_required = if p.kind != "session" {
+                st.control
+                    .seerr_auth_check()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        let zero_users = v.get("users_total").and_then(Value::as_u64) == Some(0);
+                        v.get("setup_required")
+                            .and_then(Value::as_bool)
+                            .map(|sr| sr && zero_users)
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             return Json(json!({
                 "authenticated": true,
                 "auth_required": true,
+                "setup_required": setup_required,
                 "kind": p.kind,
                 "user_id": p.user_id,
                 "username": p.username,
                 "role": p.role,
                 "is_admin": p.is_admin,
+                "allow_playback": p.allows_media_playback(),
                 "movie_quota_limit": p.movie_quota_limit,
                 "tv_quota_limit": p.tv_quota_limit,
                 "quota": quota,
@@ -2327,18 +2390,219 @@ async fn api_auth_me(
         }
     }
     let auth_check = st.control.seerr_auth_check().await.ok();
+    let setup_required = auth_check
+        .as_ref()
+        .and_then(|v| v.get("setup_required"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let zero_users = auth_check
+        .as_ref()
+        .and_then(|v| v.get("users_total"))
+        .and_then(Value::as_u64)
+        .is_none_or(|n| n == 0)
+        && auth_check
+            .as_ref()
+            .and_then(|v| v.get("admins_total"))
+            .and_then(Value::as_u64)
+            .is_none_or(|n| n == 0);
+    let loopback_onboarding = setup_required
+        && zero_users
+        && crate::middleware::allows_zero_user_direct_loopback_with_peer(
+            eff_cfg,
+            &headers,
+            raw_peer_ip,
+        );
     // No principal means the middleware found a configured token or local
     // users and no valid credential: the UI must show the sign-in gate.
     Json(json!({
         "authenticated": false,
         "auth_required": true,
-        "setup_required": auth_check
-            .as_ref()
-            .and_then(|v| v.get("setup_required"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        "setup_required": setup_required,
+        "loopback_onboarding": loopback_onboarding,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct Day0BootstrapBody {
+    username: String,
+    password: String,
+    #[serde(default)]
+    bootstrap_token: Option<String>,
+}
+
+async fn api_auth_bootstrap(
+    State(st): State<WebAppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ip_limiter: Option<Extension<Arc<AuthIpLimiter>>>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Json(body): Json<Day0BootstrapBody>,
+) -> Response {
+    let eff_cfg = eff_cfg_ext
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let raw_sa = connect_info.map(|Extension(ConnectInfo(sa))| sa);
+    let raw_peer_ip = raw_sa.map(|sa| sa.ip());
+    let peer_ip = resolve_request_client_ip(raw_sa, &headers, eff_cfg.trusted_proxy_hops);
+    if !check_auth_ip_rate_limit(ip_limiter.as_ref().map(|Extension(l)| l.as_ref()), peer_ip) {
+        return json_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many authentication attempts; try again later",
+        );
+    }
+
+    // Strict browser CSRF guard even before a session cookie exists: block cross-site
+    // fetches and require matching Origin whenever browser fetch/origin headers appear.
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+    }
+    let has_browser_context = headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || headers.contains_key("sec-fetch-mode")
+        || headers.contains_key(header::REFERER);
+    if has_browser_context {
+        let exp_scheme = crate::middleware::expected_origin_scheme(eff_cfg, &headers, raw_peer_ip);
+        let origin_ok = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|origin_str| {
+                headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|host_str| {
+                        crate::middleware::is_same_origin_header(origin_str, host_str, exp_scheme)
+                    })
+            });
+        if !origin_ok {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "cross-origin request blocked (CSRF): matching Origin header required",
+            );
+        }
+    }
+
+    let auth_state = match st.control.seerr_auth_check().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let setup_required = auth_state
+        .get("setup_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_existing_users = auth_state
+        .get("users_total")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 0)
+        || auth_state
+            .get("admins_total")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
+    if !setup_required || has_existing_users {
+        return json_err(
+            StatusCode::CONFLICT,
+            "Initial administrator setup is already complete. Sign in with your account.",
+        );
+    }
+
+    let supplied_tok = body
+        .bootstrap_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_tok_matches = supplied_tok.is_some_and(|tok| {
+        eff_cfg.auth_token.as_ref().is_some_and(|expected| {
+            !expected.is_empty() && SecretString::new(tok.to_string()) == *expected
+        })
+    });
+    let header_admin_ok =
+        principal.as_ref().is_some_and(|p| p.is_admin) || check_auth(eff_cfg, &headers);
+    let direct_loopback_ok = supplied_tok.is_none()
+        && crate::middleware::allows_zero_user_direct_loopback_with_peer(
+            eff_cfg,
+            &headers,
+            raw_peer_ip,
+        );
+    if !body_tok_matches && !header_admin_ok && !direct_loopback_ok {
+        return json_err(
+            StatusCode::UNAUTHORIZED,
+            if supplied_tok.is_some() {
+                "That bootstrap token didn't match. Check bootstrap.token and try again."
+            } else {
+                "Enter the one-time bootstrap token from bootstrap.token to set up Monarr over the network."
+            },
+        );
+    }
+
+    let username = body.username.trim();
+    if username.is_empty() || body.password.is_empty() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Choose an administrator username and password.",
+        );
+    }
+    if username.starts_with("__") {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Choose a username without the reserved __ prefix.",
+        );
+    }
+    if body.password.len() > 1024 || body.password.chars().count() < 8 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Choose a password with at least 8 characters (1,024 bytes max).",
+        );
+    }
+
+    let created = match st
+        .control
+        .seerr_create_user(json!({
+            "username": username,
+            "password": body.password,
+            "role": "admin",
+            "enabled": true,
+        }))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+
+    match st
+        .control
+        .seerr_authenticate_local(username, &body.password)
+        .await
+    {
+        Ok(sess) => {
+            let mut resp_headers = HeaderMap::new();
+            attach_session_cookie_from_value(
+                &mut resp_headers,
+                eff_cfg,
+                &headers,
+                raw_peer_ip,
+                &sess,
+            );
+            with_no_store_private(
+                (
+                    StatusCode::CREATED,
+                    resp_headers,
+                    Json(json!({
+                        "ok": true,
+                        "authenticated": true,
+                        "user": sess.get("user").unwrap_or(&created),
+                    })),
+                )
+                    .into_response(),
+            )
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4218,13 +4482,25 @@ fn is_json_scalar_or_null(val: &Value) -> bool {
     )
 }
 
-fn project_personal_request_row(row: &Value) -> Value {
+fn project_personal_request_row(row: &Value, allows_playback: bool) -> Value {
     let mut out = serde_json::Map::new();
     if let Some(obj) = row.as_object() {
         for &key in PERSONAL_REQUEST_PUBLIC_FIELDS {
             if let Some(val) = obj.get(key) {
                 if is_json_scalar_or_null(val) {
                     out.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+        if allows_playback {
+            for key in ["catalog_item_id", "media_file_id"] {
+                if let Some(s) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_single_media_segment(s))
+                {
+                    out.insert(key.to_string(), json!(s));
                 }
             }
         }
@@ -4269,6 +4545,9 @@ async fn api_requests_mine(
             }
         },
     };
+    let allows_playback = principal
+        .as_ref()
+        .is_some_and(AuthPrincipal::allows_media_playback);
     let mut seen_ids = std::collections::HashSet::with_capacity(rows.len());
     let mut projected = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -4284,7 +4563,7 @@ async fn api_requests_mine(
                 "invalid personal request snapshot",
             ));
         }
-        projected.push(project_personal_request_row(row));
+        projected.push(project_personal_request_row(row, allows_playback));
     }
     with_no_store_private(Json(Value::Array(projected)).into_response())
 }
@@ -9224,5 +9503,489 @@ mod tests {
             &json!({ "role": "requester", "enabled": false }),
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn day0_loopback_bootstrap_and_household_playback_rbac_end_to_end() {
+        use axum::body::{to_bytes, Body};
+        use axum::extract::ConnectInfo;
+        use axum::http::{header, Request, StatusCode};
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        #[derive(Default)]
+        struct Day0AndPortalControl {
+            users_created: Mutex<Vec<Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for Day0AndPortalControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({ "secret": "admin-only" }))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                let n = self.users_created.lock().unwrap().len() as u64;
+                Ok(json!({
+                    "users_total": n,
+                    "admins_total": n,
+                    "setup_required": n == 0,
+                }))
+            }
+            async fn seerr_create_user(&self, req: Value) -> Result<Value> {
+                let mut g = self.users_created.lock().unwrap();
+                let u = json!({
+                    "id": "u-admin-1",
+                    "username": req["username"],
+                    "role": req["role"],
+                    "enabled": true,
+                });
+                g.push(u.clone());
+                Ok(u)
+            }
+            async fn seerr_authenticate_local(
+                &self,
+                username: &str,
+                _password: &str,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "token": "sess-admin-1",
+                    "user": {
+                        "id": "u-admin-1",
+                        "username": username,
+                        "role": "admin",
+                        "enabled": true,
+                    }
+                }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                match token {
+                    "sess-admin-1" => Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-admin-1", "username": "operator", "role": "admin", "enabled": true }
+                    })),
+                    "sess-family-play" => Ok(json!({
+                        "valid": true,
+                        "user": {
+                            "id": "u-fam",
+                            "username": "maya",
+                            "role": "requester",
+                            "enabled": true,
+                            "allow_playback": true,
+                        }
+                    })),
+                    "sess-family-noplay" => Ok(json!({
+                        "valid": true,
+                        "user": {
+                            "id": "u-guest",
+                            "username": "guest",
+                            "role": "requester",
+                            "enabled": true,
+                            "allow_playback": false,
+                        }
+                    })),
+                    _ => Ok(json!({ "valid": false })),
+                }
+            }
+            async fn seerr_user_quota(&self, _user_id: &str) -> Result<Value> {
+                Ok(json!({ "can_request": true, "unlimited": true }))
+            }
+            async fn require_module_enabled(&self, _id: monarr_core::ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn seerr_compat_user_request_snapshot(&self, user_id: &str) -> Result<Value> {
+                Ok(json!([{
+                    "id": "req-1",
+                    "user_id": user_id,
+                    "title": "Spirited Away",
+                    "kind": "movie",
+                    "status": "available",
+                    "media_status": "available",
+                    "catalog_item_id": "cat-movie-1",
+                }]))
+            }
+            async fn request_tracking(&self) -> Result<Option<Value>> {
+                Ok(Some(json!({
+                    "items": [{
+                        "title": "Spirited Away",
+                        "kind": "movie",
+                        "stage": "Available",
+                        "visible": true,
+                        "catalog_item_id": "cat-movie-1",
+                    }]
+                })))
+            }
+            async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+                Ok(json!({
+                    "item": { "id": item_id, "title": "Spirited Away", "kind": "movie" },
+                    "overall_safety": { "safe_to_delete_file": false, "hnr_locked": true },
+                    "transfers": [{ "info_hash": "deadbeef", "tracker": "https://private.tracker/announce?passkey=secret" }],
+                    "files": [{
+                        "media_file_id": "mf-77",
+                        "path": "/mnt/nas/private_root/Movies/Spirited Away (2001)/Spirited.Away.2001.mkv",
+                    }]
+                }))
+            }
+        }
+
+        let ctrl: Arc<dyn monarr_kernel::ControlPlane> = Arc::new(Day0AndPortalControl::default());
+        let media_stub = axum::Router::new()
+            .route(
+                "/Videos/{id}/media-info",
+                axum::routing::get(|| async { axum::Json(json!({ "ok": true })) }),
+            )
+            .route(
+                "/Videos/{id}/hls/start",
+                axum::routing::post(|| async {
+                    axum::Json(json!({ "session_id": "s1", "actual_start_secs": 8.0 }))
+                }),
+            )
+            .route(
+                "/hls/sessions/{sid}/seek",
+                axum::routing::post(|| async {
+                    axum::Json(json!({ "session_id": "s1", "actual_start_secs": 16.0 }))
+                }),
+            )
+            .route(
+                "/progress/{id}",
+                axum::routing::post(|| async { axum::Json(json!({ "ok": true })) }),
+            )
+            .route(
+                "/reader/items/{id}/manifest",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "revision": "r1", "page_count": 12 }))
+                }),
+            )
+            .route(
+                "/reader/items/{id}/pages/{page}",
+                axum::routing::get(|| async { "page-bytes" }),
+            )
+            .route(
+                "/reader/items/{id}/progress",
+                axum::routing::post(|| async { axum::Json(json!({ "ok": true })) }),
+            );
+        let app = crate::build_router(
+            WebAppState {
+                cfg: crate::WebConfig {
+                    auth_token: Some(SecretString::new("boot-secret-token")),
+                    auth_bypass_local_lan: false,
+                    ..Default::default()
+                },
+                control: Arc::clone(&ctrl),
+                mcp: None,
+                events: crate::EventBus::default(),
+            },
+            Some(media_stub),
+        );
+
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 51234));
+        let lan_peer = SocketAddr::from(([192, 168, 1, 44], 51234));
+
+        // 1. Day-0 /api/v1/auth/me advertises loopback_onboarding=true ONLY on direct non-proxied loopback.
+        let mut me_loop = Request::builder()
+            .uri("/api/v1/auth/me")
+            .body(Body::empty())
+            .unwrap();
+        me_loop.extensions_mut().insert(ConnectInfo(loopback));
+        let me_loop_resp = app.clone().oneshot(me_loop).await.unwrap();
+        let me_loop_json: Value =
+            serde_json::from_slice(&to_bytes(me_loop_resp.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(me_loop_json["setup_required"], json!(true));
+        assert_eq!(me_loop_json["loopback_onboarding"], json!(true));
+
+        let mut me_lan = Request::builder()
+            .uri("/api/v1/auth/me")
+            .body(Body::empty())
+            .unwrap();
+        me_lan.extensions_mut().insert(ConnectInfo(lan_peer));
+        let me_lan_resp = app.clone().oneshot(me_lan).await.unwrap();
+        let me_lan_json: Value =
+            serde_json::from_slice(&to_bytes(me_lan_resp.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(me_lan_json["setup_required"], json!(true));
+        assert_eq!(me_lan_json["loopback_onboarding"], json!(false));
+
+        // 2. Non-loopback LAN and proxied loopback reject tokenless bootstrap (401); cross-origin CSRF rejected (403).
+        let mut lan_boot = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/bootstrap")
+            .header(header::HOST, "192.168.1.10:8787")
+            .header(header::ORIGIN, "http://192.168.1.10:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "operator", "password": "strong-password" }).to_string(),
+            ))
+            .unwrap();
+        lan_boot.extensions_mut().insert(ConnectInfo(lan_peer));
+        assert_eq!(
+            app.clone().oneshot(lan_boot).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut proxied_boot = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/bootstrap")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header("x-forwarded-for", "198.51.100.7")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "operator", "password": "strong-password" }).to_string(),
+            ))
+            .unwrap();
+        proxied_boot.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app.clone().oneshot(proxied_boot).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut csrf_boot = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/bootstrap")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "operator", "password": "strong-password" }).to_string(),
+            ))
+            .unwrap();
+        csrf_boot.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app.clone().oneshot(csrf_boot).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Direct loopback Day-0 bootstrap succeeds without token, creates admin, and sets monarr_session cookie;
+        //    any subsequent bootstrap attempt returns 409 Conflict.
+        let mut ok_boot = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/bootstrap")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": "operator", "password": "strong-password" }).to_string(),
+            ))
+            .unwrap();
+        ok_boot.extensions_mut().insert(ConnectInfo(loopback));
+        let ok_resp = app.clone().oneshot(ok_boot).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+        assert!(ok_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.starts_with("monarr_session=sess-admin-1;")));
+
+        let mut replay_boot = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/bootstrap")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "username": "second",
+                    "password": "strong-password",
+                    "bootstrap_token": "boot-secret-token"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        replay_boot.extensions_mut().insert(ConnectInfo(loopback));
+        assert_eq!(
+            app.clone().oneshot(replay_boot).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+
+        // 4. Household requester with allow_playback=true gets playback/HLS/reader/scoped-provenance access,
+        //    while admin/config/modules/transfers/secrets routes remain strictly 403 Forbidden.
+        let family_req = |method: &str, uri: &str, cookie: &str, body: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::COOKIE, format!("monarr_session={cookie}"));
+            if method != "GET" && method != "HEAD" {
+                b = b
+                    .header(header::ORIGIN, "http://127.0.0.1:8787")
+                    .header(header::CONTENT_TYPE, "application/json");
+            }
+            b.body(Body::from(body.unwrap_or("").to_string())).unwrap()
+        };
+
+        let fam_me = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/auth/me",
+                "sess-family-play",
+                None,
+            ))
+            .await
+            .unwrap();
+        let fam_me_json: Value =
+            serde_json::from_slice(&to_bytes(fam_me.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(fam_me_json["allow_playback"], json!(true));
+        assert_eq!(fam_me_json["is_admin"], json!(false));
+
+        for (method, uri, body) in [
+            ("GET", "/media/Videos/mf-77/media-info", None),
+            ("POST", "/media/Videos/mf-77/hls/start", Some("{}")),
+            ("POST", "/media/hls/sessions/s1/seek", Some("{}")),
+            ("POST", "/media/progress/mf-77", Some("{}")),
+            ("GET", "/media/reader/items/cbz-1/manifest", None),
+            ("GET", "/media/reader/items/cbz-1/pages/1", None),
+            ("POST", "/media/reader/items/cbz-1/progress", Some("{}")),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(family_req(method, uri, "sess-family-play", body))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected 200 on {method} {uri}"
+            );
+            let denied = app
+                .clone()
+                .oneshot(family_req(method, uri, "sess-family-noplay", body))
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 without allow_playback on {method} {uri}"
+            );
+        }
+
+        // Scoped provenance returns basename only (never host directory paths or tracker secrets) and 403s when allow_playback=false.
+        let prov_ok = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/library/cat-movie-1/provenance",
+                "sess-family-play",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prov_ok.status(), StatusCode::OK);
+        let prov_bytes = to_bytes(prov_ok.into_body(), 16 * 1024).await.unwrap();
+        let prov_str = std::str::from_utf8(&prov_bytes).unwrap();
+        assert!(!prov_str.contains("/mnt/nas/private_root"));
+        assert!(!prov_str.contains("passkey=secret"));
+        assert!(!prov_str.contains("deadbeef"));
+        let prov_json: Value = serde_json::from_slice(&prov_bytes).unwrap();
+        assert_eq!(
+            prov_json["files"][0]["path"],
+            json!("Spirited.Away.2001.mkv")
+        );
+        assert_eq!(prov_json["files"][0]["media_file_id"], json!("mf-77"));
+
+        let prov_denied = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/library/cat-movie-1/provenance",
+                "sess-family-noplay",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prov_denied.status(), StatusCode::FORBIDDEN);
+
+        // Tracking & personal requests expose catalog_item_id only to allow_playback=true sessions.
+        let mine_play = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/requests/mine",
+                "sess-family-play",
+                None,
+            ))
+            .await
+            .unwrap();
+        let mine_play_json: Value =
+            serde_json::from_slice(&to_bytes(mine_play.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(mine_play_json[0]["catalog_item_id"], json!("cat-movie-1"));
+
+        let track_play = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/requests/tracking",
+                "sess-family-play",
+                None,
+            ))
+            .await
+            .unwrap();
+        let track_play_json: Value =
+            serde_json::from_slice(&to_bytes(track_play.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(
+            track_play_json["items"][0]["catalog_item_id"],
+            json!("cat-movie-1")
+        );
+
+        let track_noplay = app
+            .clone()
+            .oneshot(family_req(
+                "GET",
+                "/api/v1/requests/tracking",
+                "sess-family-noplay",
+                None,
+            ))
+            .await
+            .unwrap();
+        let track_noplay_json: Value =
+            serde_json::from_slice(&to_bytes(track_noplay.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert!(track_noplay_json["items"][0]
+            .get("catalog_item_id")
+            .is_none());
+
+        // Admin/config/modules/transfers/transition/library-list routes remain strictly 403 Forbidden even with allow_playback=true.
+        for (method, admin_uri) in [
+            ("GET", "/api/v1/config"),
+            ("PATCH", "/api/v1/config"),
+            ("GET", "/api/v1/status"),
+            ("GET", "/api/v1/modules"),
+            ("GET", "/api/v1/transfers"),
+            ("GET", "/api/v1/library"),
+            ("POST", "/api/v1/library/cat-movie-1/search"),
+        ] {
+            let forbidden = app
+                .clone()
+                .oneshot(family_req(
+                    method,
+                    admin_uri,
+                    "sess-family-play",
+                    (method != "GET").then_some("{}"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                forbidden.status(),
+                StatusCode::FORBIDDEN,
+                "admin route {method} {admin_uri} must stay 403 for playback requester"
+            );
+        }
     }
 }

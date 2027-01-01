@@ -434,6 +434,9 @@ pub struct AuthSession {
     pub unlocked: bool,
     pub auth_required: bool,
     pub is_admin: bool,
+    pub allow_playback: bool,
+    pub setup_required: bool,
+    pub loopback_onboarding: bool,
     pub kind: String,
     pub role: String,
     pub username: String,
@@ -444,6 +447,32 @@ pub struct AuthSession {
     pub requests_browse_only: bool,
     pub suggestions_available: bool,
     pub logout_pending: bool,
+}
+
+/// True when a verified user record carries an explicit playback grant.
+pub fn user_allows_playback(user: Option<&Value>) -> bool {
+    let Some(raw) = user else {
+        return false;
+    };
+    if raw.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let perm_bits = raw.get("permissions").and_then(Value::as_u64).unwrap_or(0);
+    let has_perm_bit = (perm_bits & ((1 << 8) | (1 << 7))) != 0;
+    let has_explicit_flag = raw.get("allow_playback").and_then(Value::as_bool) == Some(true)
+        || raw.get("media_playback").and_then(Value::as_bool) == Some(true)
+        || raw
+            .get("notify_prefs_json")
+            .and_then(|p| p.get("media_playback"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        || raw
+            .get("notify_prefs_json")
+            .and_then(|p| p.get("invite_scope"))
+            .and_then(|s| s.get("allow_playback"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    has_perm_bit || has_explicit_flag
 }
 
 /// Session data supplies access on a direct visit to My Requests.
@@ -467,11 +496,18 @@ impl AuthSession {
             ""
         };
         let session_user = !user_id.is_empty();
+        let is_admin = !required || b_field(me, &["is_admin"]);
+        let allow_playback = is_admin
+            || b_field(me, &["allow_playback"])
+            || (kind == "session" && session_user && user_allows_playback(me.get("user")));
         Self {
             checked: true,
             unlocked: !required || b_field(me, &["authenticated"]),
             auth_required: required,
-            is_admin: !required || b_field(me, &["is_admin"]),
+            is_admin,
+            allow_playback,
+            setup_required: b_field(me, &["setup_required"]),
+            loopback_onboarding: b_field(me, &["loopback_onboarding"]),
             kind,
             role: s_field(me, &["role"]).into(),
             username: s_field(me, &["username"]).into(),
@@ -499,6 +535,9 @@ impl Default for AuthSession {
             unlocked: false,
             auth_required: false,
             is_admin: true,
+            allow_playback: false,
+            setup_required: false,
+            loopback_onboarding: false,
             kind: String::new(),
             role: "admin".to_string(),
             username: "admin".to_string(),
@@ -827,6 +866,7 @@ pub struct AppState {
     pub library_kind_target: RwSignal<Option<String>>,
     pub duplicates_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
+    pub portal_poll_tick: RwSignal<u64>,
 }
 
 impl AppState {
@@ -924,6 +964,7 @@ impl AppState {
             library_kind_target: RwSignal::new(None),
             duplicates_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
+            portal_poll_tick: RwSignal::new(0),
         }
     }
 
@@ -1161,6 +1202,11 @@ impl AppState {
         self.refresh_tick.update(|n| *n += 1);
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn trigger_portal_poll(&self) {
+        self.portal_poll_tick.update(|n| *n = n.wrapping_add(1));
+    }
+
     #[inline(never)]
     pub fn confirm_delete(
         &self,
@@ -1318,10 +1364,12 @@ pub fn sync_globe_privacy_mask(enabled: bool) {
     }
 }
 
+type ToastTimerEntry = (i32, wasm_bindgen::closure::Closure<dyn FnMut()>);
+type ToastTimerMap = std::collections::HashMap<u64, ToastTimerEntry>;
+
 thread_local! {
-    static TOAST_TIMERS: std::cell::RefCell<
-        std::collections::HashMap<u64, (i32, wasm_bindgen::closure::Closure<dyn FnMut()>)>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static TOAST_TIMERS: std::cell::RefCell<ToastTimerMap> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     static TOAST_EXPIRED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1440,5 +1488,62 @@ mod route_tests {
         assert!(sess.can_lock_session(false));
         assert_eq!(sess.user_id, "u1");
         assert!(open.user_id.is_empty());
+    }
+
+    #[test]
+    fn auth_session_tracks_playback_grant_and_day0_loopback_flags() {
+        use super::{user_allows_playback, AuthSession};
+        use crate::json_lite::json;
+
+        let plain_req = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "session",
+            "role": "requester",
+            "user_id": "u-req",
+            "user": { "id": "u-req", "enabled": true, "permissions": 0 }
+        }));
+        assert!(!plain_req.allow_playback);
+        assert!(!plain_req.setup_required);
+
+        let invite_playback = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "session",
+            "role": "requester",
+            "user_id": "u-play",
+            "user": {
+                "id": "u-play",
+                "enabled": true,
+                "notify_prefs_json": { "invite_scope": { "allow_playback": true } }
+            }
+        }));
+        assert!(invite_playback.allow_playback);
+
+        let bit_playback = AuthSession::verified(&json!({
+            "authenticated": true,
+            "auth_required": true,
+            "kind": "session",
+            "role": "requester",
+            "user_id": "u-bit",
+            "user": { "id": "u-bit", "enabled": true, "permissions": 256 }
+        }));
+        assert!(bit_playback.allow_playback);
+        assert!(!user_allows_playback(Some(&json!({
+            "id": "u-dis",
+            "enabled": false,
+            "permissions": 256,
+            "allow_playback": true
+        }))));
+
+        let day0_loopback = AuthSession::verified(&json!({
+            "authenticated": false,
+            "auth_required": true,
+            "setup_required": true,
+            "loopback_onboarding": true,
+        }));
+        assert!(!day0_loopback.unlocked);
+        assert!(day0_loopback.setup_required);
+        assert!(day0_loopback.loopback_onboarding);
     }
 }

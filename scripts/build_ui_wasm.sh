@@ -234,18 +234,28 @@ D.addEventListener('click', async e => {
     } catch (_) {}
 
     const primary = init({ module_or_path: '/assets/monarr-ui.wasm?v=__WASM_V__' });
-    window.monarrLoadAdmin = async () => {
-      const p = await primary;
-      const L = async (u, h) => {
-        const r = await fetch(u);
-        if (!r.ok || r.headers.get('ETag') !== h) throw new Error('Administration tools changed. Refresh the page.');
-        await WebAssembly.instantiate(await r.arrayBuffer(), { primary: p });
-      };
-      await Promise.all([
-        L('/assets/monarr-admin.wasm?v=__ADMIN_HASH__', '"__ADMIN_HASH__"'),
-        L('/assets/monarr-settings.wasm?v=__SETTINGS_HASH__', '"__SETTINGS_HASH__"'),
-      ]);
+    let adminLoad, settingsLoad;
+    const loadSplit = async (u, h) => {
+      const p = await primary, r = await fetch(u);
+      if (!r.ok) throw new Error('Administration tools changed. Refresh the page.');
+      const raw = (r.headers.get('ETag') || '').trim(), etag = raw.replace(/^[Ww][/]/, '').trim();
+      const ct = (r.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+      if (raw === h && ct === 'application/wasm' && WebAssembly.instantiateStreaming) {
+        await WebAssembly.instantiateStreaming(r, { primary: p });
+        return;
+      }
+      const buf = await r.arrayBuffer();
+      if (etag !== h) {
+        if (!crypto?.subtle) throw new Error('Administration tools changed. Refresh the page.');
+        const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+        let hex = '';
+        for (let i = 0; i < 8; i++) hex += dig[i].toString(16).padStart(2, '0');
+        if ('"' + hex + '"' !== h) throw new Error('Administration tools changed. Refresh the page.');
+      }
+      await WebAssembly.instantiate(buf, { primary: p });
     };
+    window.monarrLoadAdmin = () => (adminLoad ||= loadSplit('/assets/monarr-admin.wasm?v=__ADMIN_HASH__', '"__ADMIN_HASH__"').catch(e => { adminLoad = null; throw e; }));
+    window.monarrLoadSettings = () => (settingsLoad ||= loadSplit('/assets/monarr-settings.wasm?v=__SETTINGS_HASH__', '"__SETTINGS_HASH__"').catch(e => { settingsLoad = null; throw e; }));
     window.monarrLoadSwarm = async (sel) => {
       if (!D.getElementById('swarm-css')) {
         await new Promise(r => {
@@ -360,19 +370,72 @@ if (typeof swarmMod.mount_swarm !== 'function' || typeof swarmMod.unmount_swarm 
 }
 
 const uiMod = new WebAssembly.Module(uiWasm);
-const imports = {};
-for (const imp of WebAssembly.Module.imports(uiMod)) {
-  imports[imp.module] ??= {};
-  if (imp.kind === 'function') imports[imp.module][imp.name] = () => 0;
-  else if (imp.kind === 'memory') imports[imp.module][imp.name] = new WebAssembly.Memory({ initial: 1 });
-  else if (imp.kind === 'table') imports[imp.module][imp.name] = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
-  else if (imp.kind === 'global') imports[imp.module][imp.name] = new WebAssembly.Global({ value: 'i32', mutable: false }, 0);
-}
-const inst = new WebAssembly.Instance(uiMod, imports);
+const makePrimary = () => {
+  const imports = {};
+  for (const imp of WebAssembly.Module.imports(uiMod)) {
+    imports[imp.module] ??= {};
+    if (imp.kind === 'function') imports[imp.module][imp.name] = () => 0;
+    else if (imp.kind === 'memory') imports[imp.module][imp.name] = new WebAssembly.Memory({ initial: 1 });
+    else if (imp.kind === 'table') imports[imp.module][imp.name] = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+    else if (imp.kind === 'global') imports[imp.module][imp.name] = new WebAssembly.Global({ value: 'i32', mutable: false }, 0);
+  }
+  return new WebAssembly.Instance(uiMod, imports);
+};
 const admin = new WebAssembly.Module(fs.readFileSync(dist + '/monarr_admin.wasm'));
-new WebAssembly.Instance(admin, { primary: inst.exports });
 const settings = new WebAssembly.Module(fs.readFileSync(dist + '/monarr_settings.wasm'));
+// Verify each secondary module instantiates cleanly in isolation as well as together.
+new WebAssembly.Instance(admin, { primary: makePrimary().exports });
+new WebAssembly.Instance(settings, { primary: makePrimary().exports });
+const inst = makePrimary();
+new WebAssembly.Instance(admin, { primary: inst.exports });
 new WebAssembly.Instance(settings, { primary: inst.exports });
+
+// Verify weak-ETag normalization, streaming fast-path, and SHA-256 fallback reject tampered bytes.
+const adminBytes = fs.readFileSync(dist + '/monarr_admin.wasm');
+const adminDig = new Uint8Array(await crypto.subtle.digest('SHA-256', adminBytes));
+let expectedHex = '';
+for (let i = 0; i < 8; i++) expectedHex += adminDig[i].toString(16).padStart(2, '0');
+const expectedQuoted = '"' + expectedHex + '"';
+const bootText = fs.readFileSync(dist + '/monarr_boot.js', 'utf8');
+if (!bootText.includes('monarrLoadAdmin') || !bootText.includes('monarrLoadSettings')) {
+  throw new Error('monarr_boot.js missing decoupled split loaders');
+}
+const simLoad = async (headersObj, bodyBytes) => {
+  const p = makePrimary().exports;
+  const r = new Response(bodyBytes, { status: 200, headers: headersObj });
+  const raw = (r.headers.get('ETag') || '').trim(), etag = raw.replace(/^[Ww][/]/, '').trim();
+  const ct = (r.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (raw === expectedQuoted && ct === 'application/wasm' && WebAssembly.instantiateStreaming) {
+    await WebAssembly.instantiateStreaming(r, { primary: p });
+    return 'stream';
+  }
+  const buf = await r.arrayBuffer();
+  if (etag !== expectedQuoted) {
+    const dig = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+    let hex = '';
+    for (let i = 0; i < 8; i++) hex += dig[i].toString(16).padStart(2, '0');
+    if ('"' + hex + '"' !== expectedQuoted) throw new Error('mismatch');
+  }
+  await WebAssembly.instantiate(buf, { primary: p });
+  return etag === expectedQuoted ? 'weak' : 'sha256';
+};
+if (await simLoad({ ETag: expectedQuoted, 'Content-Type': 'application/wasm' }, adminBytes) !== 'stream') {
+  throw new Error('strong ETag streaming path failed');
+}
+if (await simLoad({ ETag: 'W/' + expectedQuoted }, adminBytes) !== 'weak') {
+  throw new Error('weak ETag normalization failed');
+}
+if (await simLoad({ ETag: '"proxy-transformed-gzip"' }, adminBytes) !== 'sha256') {
+  throw new Error('SHA-256 fallback on transformed ETag failed');
+}
+if (await simLoad({}, adminBytes) !== 'sha256') {
+  throw new Error('SHA-256 fallback on stripped ETag failed');
+}
+const tampered = Buffer.from(adminBytes);
+tampered[tampered.length - 1] ^= 0xff;
+let rejected = false;
+try { await simLoad({}, tampered); } catch (_) { rejected = true; }
+if (!rejected) throw new Error('tampered split WASM was not rejected by SHA-256 check');
 const tbl = inst.exports.__wbindgen_externrefs;
 if (!(tbl instanceof WebAssembly.Table)) throw new Error('missing __wbindgen_externrefs table');
 if (tbl.length <= 1024) tbl.grow(1025 - tbl.length);

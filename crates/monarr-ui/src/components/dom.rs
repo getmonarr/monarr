@@ -1276,7 +1276,7 @@ pub fn labelled_control(label: &'static str, control: AnyView) -> AnyView {
 /// local controls, never as a substitute for gating a network request.
 #[inline(never)]
 pub fn hide_when(condition: Box<dyn Fn() -> bool + Send + Sync>, content: AnyView) -> AnyView {
-    view! { <div class="conditional-content" hidden=move || condition()>{content}</div> }.into_any()
+    view! { <div class="conditional-content" hidden=condition>{content}</div> }.into_any()
 }
 
 /// An empty workspace should answer both “where am I?” and “what can I do here?”.

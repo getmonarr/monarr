@@ -895,6 +895,51 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 pub fn portal_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
+    #[cfg(target_arch = "wasm32")]
+    {
+        let poll_app = app.for_session();
+        let iv_cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            if poll_app.current_session()
+                && poll_app.auth.with_untracked(|a| a.unlocked && !a.is_admin)
+                && !crate::api::document().hidden()
+            {
+                poll_app.trigger_portal_poll();
+            }
+        });
+        let iv_id = crate::api::window()
+            .set_interval_with_callback_and_timeout_and_arguments_0(
+                wasm_bindgen::JsCast::unchecked_ref(iv_cb.as_ref()),
+                15_000,
+            )
+            .ok();
+        let vis_app = app.for_session();
+        let vis_cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            if vis_app.current_session()
+                && vis_app.auth.with_untracked(|a| a.unlocked && !a.is_admin)
+                && !crate::api::document().hidden()
+            {
+                vis_app.trigger_portal_poll();
+            }
+        });
+        let _ = crate::api::document().add_event_listener_with_callback(
+            "visibilitychange",
+            wasm_bindgen::JsCast::unchecked_ref(vis_cb.as_ref()),
+        );
+        let _iv_hold = StoredValue::new_local(iv_cb);
+        let vis_hold = StoredValue::new_local(vis_cb);
+        on_cleanup(move || {
+            if let Some(id) = iv_id {
+                crate::api::window().clear_interval_with_handle(id);
+            }
+            let _ = vis_hold.try_with_value(|cb| {
+                let _ = crate::api::document().remove_event_listener_with_callback(
+                    "visibilitychange",
+                    wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+                );
+            });
+        });
+    }
+
     let auth = app.auth.get_untracked();
     let available = auth.requests_available != Some(false);
     let requests_label = if auth.role.eq_ignore_ascii_case("manager") {
