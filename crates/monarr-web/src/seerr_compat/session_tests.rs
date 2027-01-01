@@ -907,6 +907,19 @@ impl ControlPlane for SecurityFixTestControl {
         Ok(Value::Array(self.blocklist.lock().unwrap().clone()))
     }
 
+    async fn seerr_blocklist_collection_remove(&self, collection_id: u64) -> Result<bool> {
+        let mut bl = self.blocklist.lock().unwrap();
+        let before = bl.len();
+        let exact = format!("collection:{collection_id}");
+        let prefix = format!("collection:{collection_id}:");
+        bl.retain(|e| {
+            !e["title"]
+                .as_str()
+                .is_some_and(|t| t == exact || t.starts_with(&prefix))
+        });
+        Ok(bl.len() < before)
+    }
+
     async fn seerr_blocklist_remove(
         &self,
         tmdb_id: u64,

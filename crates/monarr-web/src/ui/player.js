@@ -705,6 +705,22 @@ export async function openPlayer({play, file, start}) {
       let activeHlsSessionId = null;
       let activeHlsIsMse = false;
       let seekingServer = false;
+      let pendingPreRollSecs = 0;
+      let applyingPreRoll = false;
+      const applyPreRollNow = () => {
+        if (!(pendingPreRollSecs > 0) || !active() || revoked) return;
+        const targetLocal = pendingPreRollSecs;
+        pendingPreRollSecs = 0;
+        applyingPreRoll = true;
+        const clearPreRoll = () => { applyingPreRoll = false; };
+        video.addEventListener('seeked', clearPreRoll, {once: true});
+        setTimeout(clearPreRoll, 250);
+        try {
+          video.currentTime = targetLocal;
+        } catch (_) {
+          applyingPreRoll = false;
+        }
+      };
       const stopActiveHls = async () => {
         const sid = state.detach_hls(turn);
         activeHlsSessionId = null;
@@ -739,12 +755,18 @@ export async function openPlayer({play, file, start}) {
           if (!active() || revoked) return;
           if (updated && typeof updated.session_id === 'string') {
             activeHlsSessionId = updated.session_id;
-            const nextOffset = typeof updated.position_secs === 'number' && Number.isFinite(updated.position_secs) && updated.position_secs >= 0
-              ? updated.position_secs
-              : targetPos;
+            const hasActualStart = typeof updated.actual_start_secs === 'number' &&
+              Number.isFinite(updated.actual_start_secs) && updated.actual_start_secs >= 0;
+            const nextOffset = hasActualStart
+              ? updated.actual_start_secs
+              : (typeof updated.position_secs === 'number' && Number.isFinite(updated.position_secs) && updated.position_secs >= 0
+                  ? updated.position_secs
+                  : targetPos);
+            pendingPreRollSecs = hasActualStart ? Math.max(0, targetPos - nextOffset) : 0;
             state.hls_offset(turn, nextOffset);
             replacingCaptions = tracks.length > 0;
             syncCaptionsOffset();
+            retryingPlayback = true;
             const masterRevUrl = appendQueryParams(base + '/hls/master.m3u8', {rev});
             if (activeHlsIsMse) {
               startMseFmp4(masterRevUrl, nextOffset);
@@ -762,6 +784,7 @@ export async function openPlayer({play, file, start}) {
       video.ontimeupdate = () => save(false);
       video.onpause = video.onended = () => save();
       video.onseeking = () => {
+        if (applyingPreRoll) return;
         renewGrant(false).catch(() => {});
         if (activeHlsSessionId && !isTimeBuffered(video.currentTime)) {
           handleServerHlsSeek().catch(() => {});
@@ -808,6 +831,8 @@ export async function openPlayer({play, file, start}) {
         clearInterval(refresh);
         activeHlsSessionId = null;
         seekingServer = false;
+        pendingPreRollSecs = 0;
+        applyingPreRoll = false;
         pendingHlsFallback = null;
         retryingPlayback = false;
         mseCleanup();
@@ -838,6 +863,7 @@ export async function openPlayer({play, file, start}) {
         if (at < 0 && !retryingPlayback) return;
         retryingPlayback = false;
         if (at > 0) video.currentTime = at;
+        else if (!activeHlsIsMse && pendingPreRollSecs > 0) applyPreRollNow();
         if (firstMetadata && !audioOnly) state.choose_subtitle(turn, showingSlot());
         firstMetadata = false;
         captions.disabled = false;
@@ -989,6 +1015,11 @@ export async function openPlayer({play, file, start}) {
                 await appendBytes(targetSb, segBuf);
                 appended.add(segUrl);
               }
+              if (pendingPreRollSecs > 0 && (parsed.ended ||
+                  (video.buffered && video.buffered.length > 0 &&
+                   video.buffered.end(video.buffered.length - 1) >= pendingPreRollSecs))) {
+                applyPreRollNow();
+              }
               if (parsed.ended) {
                 if (ms.readyState === 'open') ms.endOfStream();
                 return;
@@ -1124,15 +1155,24 @@ export async function openPlayer({play, file, start}) {
               }
               return;
             }
+            const requestedStartSecs = startPos > 0 ? startPos : 0;
             const rawOffset = stream.position_secs;
-            const offset = rawOffset === undefined && !(startPos > 0)
+            const hasActualStart = typeof stream.actual_start_secs === 'number' &&
+              Number.isFinite(stream.actual_start_secs) && stream.actual_start_secs >= 0;
+            const reportedOffset = rawOffset === undefined && !(startPos > 0)
               ? 0
               : (typeof rawOffset === 'number' && Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : NaN);
+            const offset = hasActualStart ? stream.actual_start_secs : reportedOffset;
             if (!Number.isFinite(offset)) {
               if (!stream.reused) stop(stream.session_id);
               throw new Error('Invalid playback session offset.');
             }
-            if (stream.reused && Math.abs(offset - startPos) > 1) {
+            const reusedMismatch = Number.isFinite(reportedOffset) && (!hasActualStart || reportedOffset !== offset)
+              ? Math.abs(reportedOffset - requestedStartSecs) > 1
+              : (hasActualStart
+                  ? (requestedStartSecs < offset - 0.5 || requestedStartSecs - offset > 15)
+                  : Math.abs(offset - requestedStartSecs) > 1);
+            if (stream.reused && reusedMismatch) {
               throw new Error('This file is already streaming at another position. Close the other player or try direct play.');
             }
             const action = state.hls_ready(turn, video.currentTime, stream.session_id, stream.reused);
@@ -1141,6 +1181,7 @@ export async function openPlayer({play, file, start}) {
             if (!state.hls_offset(turn, offset)) {
               throw new Error('Invalid playback session offset.');
             }
+            pendingPreRollSecs = hasActualStart ? Math.max(0, requestedStartSecs - offset) : 0;
             activeHlsSessionId = stream.session_id;
             // HLS is paced by the server. Resume at the actual media time.
             speed.hidden = speed.disabled = true;

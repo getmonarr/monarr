@@ -11,12 +11,22 @@ pub(super) async fn list(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
+    let keep_catalog_link = principal
+        .as_ref()
+        .is_some_and(AuthPrincipal::allows_media_playback);
     match st.control.request_tracking().await {
         Ok(Some(mut snapshot)) => {
             if let Some(items) = snapshot.get_mut("items").and_then(Value::as_array_mut) {
                 items.retain(|v| v["visible"] == true);
                 for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                    item.remove("catalog_item_id");
+                    let valid_cat = keep_catalog_link
+                        && item
+                            .get("catalog_item_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(super::is_single_media_segment);
+                    if !valid_cat {
+                        item.remove("catalog_item_id");
+                    }
                 }
                 return with_no_store_private(
                     Json(json!({"items":items, "total":items.len()})).into_response(),

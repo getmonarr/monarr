@@ -13,4 +13,5 @@ pub mod settings_indexers;
 pub mod settings_profiles;
 pub mod settings_setup;
 pub mod settings_system;
+pub(crate) mod shared;
 pub mod transition;

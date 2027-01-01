@@ -39,14 +39,7 @@ fn short_id(raw: &str) -> String {
     raw.chars().take(8).collect()
 }
 
-pub(super) fn normalize_domain(raw: &str) -> String {
-    let t = raw.trim().to_ascii_lowercase();
-    if t == "crossseed" || t == "cross-seed" {
-        "cross_seed".to_string()
-    } else {
-        t
-    }
-}
+pub(super) use crate::views::shared::normalize_domain;
 
 fn phase_meta(phase: &str) -> (&'static str, &'static str) {
     match phase {

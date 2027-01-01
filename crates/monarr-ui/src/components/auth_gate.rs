@@ -1,7 +1,7 @@
 use crate::api::{api_get, api_post, b_field, s_field, set_token};
 use crate::components::dom::{self, IconKind};
 use crate::json_lite::json;
-use crate::state::{AppState, AuthSession};
+use crate::state::{AppState, AuthSession, Route, SettingsTab, SetupTarget};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -283,14 +283,24 @@ pub fn auth_gate(
     }
     let initial_invite = take_pending_invite(pending);
     let invite_prefilled = RwSignal::new(initial_invite.is_some());
+    let initial_setup =
+        initial_invite.is_none() && app.auth.with_untracked(|auth| auth.setup_required);
     let mode = RwSignal::new(
         if initial_invite.is_some() {
             "invite"
+        } else if initial_setup {
+            "setup"
         } else {
             "token"
         }
         .to_string(),
     );
+    let setup_user = RwSignal::new("admin".to_string());
+    let setup_pass = RwSignal::new(String::new());
+    let setup_tok = RwSignal::new(String::new());
+    let reveal_setup_tok = RwSignal::new(false);
+    let setup_next = RwSignal::new("transition".to_string());
+
     let token_in = RwSignal::new(String::new());
     let reveal_tok = RwSignal::new(false);
     let remember = RwSignal::new(false);
@@ -510,6 +520,83 @@ pub fn auth_gate(
         });
     };
 
+    let on_setup = on_unlocked.clone();
+    let submit_setup = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        crate::api::clear_token();
+        let u = setup_user.get_untracked().trim().to_string();
+        let p = setup_pass.get_untracked();
+        let tok = setup_tok.get_untracked().trim().to_string();
+        let loopback = app.auth.with_untracked(|a| a.loopback_onboarding);
+        if u.is_empty() || p.is_empty() {
+            error_msg.set("Choose an administrator username and password.".into());
+            return;
+        }
+        if u.starts_with("__") {
+            error_msg.set(
+                "Choose a username that doesn’t start with __ so you can sign in again.".into(),
+            );
+            return;
+        }
+        if let Some(err) = new_password_error(&p) {
+            error_msg.set(err.into());
+            return;
+        }
+        if !loopback && tok.is_empty() {
+            error_msg.set(
+                "Enter the one-time bootstrap token from bootstrap.token for network setup.".into(),
+            );
+            return;
+        }
+        busy.set(true);
+        error_msg.set(String::new());
+        let next_dest = setup_next.get_untracked();
+        let cb = on_setup.clone();
+        spawn_local(async move {
+            let mut payload = json!({
+                "username": u.clone(),
+                "password": p,
+            });
+            if !tok.is_empty() {
+                payload["bootstrap_token"] = json!(tok);
+            }
+            let res = api_post("/api/v1/auth/bootstrap", payload).await;
+            if let Err(e) = res {
+                busy.set(false);
+                if e.status == 409 {
+                    user_in.set(u);
+                    mode.set("password".into());
+                }
+                error_msg.set(e.message);
+                return;
+            }
+            let _ = setup_pass.try_set(String::new());
+            let _ = setup_tok.try_set(String::new());
+            let _ = reveal_setup_tok.try_set(false);
+            let me = api_get("/api/v1/auth/me").await;
+            busy.set(false);
+            match me {
+                Ok(me) if b_field(&me, &["authenticated"]) => {
+                    match next_dest.as_str() {
+                        "folders" => app.open_setup(SetupTarget::Folders),
+                        "transition" => app.navigate(Route::Settings(SettingsTab::Transition)),
+                        _ => app.navigate(Route::Overview),
+                    }
+                    finish_unlock(app, &cb, me);
+                }
+                _ => {
+                    user_in.set(u);
+                    mode.set("password".into());
+                    error_msg.set(
+                        "Administrator account created. Sign in with your new password.".into(),
+                    );
+                }
+            }
+        });
+    };
+
     let on_inv = on_unlocked;
     let submit_invite = move || {
         if busy.get_untracked() {
@@ -571,40 +658,152 @@ pub fn auth_gate(
         });
     };
 
+    let mut methods = Vec::with_capacity(5);
+    if app.auth.with_untracked(|a| a.setup_required) {
+        methods.push(("setup", "First-run setup"));
+    }
+    methods.extend([
+        ("token", "Admin token"),
+        ("password", "Password"),
+        ("plex", "Plex"),
+        ("invite", "Invite"),
+    ]);
     let mode_tabs = dom::el_role(
         "segmented w-full jc-c",
         "group",
         "Sign-in method".into(),
         false,
-        [
-            ("token", "Admin token"),
-            ("password", "Password"),
-            ("plex", "Plex"),
-            ("invite", "Invite"),
-        ]
-        .into_iter()
-        .map(|(key, label)| {
-            let current = move || mode.with(|v| v == key);
-            view! {
-                <button type="button" class="seg-btn" class:active=current
-                    aria-pressed=move || current().to_string() disabled=move || busy.get()
-                    on:click=move |_| {
-                        if mode.get_untracked() == key { return; }
-                        error_msg.set(String::new());
-                        reveal_tok.set(false);
-                        plex_code.set(String::new());
-                        plex_status.set(String::new());
-                        pass_in.set(String::new());
-                        invite_pass.set(String::new());
-                        mode.set(key.to_string());
-                    }>{label}</button>
-            }
-            .into_any()
-        })
-        .collect(),
+        methods
+            .into_iter()
+            .map(|(key, label)| {
+                let current = move || mode.with(|v| v == key);
+                view! {
+                    <button type="button" class="seg-btn" class:active=current
+                        aria-pressed=move || current().to_string() disabled=move || busy.get()
+                        on:click=move |_| {
+                            if mode.get_untracked() == key { return; }
+                            error_msg.set(String::new());
+                            reveal_tok.set(false);
+                            reveal_setup_tok.set(false);
+                            plex_code.set(String::new());
+                            plex_status.set(String::new());
+                            pass_in.set(String::new());
+                            setup_pass.set(String::new());
+                            invite_pass.set(String::new());
+                            mode.set(key.to_string());
+                        }>{label}</button>
+                }
+                .into_any()
+            })
+            .collect(),
     );
     let panel = dom::dyn_v(move || {
         match mode.get().as_str() {
+        "setup" => {
+            let loopback = app.auth.with(|a| a.loopback_onboarding);
+            let mut fields = vec![
+                if loopback {
+                    dom::div_s(
+                        "banner info",
+                        "Local loopback connection verified (127.0.0.1 / ::1). Create your administrator account and launch right in — no bootstrap token required.",
+                    )
+                } else {
+                    dom::el(
+                        "stack",
+                        vec![
+                            dom::div_s(
+                                "banner warn",
+                                "Network first-run access detected. Enter the one-time token from bootstrap.token to create your administrator account.",
+                            ),
+                            dom::el(
+                                "auth-token-row",
+                                vec![
+                                    credential(
+                                        "One-time bootstrap token",
+                                        ADMIN_TOKEN_PLACEHOLDER,
+                                        "off",
+                                        setup_tok,
+                                        Some(reveal_setup_tok),
+                                        None,
+                                    ),
+                                    dom::btn_dyn(
+                                        || "btn",
+                                        || false,
+                                        move || {
+                                            if reveal_setup_tok.get() {
+                                                "Hide token"
+                                            } else {
+                                                "Show token"
+                                            }
+                                            .to_string()
+                                        },
+                                        move || reveal_setup_tok.update(|v| *v = !*v),
+                                    ),
+                                ],
+                            ),
+                            dom::details_box(
+                                "auth-help",
+                                "",
+                                dom::text("Where do I find bootstrap.token?"),
+                                vec![
+                                    dom::p_s("field-hint", DOCKER_AUTH_HINT),
+                                    dom::p_s("field-hint", NATIVE_AUTH_HINT),
+                                ],
+                            ),
+                        ],
+                    )
+                },
+                credential(
+                    "Administrator username",
+                    "admin",
+                    "username",
+                    setup_user,
+                    None,
+                    None,
+                ),
+                credential(
+                    "Create password",
+                    "At least 8 characters",
+                    "new-password",
+                    setup_pass,
+                    None,
+                    Some(Box::new(submit_setup.clone())),
+                ),
+                dom::field_select(
+                    "After creating your account",
+                    setup_next,
+                    &[
+                        (
+                            "transition",
+                            "Launch 1-click *arr Transition Studio (migrate Sonarr/Radarr/Prowlarr)",
+                        ),
+                        ("folders", "Add media folders & browse existing library"),
+                        ("overview", "Open Monarr dashboard"),
+                    ],
+                ),
+                dom::btn_dyn(
+                    || "btn primary",
+                    move || busy.get(),
+                    move || {
+                        if busy.get() {
+                            "Setting up Monarr…".to_string()
+                        } else {
+                            match setup_next.get().as_str() {
+                                "folders" => "Create admin & add media folders".to_string(),
+                                "transition" => "Create admin & open Transition Studio".to_string(),
+                                _ => "Create admin & open Monarr".to_string(),
+                            }
+                        }
+                    },
+                    submit_setup.clone(),
+                ),
+            ];
+            fields.push(dom::p_s(
+                "field-hint",
+                "Already have an account or invite link? Choose Password or Invite above.",
+            ));
+            dom::el("stack", fields)
+        }
         "password" => dom::el("stack",vec![
             dom::p_s("field-hint", "Use the account you created on this server."),
             credential("Username or email", "Username or email", "username", user_in, None, None),
@@ -645,7 +844,7 @@ pub fn auth_gate(
             dom::p_s("field-hint","Use the admin token for setup. Already have an account? Choose Password or Plex. If you have an invite code, choose Invite."),
             dom::el("auth-token-row",vec![
                 credential("Administrator token", ADMIN_TOKEN_PLACEHOLDER,"off",token_in,Some(reveal_tok),Some(Box::new(submit_token.clone()))),
-                dom::btn_dyn(||"btn",||false,move||if reveal_tok.get() {"Hide token"} else {"Show token"}.to_string(),move||reveal_tok.update(|v|*v=!*v)),
+                dom::btn_dyn(||"btn",||false,move||if reveal_tok.get() {"Hide token"} else {"Show token"}.to_string(),move||reveal_tok.update(|v| *v = !*v)),
             ]),
             dom::details_box("auth-help","",dom::text("Where do I find my token?"),vec![
                 dom::p_s("field-hint",DOCKER_AUTH_HINT),
@@ -660,7 +859,12 @@ pub fn auth_gate(
     });
 
     dom::el("auth-gate",vec![dom::el_role("auth-card","main","Sign in".into(), false,vec![
-        view! { <h1 class="auth-title">{dom::icon(IconKind::Brand,26)} "Sign in to Monarr"</h1> }.into_any(),
+        view! {
+            <h1 class="auth-title">
+                {dom::icon(IconKind::Brand, 26)}
+                {move || if mode.with(|m| m == "setup") { "Welcome to Monarr" } else { "Sign in to Monarr" }}
+            </h1>
+        }.into_any(),
         mode_tabs,
         panel,
         dom::dyn_v(move || {

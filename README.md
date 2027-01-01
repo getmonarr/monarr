@@ -7,9 +7,9 @@
 [![Workspace CI](https://github.com/getmonarr/monarr/actions/workflows/ci.yml/badge.svg)](https://github.com/getmonarr/monarr/actions/workflows/ci.yml)
 [![Privacy and security checks](https://github.com/getmonarr/monarr/actions/workflows/privacy-security-guard.yml/badge.svg)](https://github.com/getmonarr/monarr/actions/workflows/privacy-security-guard.yml)
 
-Monarr is a self-hosted Rust application for managing a media library. Browse the films and shows you already have, track upcoming episodes, choose a release and follow it from download to playback. The browser, command line and [Model Context Protocol (MCP)](docs/MCP_AND_API_AGENT_GUIDE.md) tools share the same catalog.
+Monarr consolidates **8+ containers and ~3–4 GB of idle RAM** — **Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, Overseerr, and Maintainerr/Tautulli, plus a built-in HLS and Jellyfin-compatible media server** — into **one `<256 MiB` single-binary Rust application**.
 
-**Start with your own files.** You can import folders without connecting a downloader. When you're ready to automate, try one series with one client before enabling a schedule for the rest of the library.
+**Migrate safely without downtime or an external referee.** Built-in **Transition Studio** discovers your existing `*arr` stack, runs **shadow-mode parity verification** against your live folders, hard links, quality profiles, and download clients, and executes a **1-click local `*arr` quiescence cutover** with instant snapshot rollback — zero external referee service required. Prefer starting fresh? Point Monarr at your existing folders and browse or stream immediately before enabling any automation.
 
 <a id="60-second-quick-start"></a>
 
@@ -59,22 +59,26 @@ Leave the server running. The [example configuration](monarr.example.toml) place
 
 </details>
 
-### 2. Sign in
+### 2. Create your administrator account
 
-Open [127.0.0.1:8787](http://127.0.0.1:8787) on the host and choose **Admin token**. Use the token you configured or read the generated token privately from the appropriate file.
+Open [127.0.0.1:8787](http://127.0.0.1:8787) directly on the host. On a fresh local loopback install (`127.0.0.1` / `::1`), Monarr's **1-screen Day-0 onboarding** guides you straight through creating your administrator account and either **adding media folders** or launching **1-click `*arr` Transition Studio** — no token hunting required.
 
-| Installation | First sign-in token | Configuration |
+If you open Monarr across your LAN or through a reverse proxy on first boot, enter the one-time setup token from disk alongside your new administrator credentials:
+
+| Installation | Non-loopback first-run token | Configuration |
 | --- | --- | --- |
 | Default Compose | `./config/bootstrap.token` | `./config/monarr.toml` |
 | Cargo with the example settings | `./monarr-data/bootstrap.token` | `./monarr.toml` |
 
-Keep the token, configuration and vault key out of Git and support reports. Set up an administrator account and verify it in a private browser window before restarting. See [sign-in and recovery](docs/OPERATIONS.md#1-day-0-bootstrap--credential-custody) if the token is missing or you need to rotate it.
+Keep the token, configuration and vault key out of Git and support reports. See [sign-in and recovery](docs/OPERATIONS.md#1-day-0-bootstrap--credential-custody) if you need to rotate credentials.
 
-### 3. Import a folder
+### 3. Migrate an existing `*arr` stack or import a folder
 
-1. In Setup, choose **Browse my existing library**. Check that the folders are visible from inside Monarr.
-2. Open **Library → All Media → Import folders**. Review the paths and title counts. Leave **Allow automatic downloads for new titles** off for a browsing-only import.
-3. Choose **Import to library**. Monarr scans the folders again. Open a known title and check its episodes or movie file.
+- **Consolidate an existing `*arr` stack (Transition Studio):** Open **Manage → Migration** (`/settings/transition`), auto-discover your local Sonarr, Radarr, Lidarr, Readarr, Prowlarr, Bazarr, and Overseerr services, verify shadow-mode parity, and run a **1-click local `*arr` quiescence cutover** (with snapshot rollback and zero external referee service).
+- **Or start directly from your folders:**
+  1. In Setup, choose **Browse my existing library** and confirm your media folders are readable.
+  2. Open **Library → All Media → Import folders**, review the paths and title counts, and leave **Allow automatic downloads for new titles** off for a browsing-only import.
+  3. Choose **Import to library**, then open any title to inspect files or stream directly in your browser or a Jellyfin client.
 
 If the preview is empty, check the mount and the service user's read permissions before trying another scan. [First-use guide](docs/MONARR_FIRST_USE_REVIEW.md) · [Monarr in plain English](docs/MONARR_IN_PLAIN_ENGLISH.md)
 

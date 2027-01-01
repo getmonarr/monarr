@@ -21,34 +21,48 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-// The queue and Home inspector share one lazy module and in-flight load.
+// Operations (`monarr_admin.wasm`) and Settings (`monarr_settings.wasm`) load
+// independently on demand so `/settings` never pulls the admin/library bundle.
 #[derive(Clone, Copy)]
-struct AdminViews {
+pub(crate) struct AdminViews {
+    loader: &'static str,
+    label: &'static str,
     ready: RwSignal<Option<bool>>,
     loading: RwSignal<bool>,
 }
 
 impl AdminViews {
-    fn pending(self) -> Option<AnyView> {
+    fn new(loader: &'static str, label: &'static str) -> Self {
+        Self {
+            loader,
+            label,
+            ready: RwSignal::new(None),
+            loading: RwSignal::new(false),
+        }
+    }
+
+    pub(crate) fn pending(self) -> Option<AnyView> {
         let Self {
-            ready: admin_ready,
-            loading: admin_loading,
+            loader,
+            label,
+            ready: mod_ready,
+            loading: mod_loading,
         } = self;
-        let status = admin_ready.get();
+        let status = mod_ready.get();
         if status == Some(false) {
             return Some(view! {
                 <div class="card stack" role="alert">
-                    <p>"Couldn’t load the administration tools. Refresh to get the latest version."</p>
+                    <p>{format!("Couldn’t load the {label}. Refresh to get the latest version.")}</p>
                     <button class="btn" on:click=move |_| { let _ = window().location().reload(); }>"Refresh"</button>
                 </div>
             }.into_any());
         }
         if status.is_none() {
-            if let Ok(load) = js_sys::Reflect::get(&window(), &"monarrLoadAdmin".into())
+            if let Ok(load) = js_sys::Reflect::get(&window(), &loader.into())
                 .and_then(|v| v.dyn_into::<js_sys::Function>())
             {
-                if !admin_loading.get_untracked() {
-                    admin_loading.set(true);
+                if !mod_loading.get_untracked() {
+                    mod_loading.set(true);
                     spawn_local(async move {
                         let ok = match load.call0(&JsValue::UNDEFINED) {
                             Ok(promise) => wasm_bindgen_futures::JsFuture::from(
@@ -58,7 +72,7 @@ impl AdminViews {
                             .is_ok(),
                             Err(_) => false,
                         };
-                        let _ = admin_ready.try_set(Some(ok));
+                        let _ = mod_ready.try_set(Some(ok));
                     });
                 }
                 return Some(view! { <p role="status">"Loading workspace…"</p> }.into_any());
@@ -352,26 +366,19 @@ fn App() -> impl IntoView {
         }
     });
 
-    // The release loader links the administrative views into this instance's
-    // function table on first use. Development builds have a single module.
-    let admin = AdminViews {
-        ready: RwSignal::new(None),
-        loading: RwSignal::new(false),
-    };
+    // The release loader links the administrative and settings views into this
+    // instance's function table independently on first use.
+    let admin = AdminViews::new("monarrLoadAdmin", "administration tools");
+    let settings = AdminViews::new("monarrLoadSettings", "settings workspace");
     provide_context(admin);
     let route_body = move || {
         let r = app.route.get();
-        // Pipeline also calls shared controls that the optimizer can fold into
-        // the split administrative module. Wait for its table entries on cold links.
-        if matches!(
-            r,
-            Route::Pipeline(_)
-                | Route::Library(_)
-                | Route::Ops(_)
-                | Route::Settings(_)
-                | Route::Requests(RequestsTab::Users)
-        ) {
+        if matches!(r, Route::Pipeline(_) | Route::Library(_) | Route::Ops(_)) {
             if let Some(pending) = admin.pending() {
+                return pending;
+            }
+        } else if matches!(r, Route::Settings(_)) {
+            if let Some(pending) = settings.pending() {
                 return pending;
             }
         }

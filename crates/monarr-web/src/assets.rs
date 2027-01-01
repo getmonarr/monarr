@@ -423,4 +423,73 @@ mod tests {
             assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
         }
     }
+
+    #[tokio::test]
+    async fn boot_js_decouples_split_wasm_loaders_with_weak_etag_and_sha256_fallback() {
+        let plain_boot =
+            crate::handlers_core::asset_monarr_boot_js(HeaderMap::new(), Query(Default::default()))
+                .await;
+        assert_eq!(plain_boot.status(), StatusCode::OK);
+        let boot_bytes = axum::body::to_bytes(plain_boot.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let boot = std::str::from_utf8(&boot_bytes).unwrap();
+
+        // Separate loaders exist for admin and settings split WASM modules.
+        let admin_pos = boot
+            .find("monarrLoadAdmin")
+            .expect("monarrLoadAdmin defined");
+        let settings_pos = boot
+            .find("monarrLoadSettings")
+            .expect("monarrLoadSettings defined");
+        let admin_slice = &boot[admin_pos..settings_pos];
+        assert!(
+            admin_slice.contains("/assets/monarr-admin.wasm?v=")
+                && !admin_slice.contains("/assets/monarr-settings.wasm"),
+            "monarrLoadAdmin must not eagerly pull monarr-settings.wasm"
+        );
+        let settings_slice = &boot[settings_pos..];
+        let settings_end = settings_slice
+            .find("monarrLoadSwarm")
+            .unwrap_or(settings_slice.len());
+        assert!(
+            settings_slice[..settings_end].contains("/assets/monarr-settings.wasm?v=")
+                && !settings_slice[..settings_end].contains("/assets/monarr-admin.wasm"),
+            "monarrLoadSettings must not pull monarr-admin.wasm"
+        );
+
+        // Integrity guardrail: weak W/ normalization, instantiateStreaming fast path, and SHA-256 fallback.
+        assert!(boot.contains("/^[Ww][/]/"));
+        assert!(boot.contains("instantiateStreaming"));
+        assert!(boot.contains("SHA-256"));
+        assert!(boot.contains("crypto"));
+
+        // Weak ETag If-None-Match from Cloudflare/Nginx rewrites hits 304 on split WASM routes.
+        for (weak_etag, is_admin_mod) in [
+            (format!("W/{MONARR_ADMIN_WASM_ETAG}"), true),
+            (format!("W/{MONARR_SETTINGS_WASM_ETAG}"), false),
+        ] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                header::IF_NONE_MATCH,
+                HeaderValue::from_str(&weak_etag).unwrap(),
+            );
+            let resp = if is_admin_mod {
+                crate::handlers_core::asset_monarr_admin_wasm(hdrs, Query(Default::default())).await
+            } else {
+                crate::handlers_core::asset_monarr_settings_wasm(hdrs, Query(Default::default()))
+                    .await
+            };
+            assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        }
+
+        // Player JS includes actual_start_secs keyframe pre-roll sync.
+        let plain_player = player_js(HeaderMap::new(), Query(Default::default())).await;
+        assert_eq!(plain_player.status(), StatusCode::OK);
+        let player_bytes = axum::body::to_bytes(plain_player.into_body(), 512 * 1024)
+            .await
+            .unwrap();
+        let player_src = std::str::from_utf8(&player_bytes).unwrap();
+        assert!(player_src.contains("actual_start_secs"));
+    }
 }

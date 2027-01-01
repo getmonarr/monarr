@@ -103,7 +103,9 @@ impl PortalRead {
 
 #[inline(never)]
 fn read_portal(url: String, result: PortalRead, epoch: RwSignal<u64>) {
-    result.loading.set(true);
+    if result.data.with_untracked(Value::is_null) {
+        result.loading.set(true);
+    }
     result.error.set(None);
     let id = epoch.get_untracked();
     spawn_req_res(
@@ -275,6 +277,96 @@ fn is_admin(app: AppState) -> bool {
     app.auth.get().is_admin
 }
 
+fn can_play_portal(app: AppState) -> bool {
+    let auth = app.auth.get();
+    if !auth.unlocked {
+        return false;
+    }
+    if auth.is_admin {
+        app.modules.with(Vec::is_empty) || app.module_active("media-server")
+    } else {
+        auth.allow_playback
+    }
+}
+
+fn is_readable_portal_kind(row: &Value) -> bool {
+    let raw = s_field(row, &["kind", "media_type", "media_kind"]);
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "comic" | "comics" | "manga" | "book" | "books" | "illustrated"
+    ) || matches!(
+        crate::components::media_kind::canonical_item_kind(row).as_str(),
+        "comic" | "manga" | "book"
+    )
+}
+
+fn row_is_playable_ready(row: &Value) -> bool {
+    if !s_field(row, &["media_file_id"]).trim().is_empty() || b_field(row, &["in_library"]) {
+        return true;
+    }
+    for key in [
+        "stage",
+        "media_status",
+        "monarr_status",
+        "availability_status",
+        "availability",
+        "status",
+    ] {
+        if matches!(
+            s_field(row, &[key]).trim().to_ascii_lowercase().as_str(),
+            "available" | "partially available" | "partially_available" | "partial"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn portal_media_action(
+    allow_playback: bool,
+    row: &Value,
+    fallback_catalog_id: &str,
+) -> Option<(&'static str, &'static str, String, String)> {
+    if !allow_playback || !row_is_playable_ready(row) {
+        return None;
+    }
+    let cid = {
+        let direct = s_field(row, &["catalog_item_id"]).trim();
+        if !direct.is_empty() {
+            direct
+        } else {
+            fallback_catalog_id.trim()
+        }
+    };
+    let fid = s_field(row, &["media_file_id"]).trim();
+    if cid.is_empty() && fid.is_empty() {
+        return None;
+    }
+    if is_readable_portal_kind(row) {
+        Some(("read", "Read", cid.to_string(), fid.to_string()))
+    } else {
+        Some(("play", "Watch Now", cid.to_string(), fid.to_string()))
+    }
+}
+
+fn render_portal_media_btn(
+    cls: &'static str,
+    action: (&'static str, &'static str, String, String),
+) -> AnyView {
+    let (kind, label, cid, fid) = action;
+    if kind == "read" {
+        view! {
+            <button type="button" class=cls data-read=cid data-file=fid>{label}</button>
+        }
+        .into_any()
+    } else {
+        view! {
+            <button type="button" class=cls data-play=cid data-file=fid>{label}</button>
+        }
+        .into_any()
+    }
+}
+
 fn can_manage_session(auth: &AuthSession) -> bool {
     auth.is_admin || auth.role.eq_ignore_ascii_case("manager")
 }
@@ -438,6 +530,7 @@ struct ReqState {
     issue_busy_id: RwSignal<Option<String>>,
     inv_role: RwSignal<String>,
     inv_max_uses: RwSignal<String>,
+    inv_allow_playback: RwSignal<bool>,
     inv_creating: RwSignal<bool>,
 }
 
@@ -477,6 +570,7 @@ impl ReqState {
             issue_busy_id: d::sig_opt_str(),
             inv_role: d::sig_str("requester"),
             inv_max_uses: d::sig_str("1"),
+            inv_allow_playback: d::sig_bool(false),
             inv_creating: d::sig_bool(false),
         }
     }
@@ -505,6 +599,7 @@ impl ReqState {
         // A privileged or reusable link is a choice for this invitation only.
         let _ = self.inv_role.try_set("requester".into());
         let _ = self.inv_max_uses.try_set("1".into());
+        let _ = self.inv_allow_playback.try_set(false);
         receipt
     }
 
@@ -618,10 +713,14 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
     let list_epoch = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        let cur_tab = tab.get();
+        if cur_tab == RequestsTab::Requests {
+            let _poll = app.portal_poll_tick.get();
+        }
         let auth = app.auth.get();
         list_epoch.update(|e| *e = e.wrapping_add(1));
         // The native auth endpoints remain available when title requests are off.
-        let accounts = tab.get() == RequestsTab::Users
+        let accounts = cur_tab == RequestsTab::Users
             && auth.checked
             && auth.unlocked
             && auth.is_admin
@@ -635,7 +734,7 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
             st.invites.reset();
             return;
         }
-        match tab.get() {
+        match cur_tab {
             RequestsTab::Discover => {
                 st.quota_refresh.get();
                 read_portal("/api/v1/requests/quota".into(), st.quota, list_epoch);
@@ -691,6 +790,50 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
                 read_portal(url, st.series_items, st.search_epoch);
             }
         }
+    });
+
+    Effect::new(move |_| {
+        let poll = app.portal_poll_tick.get();
+        if poll == 0
+            || tab.get_untracked() != RequestsTab::Discover
+            || app.incognito.get_untracked()
+            || !requests_portal_available(app)
+        {
+            return;
+        }
+        let cur = st.selected_item.get_untracked();
+        if cur.is_null() || discover_status(&cur) == "available" {
+            return;
+        }
+        let tid = tmdb_id_of(&cur);
+        if tid <= 0 {
+            return;
+        }
+        let kind = norm_kind(&cur);
+        let id = st.detail_epoch.get_untracked();
+        let epoch = st.detail_epoch;
+        let sel = st.selected_item;
+        spawn_req_res(
+            "GET",
+            crate::api::sbuf!("/api/v1/discover/", kind, "/", tid),
+            None,
+            Box::new(move |response| {
+                if epoch.try_get_untracked() != Some(id) {
+                    return;
+                }
+                let latest = sel.get_untracked();
+                if tmdb_id_of(&latest) != tid || norm_kind(&latest) != kind {
+                    return;
+                }
+                if let Ok(v) = response {
+                    let detail = v.get("candidates").and_then(|c| c.get(0)).unwrap_or(&v);
+                    let merged = merge_detail_json(&latest, detail);
+                    if tmdb_id_of(&merged) == tid && norm_kind(&merged) == kind {
+                        sel.set(merged);
+                    }
+                }
+            }),
+        );
     });
 
     // Keep the same secondary navigation on every page in a workspace.
@@ -1527,6 +1670,25 @@ fn tracking_next(row: &Value, admin: bool) -> &str {
     }
 }
 
+fn tracking_next_for(row: &Value, admin: bool, allow_playback: bool) -> &'static str {
+    match s_field(row, &["stage"]) {
+        "Available" | "Partially available"
+            if !admin
+                && allow_playback
+                && !s_field(row, &["catalog_item_id", "media_file_id"])
+                    .trim()
+                    .is_empty() =>
+        {
+            if is_readable_portal_kind(row) {
+                "Ready to read right here in Monarr."
+            } else {
+                "Ready to watch right here in Monarr."
+            }
+        }
+        _ => "",
+    }
+}
+
 fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyView {
     let pages = RequestPages::new(query);
     let item = d::sig_null();
@@ -1572,21 +1734,30 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
                             source.push_str(" + request");
                         }
                         let stage = s_field(&r, &["stage"]).to_string();
-                        let next = tracking_next(&r, is_admin(app)).to_string();
+                        let allow_play = can_play_portal(app);
+                        let play_act = portal_media_action(allow_play, &r, "");
+                        let next_hint = tracking_next_for(&r, is_admin(app), allow_play);
+                        let next = if next_hint.is_empty() {
+                            tracking_next(&r, is_admin(app)).to_string()
+                        } else {
+                            next_hint.to_string()
+                        };
                         let kind = norm_kind(&r);
+                        let mut cell_btns = Vec::new();
+                        if let Some(act) = play_act {
+                            cell_btns.push(render_portal_media_btn("btn xs primary", act));
+                        }
+                        cell_btns.push(d::btn("btn xs", "Details", move || {
+                            item.set(r.clone());
+                            open.set(true);
+                        }));
                         d::tr_cells(vec![
                             d::td_t("sensitive-text", title),
                             d::td_t("", kind.into()),
                             d::td_t("", source),
                             d::td_t("", stage),
                             d::td_t("", next),
-                            d::td_v(
-                                "",
-                                d::btn("btn xs", "Details", move || {
-                                    item.set(r.clone());
-                                    open.set(true);
-                                }),
-                            ),
+                            d::td_v("", d::el("flex wrap g-6", cell_btns)),
                         ])
                     })
                     .collect();
@@ -1619,7 +1790,19 @@ fn tracking_panel(app: AppState, st: ReqState, query: RwSignal<String>) -> AnyVi
                         ));
                     }
                 }
-                lines.push(d::p_t("", tracking_next(&r, is_admin(app)).into()));
+                let allow_play = can_play_portal(app);
+                let next_hint = tracking_next_for(&r, is_admin(app), allow_play);
+                lines.push(d::p_t(
+                    "",
+                    if next_hint.is_empty() {
+                        tracking_next(&r, is_admin(app)).into()
+                    } else {
+                        next_hint.into()
+                    },
+                ));
+                if let Some(act) = portal_media_action(allow_play, &r, "") {
+                    lines.push(d::el1("flex", render_portal_media_btn("btn primary", act)));
+                }
                 if is_admin(app) && s_field(&r, &["stage"]) == "Action needed" {
                     lines.push(d::btn("btn primary", "Open transfers", move || {
                         open.set(false);
@@ -1789,6 +1972,7 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
                         let id_sv = StoredValue::new(id);
                         let title_sv = StoredValue::new(title.clone());
                         let updated_at_sv = StoredValue::new(updated_at);
+                        let row_sv = StoredValue::new(r.clone());
 
                         let mut title_cell = vec![d::span_t("sensitive-text", title)];
                         if !reason.is_empty() {
@@ -1797,6 +1981,43 @@ fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::Suggestion
 
                         let actions = d::dyn_v_boxed(Box::new(move || {
                             let mut btns = Vec::new();
+                            let allow_play = can_play_portal(app);
+                            if allow_play {
+                                let play_act = row_sv.with_value(|row| {
+                                    let fallback_cid = if s_field(row, &["catalog_item_id"])
+                                        .trim()
+                                        .is_empty()
+                                    {
+                                        let rk = norm_kind(row);
+                                        let rtitle =
+                                            s_field(row, &["title"]).trim().to_ascii_lowercase();
+                                        let rtmdb = tmdb_id_of(row);
+                                        st.tracking.data.with(|tr| {
+                                            arr_field(tr, &["items"])
+                                                .iter()
+                                                .find(|ti| {
+                                                    norm_kind(ti) == rk
+                                                        && ((rtmdb > 0 && tmdb_id_of(ti) == rtmdb)
+                                                            || (!rtitle.is_empty()
+                                                                && s_field(ti, &["title"])
+                                                                    .trim()
+                                                                    .to_ascii_lowercase()
+                                                                    == rtitle))
+                                                })
+                                                .map(|ti| {
+                                                    s_field(ti, &["catalog_item_id"]).to_string()
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                    } else {
+                                        String::new()
+                                    };
+                                    portal_media_action(allow_play, row, &fallback_cid)
+                                });
+                                if let Some(act) = play_act {
+                                    btns.push(render_portal_media_btn("btn xs primary", act));
+                                }
+                            }
                             // The service only allows moderation while a request is pending.
                             if can_manage(app) && st_lc == "pending" {
                                 btns.push(id_busy_btn(
@@ -3289,6 +3510,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 move || invite_uses(&st.inv_max_uses.get()).is_none(),
                                 || d::span_t("field-hint", "Enter a whole number from 1 to 100".into())
                             ),
+                            d::checkbox_row("check-row", "Allow playback", st.inv_allow_playback),
                             d::btn_dyn_title(
                                 "btn sm primary",
                                 Box::new(move || {
@@ -3305,13 +3527,19 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 }),
                                 Box::new(move || {
                                     let role = st.inv_role.get_untracked();
+                                    let allow_play = st.inv_allow_playback.get_untracked();
                                     let Some(max_uses) = invite_uses(&st.inv_max_uses.get_untracked()) else { return; };
                                     if app.incognito.get_untracked() || st.inv_creating.get_untracked() { return; }
                                     st.inv_creating.set(true);
+                                    let payload = if allow_play {
+                                        json!({ "assigned_role": role, "max_uses": max_uses, "scope": { "allow_playback": true } })
+                                    } else {
+                                        json!({ "assigned_role": role, "max_uses": max_uses })
+                                    };
                                     run_api(
                                         "POST",
                                         "/api/v1/auth/invites".to_string(),
-                                        json!({ "assigned_role": role, "max_uses": max_uses }),
+                                        payload,
                                         Box::new(move |response| {
                                             let _ = newest_invite.try_set(response["id"].as_str().map(str::to_owned));
                                             app.toast("ok", st.invite_created(&response, &role, max_uses));
@@ -3960,6 +4188,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                             ));
                         }
                         if !catalog_item_id.is_empty() && is_admin(app) {
+                            let cid_open = catalog_item_id.clone();
                             link_kids.push(d::btn_boxed(
                                 "btn xs",
                                 "Open in Library".to_string(),
@@ -3967,7 +4196,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                                 Box::new(move || {
                                     st.close_detail();
                                     app.detail_target.set(Some(DetailTarget {
-                                        item_id: catalog_item_id.clone(),
+                                        item_id: cid_open.clone(),
                                         initial_tab: "overview".to_string(),
                                     }));
                                 }),
@@ -3976,8 +4205,15 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         if already_queued && kind == "tv" {
                             link_kids.push(track_title(app, st, title_req));
                         }
+                        let portal_play =
+                            portal_media_action(can_play_portal(app), &it, &catalog_item_id);
+                        if let Some(act) = portal_play.clone() {
+                            link_kids.push(render_portal_media_btn("btn xs primary", act));
+                        }
                         if is_available {
-                            let destination = if b_field(&it, &["available_on_plex"]) {
+                            let destination = if portal_play.is_some() {
+                                "Available in the library — open it right in your browser."
+                            } else if b_field(&it, &["available_on_plex"]) {
                                 "Available on Plex. Open Plex and search for this title."
                             } else {
                                 "Available in the library. Search for this title in your media player."
@@ -5541,6 +5777,19 @@ mod tests {
         let available = json!({"stage":"Available","available_on_plex":true});
         assert!(super::tracking_next(&available, false).contains("Plex"));
         assert!(!super::tracking_next(&json!({"stage":"Available"}), false).contains("Plex"));
+        let local_video = json!({"stage":"Available","kind":"movie","catalog_item_id":"cat-1"});
+        assert_eq!(
+            super::portal_media_action(true, &local_video, ""),
+            Some(("play", "Watch Now", "cat-1".into(), String::new()))
+        );
+        assert_eq!(super::portal_media_action(false, &local_video, ""), None);
+        let local_comic = json!({"stage":"Available","kind":"comic","catalog_item_id":"cbz-1"});
+        assert_eq!(
+            super::portal_media_action(true, &local_comic, ""),
+            Some(("read", "Read", "cbz-1".into(), String::new()))
+        );
+        assert!(super::tracking_next_for(&local_video, false, true).contains("watch"));
+        assert!(super::tracking_next_for(&local_comic, false, true).contains("read"));
     }
 
     #[test]
