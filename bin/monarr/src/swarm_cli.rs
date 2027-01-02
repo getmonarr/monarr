@@ -10,9 +10,9 @@ use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use monarr_core::{ModuleId, MonarrConfig, SecretString};
 use monarr_kernel::ControlPlane;
+use monarr_swarm::EmbeddedRead;
 use serde_json::{json, Value};
 use std::io::Read;
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Args, Debug, Clone)]
@@ -250,13 +250,21 @@ pub fn read_secret_from_reader<R: Read>(mut reader: R) -> Result<String> {
     Ok(trimmed)
 }
 
-fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
-    match action {
-        MyceliumCommands::Status => ("status", json!({})),
-        MyceliumCommands::Standing => ("standing", json!({})),
-        MyceliumCommands::Tree => ("tree", json!({})),
+enum Dispatch {
+    Read(EmbeddedRead),
+    Exclusive(&'static str, Value),
+}
+
+fn build_dispatch_request(action: &MyceliumCommands) -> Dispatch {
+    let (name, payload) = match action {
+        MyceliumCommands::Status => return Dispatch::Read(EmbeddedRead::Status),
+        MyceliumCommands::Standing => return Dispatch::Read(EmbeddedRead::Standing),
+        MyceliumCommands::Tree => return Dispatch::Read(EmbeddedRead::Tree),
         MyceliumCommands::Search { query, limit } => {
-            ("search", json!({ "query": query, "limit": limit }))
+            return Dispatch::Read(EmbeddedRead::Search {
+                query: query.clone(),
+                limit: *limit,
+            });
         }
         MyceliumCommands::Invite {
             note,
@@ -311,7 +319,7 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
             }),
         ),
         MyceliumCommands::Request { sub } => match sub {
-            RequestCommands::List => ("requests", json!({})),
+            RequestCommands::List => return Dispatch::Read(EmbeddedRead::Requests),
             RequestCommands::Create {
                 title,
                 media_kind,
@@ -328,7 +336,7 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
             ),
         },
         MyceliumCommands::Flag { sub } => match sub {
-            FlagCommands::List => ("flags", json!({})),
+            FlagCommands::List => return Dispatch::Read(EmbeddedRead::Flags),
             FlagCommands::Submit {
                 info_hash,
                 reason_code,
@@ -345,7 +353,7 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
             ),
         },
         MyceliumCommands::Ingest { sub } => match sub {
-            IngestCommands::Policy => ("ingest_policy", json!({})),
+            IngestCommands::Policy => return Dispatch::Read(EmbeddedRead::IngestPolicy),
             IngestCommands::Preview {
                 media_file_id,
                 source_backend,
@@ -398,12 +406,71 @@ fn build_dispatch_request(action: &MyceliumCommands) -> (&'static str, Value) {
                 json!({ "dry_run": !*execute }),
             ),
         },
-        MyceliumCommands::Doctor => ("diagnostics", json!({})),
+        MyceliumCommands::Doctor => return Dispatch::Read(EmbeddedRead::Diagnostics),
+    };
+    Dispatch::Exclusive(name, payload)
+}
+
+// Two configurations can share a Monarr database yet select different
+// swarm-data directories. Never ask the daemon to open a supplied path.
+#[cfg(unix)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EmbeddedRequest {
+    profile: Option<[u64; 2]>,
+    read: EmbeddedRead,
+}
+
+#[cfg(unix)]
+impl EmbeddedRequest {
+    fn new(cfg: &MonarrConfig, read: EmbeddedRead) -> Self {
+        Self {
+            profile: monarr_swarm::SwarmPaths::new(cfg.general.data_dir.join("swarm-data"))
+                .root_identity()
+                .ok(),
+            read,
+        }
+    }
+
+    pub(crate) async fn serve(self, rt: &crate::MonarrRuntime) -> monarr_core::Result<Value> {
+        if self.profile.is_none() || self.profile != rt.swarm.paths().root_identity().ok() {
+            return Err(monarr_core::MonarrError::Policy(
+                "embedded Mycelium profile mismatch".into(),
+            ));
+        }
+        rt.read_embedded_mycelium(self.read).await
     }
 }
 
-pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<()> {
-    let stdin_secret = match &args.action {
+async fn execute(cfg: MonarrConfig, action: &MyceliumCommands) -> Result<Value> {
+    let (dispatch_action, mut payload) = match build_dispatch_request(action) {
+        Dispatch::Read(read) => {
+            if !cfg.modules.swarm {
+                bail!("Mycelium disabled");
+            }
+            #[cfg(unix)]
+            {
+                let request = crate::local_status::LocalRequest::EmbeddedMycelium(
+                    EmbeddedRequest::new(&cfg, read.clone()),
+                );
+                // Only absence of the daemon permits the existing offline path.
+                // A connected owner's refusal, timeout or bad reply is final.
+                if let Some(reply) = crate::local_status::request(&cfg, request).await? {
+                    return Ok(reply);
+                }
+            }
+            let rt = crate::MonarrRuntime::build(cfg).await?;
+            let result = rt.read_embedded_mycelium(read).await;
+            rt.shutdown(Duration::from_secs(2)).await;
+            return Ok(result?);
+        }
+        Dispatch::Exclusive(name, payload) => (name, payload),
+    };
+    #[cfg(unix)]
+    if crate::local_status::is_running(&cfg).await? {
+        bail!("this Mycelium command requires exclusive access, stop the embedded daemon first");
+    }
+    let stdin_secret = match action {
         MyceliumCommands::Invite {
             token_stdin: true, ..
         } => Some(read_secret_from_reader(std::io::stdin())?),
@@ -430,7 +497,6 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
     };
 
     let stdin_secret = stdin_secret.map(SecretString::new);
-    let (dispatch_action, mut payload) = build_dispatch_request(&args.action);
     let document = |path: &std::path::Path| -> Result<Value> {
         let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() || file.metadata()?.len() > 65536 {
@@ -438,7 +504,7 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
         }
         Ok(serde_json::from_reader(file.take(65537))?)
     };
-    match &args.action {
+    match action {
         MyceliumCommands::Invite {
             token_stdin: true,
             membership,
@@ -457,17 +523,21 @@ pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<(
         }
         _ => {}
     }
-    let rt = Arc::new(crate::runtime::MonarrRuntime::build(cfg).await?);
+    let rt = crate::MonarrRuntime::build(cfg).await?;
     let result = match rt.require_module_enabled(ModuleId::Swarm).await {
         Ok(()) => {
-            rt.dispatch_mycelium(dispatch_action, payload, stdin_secret.as_ref())
+            rt.dispatch_mycelium(dispatch_action, payload, stdin_secret.as_ref(), None)
                 .await
         }
         Err(e) => Err(e),
     };
     rt.shutdown(Duration::from_secs(2)).await;
 
-    let mut value = result?;
+    Ok(result?)
+}
+
+pub async fn run_mycelium_cli(cfg: MonarrConfig, args: MyceliumArgs) -> Result<()> {
+    let mut value = execute(cfg, &args.action).await?;
     monarr_core::redact_json_secrets(&mut value);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -486,6 +556,13 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    fn exclusive(action: &MyceliumCommands) -> (&'static str, Value) {
+        match build_dispatch_request(action) {
+            Dispatch::Exclusive(name, body) => (name, body),
+            Dispatch::Read(_) => panic!("unexpected relay of an exclusive command"),
+        }
+    }
+
     #[derive(Parser)]
     struct Wrapper {
         #[command(subcommand)]
@@ -496,6 +573,172 @@ mod tests {
     enum TestCmd {
         #[command(visible_aliases = ["myc", "swarm"])]
         Mycelium(MyceliumArgs),
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_relay_rejects_credentials_mutations_and_extra_fields() {
+        use crate::local_status::LocalRequest;
+        let valid = json!({"EmbeddedMycelium":{"profile":[2,1],"read":"Status"}});
+        assert!(serde_json::from_value::<LocalRequest>(valid.clone()).is_ok());
+        for field in ["actor", "profile_path", "secret", "execute", "dry_run"] {
+            let mut injected = valid.clone();
+            injected["EmbeddedMycelium"][field] = json!("untrusted");
+            assert!(serde_json::from_value::<LocalRequest>(injected).is_err());
+        }
+        for read in [
+            json!("Cryo"),
+            json!({"Invite":{"token_stdin":true}}),
+            json!({"Search":{"query":"Orbit","limit":1,"execute":true}}),
+            json!({"action":"status","payload":{"dry_run":false}}),
+        ] {
+            let mut injected = valid.clone();
+            injected["EmbeddedMycelium"]["read"] = read;
+            assert!(serde_json::from_value::<LocalRequest>(injected).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_relay_matches_in_process_reads_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.path().to_owned();
+        cfg.general.db_path = Some(tmp.path().join("monarr.db"));
+        cfg.modules.swarm = true;
+        cfg.modules.bt_external = false;
+        let rt = crate::MonarrRuntime::build(cfg.clone()).await.unwrap();
+        crate::local_status::start(&rt).await.unwrap();
+        let backend = rt.swarm.backend_if_open().await.unwrap();
+        for (args, name, input) in [
+            ("status", "status", json!({})),
+            ("standing", "standing", json!({})),
+            ("tree", "tree", json!({})),
+            (
+                "search Orbit --limit 7",
+                "search",
+                json!({"query":"Orbit","limit":7}),
+            ),
+            ("request list", "requests", json!({})),
+            ("flag list", "flags", json!({})),
+            ("ingest policy", "ingest_policy", json!({})),
+            ("doctor", "diagnostics", json!({})),
+        ] {
+            let parsed = Wrapper::try_parse_from(
+                ["monarr", "myc"].into_iter().chain(args.split_whitespace()),
+            )
+            .unwrap();
+            let TestCmd::Mycelium(command) = parsed.cmd;
+            let mut direct = rt.dispatch_mycelium(name, input, None, None).await.unwrap();
+            monarr_core::redact_json_secrets(&mut direct);
+            let mut relayed = execute(cfg.clone(), &command.action).await.unwrap();
+            for value in [&mut direct, &mut relayed] {
+                value.as_object_mut().unwrap().remove("observed_at");
+            }
+            assert_eq!(direct, relayed, "{args}");
+            if name != "search" {
+                let mut observer = rt
+                    .swarm_dispatch(name, json!({}), "web:swarm:session:one")
+                    .await
+                    .unwrap();
+                observer.as_object_mut().unwrap().remove("observed_at");
+                assert_eq!(direct, observer, "{args}");
+            }
+            assert!(std::sync::Arc::ptr_eq(
+                &backend,
+                &rt.swarm.backend_if_open().await.unwrap()
+            ));
+        }
+        drop(backend);
+        for actor in ["", "   ", "invalid\nsubject"] {
+            let err = rt
+                .swarm_dispatch("ingest_backfill", json!({"actor":"not-trusted"}), actor)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("operator required"));
+        }
+        assert!(rt
+            .swarm_dispatch("status", json!({"actor":"spoofed"}), "mcp:one")
+            .await
+            .is_err());
+        // The generic dispatcher must not be an unreviewed policy writer.
+        let revision = rt.swarm_policy_revision().await.unwrap();
+        let edit = json!({"max_auto_publishes_per_hour":1,"dry_run":false});
+        assert!(rt
+            .swarm_dispatch("ingest_policy_set", edit.clone(), "mcp:one")
+            .await
+            .is_err());
+        assert!(rt
+            .swarm_set_policy(edit.clone(), "", &revision)
+            .await
+            .is_err());
+        assert_eq!(revision, rt.swarm_policy_revision().await.unwrap());
+        let err = rt
+            .dispatch_mycelium("ingest_backfill", json!({"actor":"spoofed"}), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("operator required"));
+        for args in [
+            "cryo --enable --execute",
+            "request create --title Orbit --escrow-mbp 1",
+            "voucher redeem --voucher-stdin",
+        ] {
+            let parsed = Wrapper::try_parse_from(
+                ["monarr", "swarm"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+            .unwrap();
+            let TestCmd::Mycelium(command) = parsed.cmd;
+            let err = execute(cfg.clone(), &command.action).await.unwrap_err();
+            assert!(err.to_string().contains("requires exclusive access"));
+        }
+        let status = MyceliumCommands::Status;
+        assert_eq!(
+            execute(cfg.clone(), &status).await.unwrap()["cryo_active"],
+            false
+        );
+        let mut wrong = cfg.clone();
+        wrong.general.data_dir = tmp.path().join("different");
+        std::fs::create_dir_all(wrong.general.data_dir.join("swarm-data")).unwrap();
+        let err = execute(wrong.clone(), &status).await.unwrap_err();
+        assert!(err.to_string().contains("profile mismatch"));
+        assert!(!wrong.general.data_dir.join("swarm-data/swarm.db").exists());
+        {
+            let _cutover = rt.try_acquire_transition_write_gate("test").unwrap();
+            let err = execute(cfg.clone(), &status).await.unwrap_err();
+            assert!(err.to_string().contains("transition cutover"));
+            assert!(rt.swarm_policy_revision().await.is_err());
+            assert!(rt
+                .swarm_set_policy(edit.clone(), "mcp:one", &revision)
+                .await
+                .is_err());
+        }
+        rt.apply_module_toggle(ModuleId::Swarm, false)
+            .await
+            .unwrap();
+        assert!(execute(cfg.clone(), &status).await.is_err());
+        assert!(rt.swarm_policy_revision().await.is_err());
+        assert!(rt.swarm.backend_if_open().await.is_none());
+        rt.apply_module_toggle(ModuleId::Swarm, true).await.unwrap();
+        assert!(rt
+            .swarm_set_policy(edit.clone(), "mcp:one", &revision)
+            .await
+            .is_err());
+        let current = rt.swarm_policy_revision().await.unwrap();
+        let applied = rt
+            .swarm_set_policy(edit, "mcp:one", &current)
+            .await
+            .unwrap();
+        assert_eq!(applied["policy"]["max_auto_publishes_per_hour"], 1);
+        assert_eq!(execute(cfg, &status).await.unwrap()["opened"], true);
+        rt.swarm.shutdown_graceful(Duration::from_secs(2)).await;
+        assert!(rt
+            .swarm_dispatch("status", json!({}), "mcp:one")
+            .await
+            .is_err());
+        assert!(rt.swarm.backend_if_open().await.is_none());
+        rt.shutdown_for_exit(Duration::from_secs(5)).await;
     }
 
     #[test]
@@ -510,7 +753,7 @@ mod tests {
         // Default is dry_run=true on mutations.
         let inv = Wrapper::try_parse_from(["monarr", "myc", "invite", "--note", "peer"]).unwrap();
         let TestCmd::Mycelium(args) = inv.cmd;
-        let (act, body) = build_dispatch_request(&args.action);
+        let (act, body) = exclusive(&args.action);
         assert_eq!(act, "invites");
         assert_eq!(body["dry_run"], true);
 
@@ -518,7 +761,7 @@ mod tests {
             Wrapper::try_parse_from(["monarr", "swarm", "invite", "--token-stdin", "--execute"])
                 .unwrap();
         let TestCmd::Mycelium(args) = inv_exec.cmd;
-        let (act, body) = build_dispatch_request(&args.action);
+        let (act, body) = exclusive(&args.action);
         assert_eq!(act, "invites");
         assert_eq!(body["dry_run"], false);
         assert!(body.get("token_present").is_none());
@@ -543,7 +786,7 @@ mod tests {
         for (switch, enabled) in [("--enable", true), ("--disable", false)] {
             let cmd = Wrapper::try_parse_from(["monarr", "myc", "cryo", switch]).unwrap();
             let TestCmd::Mycelium(args) = cmd.cmd;
-            let (_, body) = build_dispatch_request(&args.action);
+            let (_, body) = exclusive(&args.action);
             assert_eq!(body["enabled"], enabled);
             assert_eq!(body["dry_run"], true);
         }
@@ -593,7 +836,7 @@ mod tests {
         ] {
             let parsed = Wrapper::try_parse_from(argv).unwrap();
             let TestCmd::Mycelium(args) = parsed.cmd;
-            let (act, body) = build_dispatch_request(&args.action);
+            let (act, body) = exclusive(&args.action);
             assert_eq!(act, expected_act);
             assert_eq!(body["dry_run"], expected_dry);
         }

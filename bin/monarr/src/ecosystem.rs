@@ -19,6 +19,9 @@ use tokio::net::UnixStream;
 mod pack;
 
 const MYC: &str = "MONARR_MYCELIUM_SOCKET";
+const READ_SOCKET: &str = "MONARR_MYCELIUM_READ_SOCKET";
+const FOLLOW_SOCKET: &str = "MONARR_MYCELIUM_FOLLOW_SOCKET";
+const READER: &str = "MONARR_MYCELIUM_READER";
 const BT: &str = "MONARR_BT_SOCKET";
 const STORE: &str = "MONARR_STORAGE_SOCKET";
 const LIBRARY: &str = "MONARR_ECOSYSTEM_LIBRARY";
@@ -34,6 +37,22 @@ pub enum Kind {
 pub enum Action {
     /// Check local readiness without starting or pairing any services.
     Status,
+    /// Read independent readiness signals using a scoped Mycelium grant.
+    Readiness,
+    /// Manage private follows. Operator keys stay with the invoking CLI.
+    #[serde(skip)]
+    Follow(mycelium_client::follow::cli::Options),
+    #[command(skip)]
+    SignedFollow(Box<mycelium_api::Signed<mycelium_api::follow::Authorization>>),
+    /// Browse active releases using catalog.read. No local file receipts.
+    Releases {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long, default_value_t = mycelium_api::DEFAULT_LIMIT)]
+        limit: u8,
+        #[arg(long)]
+        after: Option<String>,
+    },
     /// Search the paired Mycelium catalog.
     Catalog {
         #[arg(default_value = "")]
@@ -101,6 +120,17 @@ pub enum Action {
 }
 
 impl Action {
+    /// Resolve the operator pin before serialization. The relay cannot ask
+    /// the daemon to open a caller-selected file or sign as an operator.
+    pub fn for_relay(self) -> Result<Self> {
+        match self {
+            Self::Follow(options) => Ok(Self::SignedFollow(Box::new(
+                options.sign(mycelium_api::Product::Monarr)?,
+            ))),
+            other => Ok(other),
+        }
+    }
+
     pub fn timeout_secs(&self) -> u64 {
         match self {
             Self::Receive { .. } | Self::Season { .. } | Self::SeasonPack(_) => 3600,
@@ -116,6 +146,70 @@ fn configured(key: &str) -> Result<PathBuf> {
         .with_context(|| format!("{key} unset"))?;
     ensure!(path.is_absolute(), "{key} must be absolute");
     Ok(path)
+}
+
+// Only the running daemon selects the installation and endpoint. The local
+// caller cannot supply the installation, override its pin or fall back to MYC.
+fn installation() -> Result<mycelium_client::Client> {
+    let client =
+        mycelium_client::Client::open(&configured(READER)?, mycelium_api::Product::Monarr)?;
+    if let Some(expected) = std::env::var_os("MONARR_MYCELIUM_PROFILE_ID") {
+        ensure!(expected == client.profile(), "profile_changed");
+    }
+    Ok(client)
+}
+
+async fn reader(query: mycelium_api::Query) -> Result<Value> {
+    let socket = configured(READ_SOCKET)?;
+    Ok(serde_json::to_value(
+        installation()?.read(&socket, query).await?,
+    )?)
+}
+
+/// The CLI and Web grants have different installation keys. Never consult the
+/// administrative socket, the CLI installation or the follow listener here.
+#[cfg(feature = "web")]
+pub(crate) async fn web_read(
+    user_id: &str,
+    request: monarr_kernel::control::MyceliumWebRead,
+) -> std::result::Result<Value, monarr_kernel::control::MyceliumWebError> {
+    use monarr_kernel::control::{MyceliumWebError as Error, MyceliumWebRead as Read};
+    use mycelium_api::{Error as OwnerError, Query};
+    let state = configured("MONARR_MYCELIUM_WEB_READER").map_err(|_| Error::Unavailable)?;
+    let endpoint = configured(READ_SOCKET).map_err(|_| Error::Unavailable)?;
+    let query = match request {
+        Read::Pairing {} => {
+            let (client, subject) =
+                mycelium_client::web_identity(&state, user_id).map_err(|_| Error::Unavailable)?;
+            return Ok(
+                json!({"product": mycelium_api::Product::MonarrWeb, "client":client, "web_subject":subject}),
+            );
+        }
+        Read::GetReadiness {} => Query::GetReadiness {},
+        Read::ListReleases {
+            query,
+            limit,
+            after,
+        } => Query::ListReleases {
+            query,
+            limit: limit.unwrap_or(mycelium_api::DEFAULT_LIMIT),
+            after,
+        },
+    };
+    query.validate().map_err(|_| Error::InvalidRequest)?;
+    let client = mycelium_client::Client::open_web(&state, user_id).map_err(|_| Error::Denied)?;
+    if std::env::var_os("MONARR_MYCELIUM_PROFILE_ID").is_some_and(|id| id != client.profile()) {
+        return Err(Error::Denied);
+    }
+    let view = client.read(&endpoint, query).await.map_err(|e| match e {
+        OwnerError::ReaderDenied | OwnerError::ScopeRequired | OwnerError::StoragePoolChanged => {
+            Error::Denied
+        }
+        OwnerError::StaleCursor => Error::StaleCursor,
+        OwnerError::InvalidRequest => Error::InvalidRequest,
+        _ => Error::Unavailable,
+    })?;
+    serde_json::to_value(view).map_err(|_| Error::Unavailable)
 }
 
 async fn exchange(socket: &Path, req: &Value) -> Result<Value> {
@@ -563,10 +657,30 @@ fn slot(path: &Path) -> String {
     ))
 }
 
+impl MonarrRuntime {
+    // Temporarily fencing the legacy backend does not opt this process
+    // into an independent profile. Changing owners requires a restart.
+    pub(crate) fn embedded_owner(&self, cfg: &monarr_core::MonarrConfig) -> bool {
+        #[cfg(feature = "swarm")]
+        if self.swarm.config().enabled {
+            return true;
+        }
+        cfg.modules.swarm
+    }
+}
+
 pub async fn handle(rt: &MonarrRuntime, action: Action) -> Result<Value> {
+    // Do not select an owner halfway through cutover or rollback, or let a
+    // transition start after checking which owner was selected.
+    let _transition = matches!(
+        action,
+        Action::Readiness | Action::Releases { .. } | Action::SignedFollow(_)
+    )
+    .then(|| rt.try_acquire_transition_read_gate("mycelium_client"))
+    .transpose()?;
     let cfg = rt.config.read().await;
+    let embedded = rt.embedded_owner(&cfg);
     let locked = cfg.general.lock_runtime_mutations;
-    let embedded = cfg.modules.swarm;
     drop(cfg);
     if matches!(action, Action::Status) {
         let (bt, myc, storage) = tokio::join!(
@@ -620,6 +734,36 @@ pub async fn handle(rt: &MonarrRuntime, action: Action) -> Result<Value> {
     }
     match action {
         Action::Status | Action::Jobs => unreachable!(),
+        Action::Readiness => reader(mycelium_api::Query::GetReadiness {}).await,
+        Action::Follow(_) => anyhow::bail!("operator proof required"),
+        Action::SignedFollow(proof) => {
+            let socket = configured(FOLLOW_SOCKET)?;
+            let _settings = if matches!(
+                proof.body.command,
+                mycelium_api::follow::Command::CommitAction { .. }
+            ) {
+                let settings = rt.config_patch_lock.lock().await;
+                rt.ensure_mutations_allowed("mycelium_follow").await?;
+                Some(settings)
+            } else {
+                None
+            };
+            Ok(serde_json::to_value(
+                installation()?.follow(&socket, *proof).await?,
+            )?)
+        }
+        Action::Releases {
+            query,
+            limit,
+            after,
+        } => {
+            reader(mycelium_api::Query::ListReleases {
+                query,
+                limit,
+                after,
+            })
+            .await
+        }
         Action::Bindings { after } => private(json!({"action":"bindings","after":after})).await,
         Action::Transfers { after } => private(json!({"action":"transfers","after":after})).await,
         Action::Catalog { query } => private(json!({"action":"catalog","query":query})).await,
@@ -830,6 +974,69 @@ pub async fn handle(rt: &MonarrRuntime, action: Action) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "swarm")]
+    #[tokio::test]
+    async fn embedded_owner_routes_privately_and_refuses_a_second_profile() {
+        use monarr_core::{ModuleId, TransferBackendKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = monarr_core::MonarrConfig::default();
+        config.general.data_dir = dir.path().to_owned();
+        config.general.db_path = Some(dir.path().join("monarr.db"));
+        config.modules.swarm = true;
+        config.modules.bt_external = false;
+        let runtime = MonarrRuntime::build(config).await.unwrap();
+        let owners = || {
+            runtime
+                .transfers
+                .backends_for_kind(TransferBackendKind::MonarrSwarm)
+        };
+        let follow = || {
+            Action::SignedFollow(Box::new(mycelium_api::Signed {
+                body: mycelium_api::follow::Authorization {
+                    grant_digest: String::new(),
+                    nonce: mycelium_api::nonce(),
+                    expires_at: 0,
+                    command: mycelium_api::follow::Command::GetSnapshot {},
+                },
+                signature: String::new(),
+            }))
+        };
+        assert_eq!(owners().await.len(), 1);
+        for action in [
+            Action::Readiness,
+            follow(),
+            Action::Releases {
+                query: String::new(),
+                limit: 1,
+                after: None,
+            },
+        ] {
+            let error = handle(&runtime, action).await.unwrap_err();
+            assert!(error.to_string().contains("disable the embedded swarm"));
+        }
+        runtime
+            .apply_module_toggle(ModuleId::Swarm, false)
+            .await
+            .unwrap();
+        assert!(owners().await.is_empty());
+        let denied = handle(&runtime, follow()).await.unwrap_err();
+        assert!(denied.to_string().contains("disable the embedded swarm"));
+        {
+            let _cutover = runtime.try_acquire_transition_write_gate("test").unwrap();
+            for action in [Action::Readiness, follow()] {
+                let denied = handle(&runtime, action).await.unwrap_err();
+                assert!(denied.to_string().contains("transition cutover"));
+            }
+        }
+        runtime
+            .apply_module_toggle(ModuleId::Swarm, true)
+            .await
+            .unwrap();
+        assert_eq!(owners().await.len(), 1);
+        runtime.shutdown(Duration::from_secs(5)).await;
+    }
 
     #[test]
     fn responder_requires_profile_storage_and_reward_access_without_a_peer() {

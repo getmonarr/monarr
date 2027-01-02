@@ -96,6 +96,18 @@ impl SwarmPaths {
         &self.root
     }
 
+    /// The embedded CLI compares directory identities without sending paths
+    /// to the daemon or opening either database.
+    #[cfg(unix)]
+    pub fn root_identity(&self) -> std::io::Result<[u64; 2]> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = self.root.metadata()?;
+        if !dir.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok([dir.dev(), dir.ino()])
+    }
+
     pub fn swarm_db_path(&self) -> PathBuf {
         self.root.join("swarm.db")
     }
@@ -456,6 +468,8 @@ fn stage_db_error(err: rusqlite::Error) -> MonarrError {
 pub struct MonarrSwarmBackend {
     paths: SwarmPaths,
     bt_cfg: BtNativeConfig,
+    /// A review must not cross a close and reopen of the same profile.
+    pub(crate) control_generation: uuid::Uuid,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
     live_transport: RwLock<Option<Arc<SwarmPeerTransport>>>,
@@ -482,6 +496,7 @@ impl MonarrSwarmBackend {
         Ok(Self {
             paths,
             bt_cfg,
+            control_generation: uuid::Uuid::new_v4(),
             swarm_db,
             catalog_db,
             live_transport: RwLock::new(None),

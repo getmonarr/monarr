@@ -19,6 +19,10 @@ blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server"] }
+hyper-util.workspace = true
+mycelium-api.workspace = true
 monarr-bt = { workspace = true, default-features = false }
 monarr-capmail.workspace = true
 monarr-core.workspace = true

@@ -401,6 +401,12 @@ records. Progress counts describe the latest pass. Turn off automatic backfill
 to stop future scans. The current file may finish and existing seeds stay in
 place. New import events still follow the separate automatic sharing rules.
 
+Scheduled progress reports the service, `schedule_id`, `policy_revision`
+and hourly limit. A later edit changes the revision while preserving the
+initial opt-in. An older schedule may have a null ID until you explicitly
+review and save the automatic backfill switch. See the
+[embedded identity notes](operations/mycelium-m1.md#embedded-user-identity).
+
 For qBittorrent TV packs, Monarr groups imports from the same transfer and
 waits for one verified video per catalog episode in a single numbered season,
 starting at episode 1. Gaps, duplicate episodes, mixed seasons and ambiguous
@@ -414,7 +420,9 @@ The video bytes and any metadata embedded in them stay unchanged.
 For a one-time pass with automatic backfill off, under **Existing qBittorrent
 downloads** choose **Review library backfill**, then **Start backfill**.
 Use **Refresh progress** for counts or **Stop backfill** to finish the current
-file. A one-time pass needs another review after a restart.
+file. Start a one-time pass within five minutes using the same administrator
+account or configured token. Review again after a change of reviewer, token
+rotation, saving the rules, freezing and resuming, or restarting the owner.
 
 For API access, POST `{"dry_run":true,"stop":false}` to
 `/api/v1/swarm/ingest/backfill`. Repeat with `dry_run` set to false and
@@ -445,13 +453,17 @@ to poll the coordinator and rekey after a checkpoint. A mailbox poll alone
 cannot renew a lease. Check the running service's `membership_renewal` status,
 lease and epoch lifetimes before accepting new work.
 
-Use a separate test data directory with the module enabled. The CLI opens its own
-runtime and requires exclusive access to the databases. Stop the test daemon before
-running it. Use `monarr mycelium doctor` to check both databases and
-`monarr mycelium status --json` to inspect enrollment. Commands preview by
+Use a separate test data directory with the module enabled. On Unix, use
+`monarr mycelium doctor` to check both databases and `monarr mycelium status --json`
+to inspect enrollment through the running embedded Monarr daemon. The
+[embedded command list](operations/mycelium-m1.md#embedded-monarr-compatibility)
+explains which reads use its CLI socket. With the daemon stopped, the CLI opens
+its own runtime and can run startup recovery. Stop the test daemon before
+other embedded commands, which still require exclusive access. Commands preview by
 default. Supply `--execute` to apply a mutation. Cryo-Freeze requires an explicit
 `--enable` or `--disable`. The HTTP routes require a verified administrator.
-LAN bypass alone grants no access.
+Use an authenticated administrator session with a user ID or the configured
+bearer token. LAN bypass and initial setup access alone grant no access.
 
 For genesis enrollment, provide the base64 PKCS#8 node key through
 `monarr secrets set swarm.node_ed25519_pkcs8 --from-stdin`. Keep the root key

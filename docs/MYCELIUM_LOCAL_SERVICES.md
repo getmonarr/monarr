@@ -6,6 +6,10 @@ For embedded deployments, follow the [CAPMail bridge upgrade procedure](operatio
 
 Start with the [M0 local baseline](operations/mycelium-m0.md) for a single command that checks migration, storage, tracker reads, privacy controls and season reuse on disposable fixtures.
 
+For readiness and catalog access alone, use the [M1 reader exercise](operations/mycelium-m1.md). Both CLIs can use scoped grants without configuring Monarr with the operator socket. The [web reader](operations/mycelium-m1-web.md) requires a separate grant for one signed-in administrator on loopback.
+
+To try a confirmed local action with no payload work, use the [M1 private follow exercise](operations/mycelium-m1-follows.md) on a disposable profile. Approving the first follow grant raises the minimum compatible owner version for that profile.
+
 ## Check a season with episodes 4 and 9 already seeding
 
 Run the [season exercise](../scripts/verify_mycelium_season_pack.py) with trusted native executables after building the services below. The standard `verify_mycelium_ecosystem.sh` exercise also runs this check. It uses generated files, two isolated households and three private loopback trackers.

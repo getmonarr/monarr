@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
 
+mod follows;
 mod reuse;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -240,7 +241,7 @@ impl Journal {
         }
         let valid: bool = db
             .query_row(
-                "SELECT (SELECT user_version FROM pragma_user_version)=1
+                "SELECT (SELECT user_version FROM pragma_user_version) IN (1,2)
             AND (SELECT COUNT(*) FROM identity)=1 AND (SELECT profile FROM identity)=?1
             AND (SELECT directory FROM identity)=?2",
                 params![signer.public_key_b64(), directory],
@@ -252,13 +253,16 @@ impl Journal {
                 "unsupported binding journal or signer mismatch",
             ));
         }
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS paired_exports(
+        let journal = Self { db, signer };
+        journal.check_follow_format().map_err(io::Error::other)?;
+        journal
+            .db
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS paired_exports(
             id TEXT PRIMARY KEY NOT NULL,record TEXT NOT NULL,signature TEXT NOT NULL
         );",
-        )
-        .map_err(io::Error::other)?;
-        let journal = Self { db, signer };
+            )
+            .map_err(io::Error::other)?;
         // Check all saved intents, including tombstones, before serving a
         // count or querying a filtered view. No storage connection is needed.
         journal.audit().map_err(io::Error::other)?;

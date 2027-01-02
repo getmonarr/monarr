@@ -1,3 +1,5 @@
+pub(crate) mod read_api;
+
 use crate::journal::{Entry, Journal, Phase, Result};
 use crate::season::{ExpectedFile, SeasonFile};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -14,6 +16,39 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Subcommand, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    /// Issue a two-minute invitation for status.read. Add catalog.read explicitly.
+    InviteReader {
+        #[arg(long, allow_hyphen_values = true)]
+        client: String,
+        #[arg(long)]
+        product: mycelium_api::Product,
+        #[arg(long)]
+        #[serde(default)]
+        catalog: bool,
+        /// Also delegate private follows to this independent operator public key.
+        #[arg(long, requires = "catalog", allow_hyphen_values = true)]
+        follow_operator: Option<String>,
+        /// Required only for monarr-web. Compare with the signed-in administrator's pairing view.
+        #[arg(long, conflicts_with = "follow_operator")]
+        web_subject: Option<String>,
+    },
+    /// Activate a matching reader challenge after confirming it on both sides.
+    ApproveReader {
+        #[arg(long)]
+        confirm: String,
+        #[arg(long, allow_hyphen_values = true)]
+        acceptance: String,
+        /// Separate operator signature, required only for a follow delegation.
+        #[arg(long, allow_hyphen_values = true)]
+        operator_proof: Option<String>,
+    },
+    /// Withdraw an invitation or grant. Safe to repeat.
+    RevokeReader {
+        #[arg(long)]
+        id: String,
+    },
+    /// List active local reader grants for review or revocation.
+    Readers {},
     /// Renew the configured local CAPMail membership.
     Authenticate {},
     /// Verify one issuer-approved catalog entry. Install locally only with --execute.
@@ -145,6 +180,7 @@ pub struct Daemon {
     mutations: tokio::sync::Mutex<()>,
     storage: Option<Client>,
     responder: Option<crate::responder::Responder>,
+    readers: Option<read_api::Readers>,
     pub(crate) peer: Option<PathBuf>,
 }
 
@@ -189,6 +225,7 @@ impl Daemon {
             mutations: tokio::sync::Mutex::new(()),
             storage,
             responder: None,
+            readers: None,
             peer,
         })
     }
@@ -540,6 +577,26 @@ impl Daemon {
             _ => None,
         };
         match request {
+            Request::InviteReader {
+                client,
+                product,
+                catalog,
+                follow_operator,
+                web_subject,
+            } => {
+                self.invite_reader(client, product, catalog, follow_operator, web_subject)
+                    .await
+            }
+            Request::ApproveReader {
+                confirm,
+                acceptance,
+                operator_proof,
+            } => {
+                self.approve_reader(confirm, acceptance, operator_proof)
+                    .await
+            }
+            Request::RevokeReader { id } => self.revoke_reader(id),
+            Request::Readers {} => self.list_readers(),
             Request::AnswerRescue { id, execute } => {
                 self.rescue(&id, crate::responder::Action::Answer, execute)
                     .await

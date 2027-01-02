@@ -1,4 +1,4 @@
-use crate::control::{Daemon, Request};
+use crate::control::{read_api::Route, Daemon, Request};
 use crate::journal::Journal;
 use clap::{Parser, Subcommand};
 use monarr_core::{EventBus, Module};
@@ -289,6 +289,12 @@ enum Command {
     Serve {
         #[arg(long)]
         profile: PathBuf,
+        /// Enable the separate, paired HTTP reader on a private absolute socket.
+        #[arg(long)]
+        read_socket: Option<PathBuf>,
+        /// Separate endpoint for operator-authorized private subscriptions.
+        #[arg(long, requires = "read_socket")]
+        follow_socket: Option<PathBuf>,
         /// Explicitly enable the managed binding API.
         #[arg(long)]
         storage_socket: Option<PathBuf>,
@@ -615,6 +621,8 @@ async fn run_with(args: Args) -> io::Result<bool> {
         }
         Command::Serve {
             profile,
+            read_socket,
+            follow_socket,
             storage_socket,
             rescue_dir,
             peer_socket,
@@ -624,6 +632,8 @@ async fn run_with(args: Args) -> io::Result<bool> {
         } => {
             run_service(
                 &socket,
+                read_socket,
+                follow_socket,
                 profile,
                 storage_socket,
                 peer_socket,
@@ -778,6 +788,8 @@ impl Endpoint {
 #[allow(clippy::too_many_arguments)]
 async fn run_service(
     socket: &Path,
+    read_socket: Option<PathBuf>,
+    follow_socket: Option<PathBuf>,
     profile: PathBuf,
     storage: Option<PathBuf>,
     peer: Option<PathBuf>,
@@ -788,6 +800,22 @@ async fn run_service(
 ) -> io::Result<()> {
     let owner = uid()?;
     preflight(&profile, socket)?;
+    if follow_socket.is_some() && (read_socket.is_none() || follow_socket == read_socket) {
+        return Err(io::Error::other("follows need a distinct reader socket"));
+    }
+    for path in read_socket.iter().chain(follow_socket.iter()) {
+        if !path.is_absolute()
+            || path == socket
+            || storage.iter().chain(peer.iter()).any(|p| p == path)
+        {
+            return Err(io::Error::other(
+                "reader needs its own absolute socket path",
+            ));
+        }
+        guard_legacy_path(path)?;
+        guard_legacy_path(socket_parent(path)?)?;
+        guard_legacy_path(socket_lock(path))?;
+    }
     for endpoint in storage.iter().chain(peer.iter()) {
         guard_legacy_path(endpoint)?;
     }
@@ -800,6 +828,14 @@ async fn run_service(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let endpoint = Endpoint::open(socket, owner).await?;
+    let reader = match &read_socket {
+        Some(path) => Some(Endpoint::open(path, owner).await?),
+        None => None,
+    };
+    let follower = match &follow_socket {
+        Some(path) => Some(Endpoint::open(path, owner).await?),
+        None => None,
+    };
     let journal = Journal::open(&profile)?;
     let swarm = Arc::new(SwarmModule::new(
         SwarmConfig {
@@ -831,12 +867,16 @@ async fn run_service(
     calendar_lab::install_observer(pair.as_ref())?;
     let daemon = Arc::new(
         Daemon::new(swarm.clone(), journal, storage, peer, pair, auth, rewards)?
+            .with_readers(reader.is_some())?
+            .with_follows(follower.is_some())?
             .with_responder(responder),
     );
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let mut maintenance = tokio::spawn(async move { swarm.run(token).await });
     let mut clients = JoinSet::new();
+    let mut readers = JoinSet::new();
+    let mut followers = JoinSet::new();
     let mut peers = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -844,6 +884,36 @@ async fn run_service(
             _ = interrupt.recv() => break Ok(()),
             _ = &mut maintenance => break Err(io::Error::other("swarm maintenance stopped")),
             Some(_) = clients.join_next(), if !clients.is_empty() => {},
+            Some(_) = readers.join_next(), if !readers.is_empty() => {},
+            accepted = async {
+                match &reader {
+                    Some(endpoint) => endpoint.listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if readers.len() < 8 => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => break Err(e),
+                };
+                if stream.peer_cred().is_ok_and(|p| p.uid() == owner) {
+                    readers.spawn(Route::Reader.serve(daemon.clone(), stream));
+                }
+            }
+            Some(_) = followers.join_next(), if !followers.is_empty() => {},
+            accepted = async {
+                match &follower {
+                    Some(endpoint) => endpoint.listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if followers.len() < 8 => {
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(e) => break Err(e),
+                };
+                if stream.peer_cred().is_ok_and(|p| p.uid() == owner) {
+                    followers.spawn(Route::Follows.serve(daemon.clone(), stream));
+                }
+            }
             Some(_) = peers.join_next(), if !peers.is_empty()=>{},
             accepted=async{
                 match &listener {
@@ -868,6 +938,8 @@ async fn run_service(
         }
     };
     drop(listener);
+    followers.shutdown().await;
+    readers.shutdown().await;
     peers.shutdown().await;
     // Keep ownership until all in-flight handlers have quiesced. Interrupted
     // broker commands have a durable intent and are reconciled on retry.

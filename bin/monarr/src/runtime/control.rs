@@ -8705,6 +8705,53 @@ impl ControlPlane for MonarrRuntime {
         job_metrics::collect_job_metrics(&self.db).await
     }
 
+    #[cfg(all(unix, feature = "web"))]
+    async fn mycelium_web_read(
+        &self,
+        user_id: &str,
+        request: monarr_kernel::control::MyceliumWebRead,
+    ) -> std::result::Result<Value, monarr_kernel::control::MyceliumWebError> {
+        use monarr_kernel::control::MyceliumWebError::Unavailable;
+        let _transition = self
+            .try_acquire_transition_read_gate("mycelium_web")
+            .map_err(|_| Unavailable)?;
+        self.gate(ModuleId::Web).map_err(|_| Unavailable)?;
+        if self.embedded_owner(&*self.config.read().await) {
+            return Err(Unavailable);
+        }
+        let response = crate::ecosystem::web_read(user_id, request).await?;
+        self.gate(ModuleId::Web).map_err(|_| Unavailable)?;
+        if self.embedded_owner(&*self.config.read().await) {
+            return Err(Unavailable);
+        }
+        Ok(response)
+    }
+
+    #[cfg(feature = "swarm")]
+    async fn swarm_policy_revision(&self) -> Result<String> {
+        let _guard = self.try_acquire_transition_read_gate("mycelium_policy")?;
+        self.gate(ModuleId::Swarm)?;
+        self.swarm.ingest_policy_revision().await
+    }
+
+    #[cfg(feature = "swarm")]
+    async fn swarm_set_policy(&self, payload: Value, actor: &str, revision: &str) -> Result<Value> {
+        let _guard = self.try_acquire_transition_read_gate("mycelium_policy")?;
+        self.gate(ModuleId::Swarm)?;
+        let save = payload.get("dry_run").and_then(Value::as_bool) == Some(false);
+        if save {
+            self.ensure_mutations_allowed("mycelium").await?;
+        }
+        let response = self
+            .swarm
+            .reviewed_ingest_policy(payload, actor, revision)
+            .await?;
+        if save {
+            self.backfill.settings_changed();
+        }
+        Ok(response)
+    }
+
     async fn swarm_dispatch(&self, action: &str, payload: Value, actor: &str) -> Result<Value> {
         #[cfg(feature = "swarm")]
         {
@@ -8765,12 +8812,58 @@ mod swarm_hint_tests {
 
 #[cfg(feature = "swarm")]
 impl MonarrRuntime {
+    pub(crate) async fn read_embedded_mycelium(
+        &self,
+        read: monarr_swarm::EmbeddedRead,
+    ) -> Result<Value> {
+        let _guard = self.try_acquire_transition_read_gate("mycelium_read")?;
+        self.gate(ModuleId::Swarm)?;
+        let policy = matches!(read, monarr_swarm::EmbeddedRead::IngestPolicy);
+        let mut value = self.swarm.read_embedded(read).await?;
+        if policy {
+            value["backfill"] = self.backfill.status().await;
+        }
+        self.gate(ModuleId::Swarm)?;
+        monarr_core::redact_json_secrets(&mut value);
+        Ok(value)
+    }
+
     async fn cp_swarm_dispatch(
         &self,
         action: &str,
         mut payload: Value,
-        _actor: &str,
+        actor: &str,
     ) -> Result<Value> {
+        use monarr_swarm::EmbeddedRead;
+        if action == "ingest_policy_set" {
+            return Err(MonarrError::Policy(
+                "Mycelium sharing settings require a policy review".into(),
+            ));
+        }
+        if actor.trim().is_empty() || actor.chars().any(char::is_control) {
+            return Err(MonarrError::Policy("Mycelium operator required".into()));
+        }
+        // The existing web and MCP observers share the CLI's open-owner
+        // checks. None of these methods accepts an identity or an action
+        // from request data.
+        let read = match action {
+            "status" => Some(EmbeddedRead::Status),
+            "standing" => Some(EmbeddedRead::Standing),
+            "tree" => Some(EmbeddedRead::Tree),
+            "requests" => Some(EmbeddedRead::Requests),
+            "flags" => Some(EmbeddedRead::Flags),
+            "ingest_policy" => Some(EmbeddedRead::IngestPolicy),
+            "diagnostics" => Some(EmbeddedRead::Diagnostics),
+            _ => None,
+        };
+        if let Some(read) = read {
+            if !payload.is_null() && !payload.as_object().is_some_and(|fields| fields.is_empty()) {
+                return Err(MonarrError::Policy(
+                    "Unexpected Mycelium read arguments".into(),
+                ));
+            }
+            return self.read_embedded_mycelium(read).await;
+        }
         let secret_field = match action {
             "voucher_redeem" => Some("voucher"),
             "billing_activate_seat" => Some("ticket"),
@@ -8782,7 +8875,7 @@ impl MonarrRuntime {
             Some(Value::String(raw)) => Some(SecretString::new(raw)),
             _ => None,
         });
-        self.dispatch_mycelium(action, payload, secret.as_ref())
+        self.dispatch_mycelium(action, payload, secret.as_ref(), Some(actor))
             .await
     }
 
@@ -8791,6 +8884,7 @@ impl MonarrRuntime {
         action: &str,
         mut payload: Value,
         secret: Option<&SecretString>,
+        actor: Option<&str>,
     ) -> Result<Value> {
         self.gate(ModuleId::Swarm)?;
         let _guard = if payload.get("dry_run").and_then(Value::as_bool) == Some(false) {
@@ -8802,9 +8896,13 @@ impl MonarrRuntime {
             self.ensure_mutations_allowed("mycelium").await?;
         }
         if action == "ingest_backfill" {
+            // Backfill requires an authenticated caller from the control
+            // plane. Never infer a reviewer from a body field or CLI default.
+            let actor =
+                actor.ok_or_else(|| MonarrError::Policy("Mycelium operator required".into()))?;
             return self
                 .backfill
-                .request(&self.swarm, &self.db, &self.vault, &payload)
+                .request(&self.swarm, &self.db, &self.vault, actor, &payload)
                 .await;
         }
         if action == "ingest_policy" {
@@ -8851,7 +8949,13 @@ impl MonarrRuntime {
             matches!(action, "ingest_policy_set" | "cryo_freeze") && payload["dry_run"] == false;
         let response = self
             .swarm
-            .dispatch(action, payload, secret, credential.as_ref())
+            .dispatch_as(
+                action,
+                payload,
+                secret,
+                credential.as_ref(),
+                actor.unwrap_or("embedded:local-cli"),
+            )
             .await?;
         if wake {
             self.backfill.settings_changed();

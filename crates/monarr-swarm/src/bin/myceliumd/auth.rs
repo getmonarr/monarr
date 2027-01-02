@@ -265,6 +265,12 @@ impl Auth {
         self.status_with_pair(None).0
     }
 
+    /// Only the local session observation. Never renew or disclose mailbox
+    /// scopes, credentials or membership identifiers on the reader channel.
+    pub(crate) fn membership_active(&self) -> Option<bool> {
+        self.0.as_ref().map(|_| self.current(|_| ()).is_ok())
+    }
+
     pub(crate) fn handoff_worker_enabled(&self) -> bool {
         self.0
             .as_ref()

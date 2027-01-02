@@ -92,7 +92,7 @@ pub(crate) fn has_proxy_forwarding_header(headers: &HeaderMap) -> bool {
     PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
 }
 
-fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+pub(crate) fn is_loopback_bind_addr(bind_addr: &str) -> bool {
     let addr_trim = bind_addr.trim();
     if let Ok(sa) = addr_trim.parse::<SocketAddr>() {
         sa.ip().is_loopback()

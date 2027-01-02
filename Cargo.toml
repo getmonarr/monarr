@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "bin/mycelium",
+    "crates/mycelium-api",
+    "crates/mycelium-client",
     "crates/monarr-archive",
     "crates/monarr-probe",
     "bin/xtask",
@@ -58,6 +61,8 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Internal workspace crates
+mycelium-api = { path = "crates/mycelium-api" }
+mycelium-client = { path = "crates/mycelium-client" }
 monarr-archive = { path = "crates/monarr-archive" }
 monarr-probe = { path = "crates/monarr-probe" }
 monarr-core = { path = "crates/monarr-core" }
@@ -102,6 +107,9 @@ bytes = "1"
 socket2 = { version = "0.6", features = ["all"] }
 
 # Web & HTTP
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }

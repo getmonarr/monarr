@@ -2064,7 +2064,8 @@ pub(super) fn deduplicate_wanted_payload(val: &mut Value) {
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
-    feature = "guardian"
+    feature = "guardian",
+    feature = "swarm"
 ))]
 pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>) -> Value {
     use monarr_core::TransferState;

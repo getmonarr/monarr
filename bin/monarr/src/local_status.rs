@@ -21,6 +21,8 @@ const MAX_RPC_REQ_BYTES: usize = 512 * 1024;
 pub enum LocalRequest {
     #[cfg(unix)]
     Ecosystem(crate::ecosystem::Action),
+    #[cfg(all(unix, feature = "swarm"))]
+    EmbeddedMycelium(crate::swarm_cli::EmbeddedRequest),
     Check,
     DbCheck {
         full: bool,
@@ -231,6 +233,11 @@ mod unix {
         }
     }
 
+    #[cfg(feature = "swarm")]
+    pub async fn is_running(cfg: &MonarrConfig) -> Result<bool> {
+        Ok(connect(cfg).await?.is_some())
+    }
+
     #[cfg(feature = "mcp")]
     pub async fn forward_stdio(cfg: &MonarrConfig) -> Result<bool> {
         let Some(mut socket) = connect(cfg).await? else {
@@ -327,6 +334,8 @@ mod unix {
         req: LocalRequest,
     ) -> monarr_core::Result<Value> {
         match req {
+            #[cfg(feature = "swarm")]
+            LocalRequest::EmbeddedMycelium(request) => request.serve(rt).await,
             LocalRequest::Ecosystem(action) => crate::ecosystem::handle(rt, action)
                 .await
                 .map_err(|e| monarr_core::MonarrError::Policy(e.to_string())),
@@ -580,6 +589,8 @@ mod unix {
 
 #[cfg(all(unix, feature = "mcp"))]
 pub use unix::forward_stdio;
+#[cfg(all(unix, feature = "swarm"))]
+pub use unix::is_running;
 #[cfg(unix)]
 pub use unix::{query, request, start};
 

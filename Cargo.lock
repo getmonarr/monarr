@@ -1998,6 +1998,8 @@ dependencies = [
  "monarr-transition",
  "monarr-usenet",
  "monarr-web",
+ "mycelium-api",
+ "mycelium-client",
  "nix 0.29.0",
  "reqwest",
  "ring",
@@ -2703,6 +2705,9 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "monarr-bt",
  "monarr-capmail",
  "monarr-core",
@@ -2714,6 +2719,7 @@ dependencies = [
  "monarr-storage",
  "monarr-swarm-crypto",
  "monarr-swarm-econ",
+ "mycelium-api",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
@@ -2922,6 +2928,48 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "mycelium"
+version = "0.1.4"
+dependencies = [
+ "clap",
+ "mycelium-api",
+ "mycelium-client",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mycelium-api"
+version = "0.1.4"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "mycelium-client"
+version = "0.1.4"
+dependencies = [
+ "base64 0.23.1",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mycelium-api",
+ "ring",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "new_debug_unreachable"

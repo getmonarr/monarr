@@ -288,17 +288,56 @@ async fn existing_library_to_authenticated_peer() {
         );
         async move { w.worker(rx, s, d, v, c, || async { Ok(()) }).await }
     });
+    let stale = jobs
+        .request(&source, &db, &vault, "operator-a", &json!({"dry_run":true}))
+        .await
+        .unwrap();
+    for enabled in [false, true] {
+        source
+            .dispatch_as(
+                "ingest_policy_set",
+                json!({"auto_publish_enabled":enabled, "dry_run":false}),
+                None,
+                None,
+                "operator-a",
+            )
+            .await
+            .unwrap();
+    }
+    let changed = jobs
+        .request(
+            &source,
+            &db,
+            &vault,
+            "operator-a",
+            &json!({"dry_run":false,"plan_id":stale["plan_id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(changed.to_string().contains("sharing rules changed"));
+    assert!(jobs.status().await.is_null());
     let preview = jobs
-        .request(&source, &db, &vault, &json!({"dry_run":true}))
+        .request(&source, &db, &vault, "operator-a", &json!({"dry_run":true}))
         .await
         .unwrap();
     assert_eq!(preview["scanned"], 131);
     assert_eq!(preview["total"], 2);
     assert!(source.seeded_imports().await.unwrap().is_empty());
+    assert!(!preview.to_string().contains("operator-a"));
+    let commit = json!({"dry_run":false,"plan_id":preview["plan_id"], "actor":"operator-a"});
+    for other in ["", "operator-b"] {
+        assert!(jobs
+            .request(&source, &db, &vault, other, &commit)
+            .await
+            .is_err());
+    }
+    assert!(jobs.status().await.is_null());
+    assert!(source.seeded_imports().await.unwrap().is_empty());
     jobs.request(
         &source,
         &db,
         &vault,
+        "operator-a",
         &json!({"dry_run":false,"plan_id":preview["plan_id"]}),
     )
     .await
@@ -316,8 +355,13 @@ async fn existing_library_to_authenticated_peer() {
     .unwrap();
     assert_eq!(result["published"], 1, "{result}");
     assert_eq!(result["matched"], 1, "{result}");
+    assert!(!result.to_string().contains("operator-a"));
+    assert!(jobs
+        .request(&source, &db, &vault, "operator-a", &commit)
+        .await
+        .is_err());
     let repeat = jobs
-        .request(&source, &db, &vault, &json!({"dry_run":true}))
+        .request(&source, &db, &vault, "operator-a", &json!({"dry_run":true}))
         .await
         .unwrap();
     assert_eq!(repeat["total"], 0);
@@ -622,16 +666,23 @@ async fn automatic_library_backfill_restarts_and_reconciles_missed_events() {
     add("a").await;
     let (jobs, stop, task) = start(source.clone());
     source
-        .dispatch(
+        .dispatch_as(
             "ingest_policy_set",
             json!({"auto_backfill_enabled":true,"max_auto_publishes_per_hour":1,"dry_run":false}),
             None,
             None,
+            "manual-authorizer",
         )
         .await
         .unwrap();
     jobs.settings_changed();
     wait(&source, 1).await;
+    let status = jobs.status().await;
+    assert_eq!(status["service"], "monarr:library-backfill");
+    assert!(status["policy_revision"].is_string());
+    assert_eq!(status["schedule_id"], status["policy_revision"]);
+    assert_eq!(status["limit"], 1);
+    assert!(!status.to_string().contains("manual-authorizer"));
     stop.cancel();
     task.await.unwrap();
     source.shutdown_graceful(Duration::from_secs(2)).await;
@@ -639,8 +690,13 @@ async fn automatic_library_backfill_restarts_and_reconciles_missed_events() {
     add("b").await;
     let restarted = node();
     restarted.ensure_opened().await.unwrap();
-    let (_jobs, stop, task) = start(restarted.clone());
+    let (jobs, stop, task) = start(restarted.clone());
     wait(&restarted, 2).await;
+    assert_eq!(jobs.status().await["schedule_id"], status["schedule_id"]);
+    assert_eq!(
+        jobs.status().await["policy_revision"],
+        status["policy_revision"]
+    );
     // No event or policy update. The periodic scan must find this file.
     add("c").await;
     wait(&restarted, 3).await;

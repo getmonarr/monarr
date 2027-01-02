@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use monarr_core::{ModuleId, MonarrError, SecretString};
+use monarr_kernel::control::SwarmMutation;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -171,6 +172,21 @@ fn swarm_err_response(err: &MonarrError) -> Response {
     monarr_err_response(err)
 }
 
+// Use the stable authenticated subject for consent, never a display name.
+// Session and shared administrator credentials have disjoint identities.
+fn session_actor(id: Option<&str>) -> std::result::Result<String, Response> {
+    let id = id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::FORBIDDEN,
+                "Mycelium requires an identified administrator",
+            )
+        })?;
+    Ok(format!("web:swarm:session:{id}"))
+}
+
 async fn resolve_swarm_admin_actor(
     st: &WebAppState,
     eff_cfg: &crate::WebConfig,
@@ -184,22 +200,22 @@ async fn resolve_swarm_admin_actor(
                 "forbidden: admin role required for Mycelium endpoints",
             ));
         }
-        return Ok(p
-            .user_id
-            .clone()
-            .or_else(|| (!p.username.is_empty()).then(|| p.username.clone()))
-            .unwrap_or_else(|| p.kind.clone()));
+        if p.kind == "session" {
+            return session_actor(p.user_id.as_deref());
+        }
+        // Setup on loopback can also grant an admin-shaped principal. Only
+        // a verified bearer credential identifies a token operator here.
     }
 
     let bearer = extract_bearer_token(headers);
     let cookie = extract_session_cookie(headers);
-    let matches_admin_token = bearer.as_deref().is_some_and(|tok| {
-        eff_cfg.auth_token.as_ref().is_some_and(|expected| {
-            !expected.is_empty() && SecretString::new(tok.to_string()) == *expected
-        })
-    });
-    if matches_admin_token {
-        return Ok("admin_token".to_string());
+    if let (Some(tok), Some(expected)) = (bearer.as_deref(), eff_cfg.auth_token.as_ref()) {
+        if !expected.is_empty() && SecretString::new(tok.to_string()) == *expected {
+            return Ok(monarr_core::principal_from_secret("web:swarm:token", tok));
+        }
+    }
+    if principal.is_some() {
+        return Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"));
     }
     if let Some(tok) = cookie.as_deref().or(bearer.as_deref()) {
         match st.control.seerr_validate_session(tok).await {
@@ -218,9 +234,8 @@ async fn resolve_swarm_admin_actor(
                 let uid = val
                     .get("user")
                     .and_then(|u| u.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("admin_session");
-                return Ok(uid.to_string());
+                    .and_then(Value::as_str);
+                return session_actor(uid);
             }
             _ => {
                 return Err(json_err(StatusCode::UNAUTHORIZED, "unauthorized"));
@@ -310,7 +325,11 @@ async fn handle_two_phase_write(
         Some(Value::Bool(b)) => *b,
         Some(_) => return json_err(StatusCode::BAD_REQUEST, "dry_run must be a boolean"),
     };
-    let digest = payload_digest_hex(&body);
+    let command = match SwarmMutation::prepare(st.control.as_ref(), action, &actor).await {
+        Ok(command) => command,
+        Err(e) => return swarm_err_response(&e),
+    };
+    let digest = command.bind(payload_digest_hex(&body));
 
     if dry_run {
         let mut preview_req = body.clone();
@@ -318,7 +337,7 @@ async fn handle_two_phase_write(
             obj.insert("dry_run".into(), json!(true));
             obj.remove("confirm_token");
         }
-        let preview = match st.control.swarm_dispatch(action, preview_req, &actor).await {
+        let preview = match command.dispatch(preview_req).await {
             Ok(mut v) => {
                 redact_swarm_tokens_in_value(&mut v);
                 v
@@ -358,7 +377,7 @@ async fn handle_two_phase_write(
     if let Err(msg) = verify_and_consume_confirm_token(action, &actor, &digest, token) {
         return json_err(StatusCode::CONFLICT, msg);
     }
-    match st.control.swarm_dispatch(action, body, &actor).await {
+    match command.dispatch(body).await {
         Ok(mut v) => {
             redact_swarm_tokens_in_value(&mut v);
             Json(v).into_response()
@@ -493,12 +512,14 @@ mod tests {
     use axum::http::Request as HttpRequest;
     use monarr_core::{ModuleDescriptor, ModuleState, Result as MResult};
     use monarr_kernel::ControlPlane;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tower::ServiceExt;
 
     struct MockSwarmControl {
         enabled: bool,
         non_admin_session: bool,
+        policy_version: AtomicUsize,
     }
 
     #[async_trait]
@@ -559,6 +580,33 @@ mod tests {
             }
             Ok(json!({ "valid": false }))
         }
+        async fn mycelium_web_read(
+            &self,
+            user_id: &str,
+            request: monarr_kernel::control::MyceliumWebRead,
+        ) -> Result<Value, monarr_kernel::control::MyceliumWebError> {
+            use monarr_kernel::control::{MyceliumWebError as Error, MyceliumWebRead as Read};
+            if user_id != "u-adm" {
+                return Err(Error::Denied);
+            }
+            match request {
+                Read::Pairing {} => Ok(json!({"client":"web"})),
+                Read::GetReadiness {} => Ok(json!({"ready":true})),
+                Read::ListReleases { after: Some(_), .. } => Err(Error::StaleCursor),
+                Read::ListReleases { .. } => Ok(json!({"count":3})),
+            }
+        }
+        async fn swarm_policy_revision(&self) -> MResult<String> {
+            Ok(self.policy_version.load(Ordering::Relaxed).to_string())
+        }
+        async fn swarm_set_policy(&self, payload: Value, _: &str, base: &str) -> MResult<Value> {
+            assert_eq!(self.swarm_policy_revision().await?, base);
+            let apply = payload["dry_run"] == false;
+            if apply {
+                self.policy_version.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(json!({"applied":apply}))
+        }
         async fn swarm_dispatch(
             &self,
             action: &str,
@@ -597,10 +645,94 @@ mod tests {
             control: Arc::new(MockSwarmControl {
                 enabled,
                 non_admin_session: true,
+                policy_version: AtomicUsize::new(0),
             }),
             mcp: None,
             events: monarr_core::EventBus::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn standalone_reader_requires_a_direct_admin_session_through_delivery() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let state = make_state(false);
+        let mut principal = AuthPrincipal::admin_token();
+        principal.kind = "session".into();
+        principal.user_id = Some("u-adm".into());
+        let request = |body: Value| {
+            let mut req = HttpRequest::post("/api/v1/ecosystem/mycelium/read")
+                .header("host", "127.0.0.1:8787")
+                .header("origin", "http://127.0.0.1:8787")
+                .header("content-type", "application/json")
+                .header("cookie", "monarr_session=adm-sess")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:51230".parse::<SocketAddr>().unwrap(),
+            ));
+            req.extensions_mut().insert(Some(principal.clone()));
+            req
+        };
+        let call = |req| crate::mycelium_reader::read(State(state.clone()), req);
+        for method in ["pairing", "get_readiness", "list_releases"] {
+            let result = call(request(json!({"method":method}))).await;
+            assert_eq!(result.status(), StatusCode::OK);
+            assert_eq!(result.headers()["cache-control"], "private, no-store");
+        }
+        let base = || request(json!({"method":"get_readiness"}));
+        for (name, value) in [
+            ("origin", "https://elsewhere.invalid"),
+            ("sec-fetch-site", "same-site"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("authorization", "Bearer admin-tok"),
+            ("x-api-key", "admin-tok"),
+            // Simulate logout and loss of role after initial authentication.
+            ("cookie", "monarr_session=expired"),
+            ("cookie", "monarr_session=req-sess"),
+        ] {
+            let mut req = base();
+            req.headers_mut().insert(name, value.parse().unwrap());
+            assert_eq!(call(req).await.status(), StatusCode::FORBIDDEN, "{name}");
+        }
+        let mut requester = principal.clone();
+        requester.is_admin = false;
+        let mut other = principal.clone();
+        other.user_id = Some("other".into());
+        for actor in [
+            AuthPrincipal::lan_bypass(),
+            AuthPrincipal::admin_token(),
+            requester,
+            other,
+        ] {
+            let mut req = base();
+            req.extensions_mut().insert(Some(actor));
+            req.headers_mut()
+                .insert("x-actor", "u-adm".parse().unwrap());
+            assert_eq!(call(req).await.status(), StatusCode::FORBIDDEN);
+        }
+        let mut remote = base();
+        remote.extensions_mut().insert(ConnectInfo(
+            "192.0.2.1:51230".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(call(remote).await.status(), StatusCode::FORBIDDEN);
+        let mut missing = base();
+        missing.headers_mut().remove("origin");
+        assert_eq!(call(missing).await.status(), StatusCode::FORBIDDEN);
+        for bad in [
+            json!({"method":"list_releases","user_id":"u-adm"}),
+            json!({"method":"get_readiness","socket":"other"}),
+            json!({"method":"commit_action"}),
+            json!({"method":"list_releases","query":"x".repeat(8192)}),
+        ] {
+            assert_eq!(call(request(bad)).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            call(request(json!({"method":"list_releases","after":"old"})))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]
@@ -610,6 +742,7 @@ mod tests {
         let headers = HeaderMap::new();
         for (principal, expected) in [
             (None, StatusCode::UNAUTHORIZED),
+            (Some(AuthPrincipal::admin_token()), StatusCode::UNAUTHORIZED),
             (Some(AuthPrincipal::lan_bypass()), StatusCode::FORBIDDEN),
         ] {
             let error = resolve_swarm_admin_actor(&state, &state.cfg, &headers, principal.as_ref())
@@ -619,9 +752,127 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn consent_uses_identified_sessions_and_the_current_admin_credential() {
+        let mut state = make_state(true);
+        let shared = AuthPrincipal::admin_token();
+        let mut user = shared.clone();
+        user.kind = "session".into();
+        let mut headers = HeaderMap::new();
+        for missing in [None, Some(" "), Some("bad\nid")] {
+            user.user_id = missing.map(str::to_owned);
+            let err = resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&user))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(
+            resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&shared))
+                .await
+                .is_err()
+        );
+        user.user_id = Some("u-adm".into());
+        let first = resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&user))
+            .await
+            .unwrap();
+        headers.insert("authorization", "Bearer adm-sess".parse().unwrap());
+        assert_eq!(
+            resolve_swarm_admin_actor(&state, &state.cfg, &headers, None)
+                .await
+                .unwrap(),
+            first
+        );
+
+        // The same display name and a caller-supplied identity have no authority.
+        headers.insert("x-actor", first.parse().unwrap());
+        user.user_id = Some("u-second".into());
+        let other = resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&user))
+            .await
+            .unwrap();
+        headers.insert("authorization", "Bearer admin-tok".parse().unwrap());
+        let token = resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&shared))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_swarm_admin_actor(&state, &state.cfg, &headers, None)
+                .await
+                .unwrap(),
+            token
+        );
+        assert!(!token.contains("admin-tok"));
+        state.cfg.auth_token = Some(SecretString::new("rotated"));
+        assert!(
+            resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&shared))
+                .await
+                .is_err()
+        );
+        headers.insert("authorization", "Bearer rotated".parse().unwrap());
+        let rotated = resolve_swarm_admin_actor(&state, &state.cfg, &headers, Some(&shared))
+            .await
+            .unwrap();
+
+        for (actor, wrong) in [(&first, &other), (&first, &token), (&token, &rotated)] {
+            let digest = Uuid::new_v4().to_string();
+            let proof = sign_confirm_token(
+                "ingest_backfill",
+                actor,
+                &digest,
+                chrono::Utc::now().timestamp() + CONFIRM_TTL_SECS,
+            );
+            assert!(
+                verify_and_consume_confirm_token("ingest_backfill", wrong, &digest, &proof)
+                    .is_err()
+            );
+            verify_and_consume_confirm_token("ingest_backfill", actor, &digest, &proof).unwrap();
+        }
+    }
+
     fn make_app(enabled: bool) -> Router {
         let state = make_state(enabled);
         router(state.clone()).with_state(state)
+    }
+
+    #[tokio::test]
+    async fn sharing_policy_confirmation_requires_the_reviewed_revision() {
+        let app = make_app(true);
+        let send = |body: Value| {
+            app.clone().oneshot(
+                HttpRequest::post("/api/v1/swarm/ingest/policy")
+                    .header("authorization", "Bearer admin-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        let preview = |body| {
+            let call = send(body);
+            async move {
+                let response = call.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(reply["preview"]["applied"], false);
+                reply["confirm_token"].as_str().unwrap().to_owned()
+            }
+        };
+        let schedule = json!({"auto_backfill_enabled":true, "policy_revision":"forged"});
+        let mut limit = json!({"max_auto_publishes_per_hour":1});
+        let old = preview(schedule.clone()).await;
+        limit["confirm_token"] = json!(preview(limit.clone()).await);
+        limit["dry_run"] = json!(false);
+        assert_eq!(send(limit).await.unwrap().status(), StatusCode::OK);
+        let mut apply = schedule.clone();
+        apply["dry_run"] = json!(false);
+        apply["confirm_token"] = json!(old);
+        assert_eq!(
+            send(apply.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        apply["confirm_token"] = json!(preview(schedule).await);
+        assert_eq!(send(apply.clone()).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send(apply).await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

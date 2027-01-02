@@ -8,6 +8,7 @@
 
 use crate::McpServer;
 use monarr_core::{MonarrError, Result};
+use monarr_kernel::control::SwarmMutation;
 use serde_json::{json, Value};
 
 const UNTRUSTED_OPEN: &str = "<<<UNTRUSTED_DATA>>>";
@@ -268,17 +269,15 @@ impl McpServer {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(MonarrError::Parse("dry_run must be a boolean".into())),
         };
+        let command = SwarmMutation::prepare(self.control.as_ref(), action, &actor).await?;
+        let fp = command.bind(canonical_action_fingerprint(name, &args));
         if dry_run {
             let mut preview_payload = crate::dispatch::strip_confirm_token(&args);
             if let Value::Object(ref mut obj) = preview_payload {
                 obj.insert("dry_run".into(), json!(true));
             }
-            let mut preview = self
-                .control
-                .swarm_dispatch(action, preview_payload, &actor)
-                .await?;
+            let mut preview = command.dispatch(preview_payload).await?;
             fence_swarm_peer_fields(&mut preview);
-            let fp = canonical_action_fingerprint(name, &args);
             if let Some(tok_preview) = self
                 .enforce_confirm_or_preview(
                     name,
@@ -305,7 +304,6 @@ impl McpServer {
             return Ok(Self::fence_payload_with_cfg(preview, true));
         }
 
-        let fp = canonical_action_fingerprint(name, &args);
         if let Some(preview) = self
             .enforce_confirm_or_preview(
                 name,
@@ -325,7 +323,7 @@ impl McpServer {
             }
             return Ok(out);
         }
-        let mut res = self.control.swarm_dispatch(action, args, &actor).await?;
+        let mut res = command.dispatch(args).await?;
         fence_swarm_peer_fields(&mut res);
         self.audit(name, action, false, true, "ok", "swarm mutation executed")
             .await;
@@ -340,9 +338,13 @@ mod tests {
     use async_trait::async_trait;
     use monarr_core::{ModuleDescriptor, ModuleId, ModuleState};
     use monarr_kernel::ControlPlane;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    struct MockSwarmMcpControl;
+    #[derive(Default)]
+    struct MockSwarmMcpControl {
+        policy_version: AtomicUsize,
+    }
 
     #[async_trait]
     impl ControlPlane for MockSwarmMcpControl {
@@ -380,6 +382,17 @@ mod tests {
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             Ok(json!({}))
         }
+        async fn swarm_policy_revision(&self) -> Result<String> {
+            Ok(self.policy_version.load(Ordering::Relaxed).to_string())
+        }
+        async fn swarm_set_policy(&self, payload: Value, _: &str, base: &str) -> Result<Value> {
+            assert_eq!(self.swarm_policy_revision().await?, base);
+            let apply = payload["dry_run"] == false;
+            if apply {
+                self.policy_version.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(json!({"applied":apply}))
+        }
         async fn swarm_dispatch(
             &self,
             action: &str,
@@ -398,9 +411,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn swarm_policy_confirmation_expires_with_the_reviewed_settings() {
+        let control = Arc::new(MockSwarmMcpControl::default());
+        let mcp = McpServer::with_config(
+            control.clone(),
+            McpConfig {
+                read_only: false,
+                ..McpConfig::default()
+            },
+        );
+        let call = |args| mcp.dispatch_swarm_tool("monarr_swarm_ingest_policy_set", args);
+        let patch = json!({"auto_cross_seed_enabled":true});
+        let first = call(patch.clone()).await.unwrap();
+        assert_eq!(first["preview"]["applied"], false);
+        let mut apply = patch.clone();
+        apply["dry_run"] = json!(false);
+        apply["confirm_token"] = first["confirm_token"].clone();
+        control.policy_version.store(1, Ordering::Relaxed);
+        assert!(call(apply.clone()).await.is_err());
+        assert_eq!(control.policy_version.load(Ordering::Relaxed), 1);
+        let reviewed = call(patch).await.unwrap();
+        apply["confirm_token"] = reviewed["confirm_token"].clone();
+        assert_eq!(call(apply.clone()).await.unwrap()["applied"], true);
+        assert!(call(apply).await.is_err());
+        assert_eq!(control.policy_version.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
     async fn swarm_mcp_tools_fence_untrusted_data_and_reject_raw_tokens() {
         let mcp = McpServer::with_config(
-            Arc::new(MockSwarmMcpControl),
+            Arc::new(MockSwarmMcpControl::default()),
             McpConfig {
                 read_only: false,
                 ..McpConfig::default()

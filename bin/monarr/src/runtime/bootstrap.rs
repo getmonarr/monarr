@@ -689,6 +689,7 @@ impl MonarrRuntime {
             feature = "usenet",
             feature = "crossseed",
             feature = "guardian",
+            feature = "swarm",
             feature = "media-library"
         ))]
         let transfers = {
@@ -821,26 +822,11 @@ impl MonarrRuntime {
             // `swarm-data/` is never created and `monarr.db` stays untouched.
             if swarm_enabled {
                 let backend = swarm_mod.ensure_opened().await?;
-                #[cfg(any(
-                    feature = "bt-external",
-                    feature = "usenet",
-                    feature = "crossseed",
-                    feature = "guardian",
-                    feature = "media-library"
-                ))]
                 transfers.register_swarm_backend(backend).await?;
-                #[cfg(not(any(
-                    feature = "bt-external",
-                    feature = "usenet",
-                    feature = "crossseed",
-                    feature = "guardian",
-                    feature = "media-library"
-                )))]
-                let _ = backend;
             }
             swarm_mod
         };
-        #[cfg(feature = "swarm")]
+        #[cfg(all(feature = "swarm", any(feature = "indexers", feature = "web")))]
         let swarm_adapter = {
             let open_now = swarm.backend_if_open().await.is_some();
             let adapter = Arc::new(swarm_bridge::SwarmCatalogRuntimeAdapter::new(
@@ -856,10 +842,10 @@ impl MonarrRuntime {
                     Arc::clone(&adapter) as Arc<dyn monarr_indexers::swarm::SwarmCatalogProvider>
                 ))
                 .await;
-            #[cfg(not(any(feature = "indexers", feature = "web")))]
-            let _ = &adapter;
             adapter
         };
+        #[cfg(all(feature = "swarm", feature = "indexers", not(feature = "web")))]
+        let _ = &swarm_adapter;
 
         let hmac_secret = db.ensure_vault_sealed_artwork_hmac_secret(&vault).await?;
         let art_max_mb = cfg
@@ -1852,6 +1838,7 @@ impl MonarrRuntime {
                 feature = "usenet",
                 feature = "crossseed",
                 feature = "guardian",
+                feature = "swarm",
                 feature = "media-library"
             ))]
             transfers,

@@ -69,11 +69,28 @@ jobs:
           if not result.testsRun or not result.wasSuccessful() or result.skipped:
               raise SystemExit("Missing or unsuccessful Mycelium tests")
           PY
-      - name: Retain only the redacted summary
+      - name: Compare M1 readers, private follows, receipt replay and owner isolation
+        id: contracts
+        run: |
+          set -euo pipefail
+          mode=--web
+          if [[ "$SUITE" == extended ]]; then
+            mode=--embedded
+          fi
+          python3 -B scripts/verify_mycelium_m1.py "$mode" --report "$RUNNER_TEMP/mycelium-m1.json"
+      - name: Retain only the redacted M0 summary
         if: ${{ !cancelled() && steps.rehearsal.outcome != 'skipped' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mycelium-m0-${{ env.SUITE }}
           path: ${{ runner.temp }}/mycelium-m0.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain only the redacted M1 summary
+        if: ${{ !cancelled() && steps.contracts.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mycelium-m1-${{ env.SUITE }}
+          path: ${{ runner.temp }}/mycelium-m1.json
           if-no-files-found: error
           retention-days: 14

@@ -119,6 +119,10 @@ async fn pool_pin_survives_socket_replacement_and_original_restart() -> io::Resu
     let client = Client::new(&socket);
     let clone = client.clone();
     let id = client.health().await?.pool_id;
+    let observed = Client::new(&socket);
+    let other_id = b.client.health().await?.pool_id;
+    denied(observed.probe_health(&other_id).await);
+    assert_eq!(observed.probe_health(&id).await?.pool_id, id);
     let implicit = Client::new(&socket);
     let first = implicit.adopt("tracker", "seed").await?;
     let second = b.client.adopt("tracker", "seed").await?;
@@ -133,6 +137,12 @@ async fn pool_pin_survives_socket_replacement_and_original_restart() -> io::Resu
     let partial = b.pool.join("partial");
     let inode = partial.metadata()?.ino();
     select(&b)?;
+
+    // Neither a rejected nor a successful observer call may have selected A
+    // for this fresh writer. An established writer pin still wins.
+    observed.pin_pool(&other_id)?;
+    assert_eq!(observed.probe_health(&other_id).await?.pool_id, other_id);
+    denied(client.probe_health(&other_id).await);
 
     // A cold process pins its saved pool before making any calls, even if
     // its configured socket already serves a different root on first use.

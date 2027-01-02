@@ -479,6 +479,18 @@ impl Client {
         self.exchange(envelope, data).await
     }
 
+    /// Check an independently authorized pool without letting a read-only
+    /// observer select the first pool for this client or any of its clones.
+    pub async fn probe_health(&self, expected_pool: &str) -> io::Result<Health> {
+        let probe = Self::new(&self.socket);
+        probe.pin_pool(expected_pool)?;
+        let health = probe.health().await;
+        if self.pool.get().is_some_and(|pool| pool != expected_pool) {
+            return Err(io::Error::from(ErrorKind::PermissionDenied));
+        }
+        health
+    }
+
     pub async fn health(&self) -> io::Result<Health> {
         let envelope = Envelope {
             protocol: PROTOCOL,

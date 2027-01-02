@@ -10,7 +10,8 @@ use monarr_core::CatalogItem;
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
-    feature = "guardian"
+    feature = "guardian",
+    feature = "swarm"
 ))]
 use monarr_core::DeletePolicy;
 #[cfg(feature = "indexers")]
@@ -25,6 +26,7 @@ use monarr_core::{
     feature = "usenet",
     feature = "crossseed",
     feature = "guardian",
+    feature = "swarm",
     feature = "media-library"
 ))]
 #[allow(unused_imports)]
@@ -67,6 +69,7 @@ use monarr_arr::postops::tdarr::TranscodeEngine;
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian",
+        feature = "swarm",
         feature = "media-library"
     )
 ))]
@@ -655,6 +658,7 @@ pub struct MonarrRuntime {
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian",
+        feature = "swarm",
         feature = "media-library"
     ))]
     pub transfers: TransferRouter,

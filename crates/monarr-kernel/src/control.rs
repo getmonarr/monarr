@@ -110,6 +110,80 @@ pub struct TransferLibrary {
     pub sheet_columns: usize,
 }
 
+/// The Web host supplies a verified session subject separately. No endpoint,
+/// credential, identity, mutation or generic owner command is accepted here.
+#[derive(serde::Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MyceliumWebRead {
+    Pairing {},
+    GetReadiness {},
+    ListReleases {
+        #[serde(default)]
+        query: String,
+        limit: Option<u8>,
+        after: Option<String>,
+    },
+}
+
+pub enum MyceliumWebError {
+    Unavailable,
+    Denied,
+    InvalidRequest,
+    StaleCursor,
+}
+
+/// Prepare each phase using the current owner. The HTTP and MCP confirmation
+/// checks bind the same revision that will be checked again when saving.
+/// It is server state, never a field in the caller's JSON.
+pub struct SwarmMutation<'a> {
+    control: &'a dyn ControlPlane,
+    action: &'a str,
+    actor: &'a str,
+    policy_revision: Option<String>,
+}
+
+impl<'a> SwarmMutation<'a> {
+    pub async fn prepare(
+        control: &'a dyn ControlPlane,
+        action: &'a str,
+        actor: &'a str,
+    ) -> Result<Self> {
+        let policy_revision = if action == "ingest_policy_set" {
+            Some(control.swarm_policy_revision().await?)
+        } else {
+            None
+        };
+        Ok(Self {
+            control,
+            action,
+            actor,
+            policy_revision,
+        })
+    }
+
+    pub fn bind(&self, fingerprint: String) -> String {
+        match &self.policy_revision {
+            Some(revision) => format!("{fingerprint} [policy revision {revision}]"),
+            None => fingerprint,
+        }
+    }
+
+    pub async fn dispatch(&self, payload: Value) -> Result<Value> {
+        match &self.policy_revision {
+            Some(revision) => {
+                self.control
+                    .swarm_set_policy(payload, self.actor, revision)
+                    .await
+            }
+            None => {
+                self.control
+                    .swarm_dispatch(self.action, payload, self.actor)
+                    .await
+            }
+        }
+    }
+}
+
 #[async_trait]
 pub trait ControlPlane: Send + Sync {
     async fn status_json(&self) -> Result<Value>;
@@ -2971,7 +3045,29 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("job_metrics".into()))
     }
 
-    /// Additive decoupled dispatch hook for Monarr Mycelium (`ModuleId::Swarm`).
+    /// Disabled unless the host explicitly configures a separate Web reader.
+    async fn mycelium_web_read(
+        &self,
+        _user_id: &str,
+        _request: MyceliumWebRead,
+    ) -> std::result::Result<Value, MyceliumWebError> {
+        Err(MyceliumWebError::Unavailable)
+    }
+
+    async fn swarm_policy_revision(&self) -> Result<String> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
+    }
+
+    async fn swarm_set_policy(
+        &self,
+        _payload: Value,
+        _actor: &str,
+        _revision: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
+    }
+
+    /// Policy updates use the separate, revision-checked method above.
     async fn swarm_dispatch(&self, _action: &str, _payload: Value, _actor: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Swarm))
     }

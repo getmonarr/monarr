@@ -1592,6 +1592,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(unix)]
         Commands::Ecosystem { action } => {
+            let action = action.for_relay()?;
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let reply = local_status::request(&cfg, local_status::LocalRequest::Ecosystem(action))
                 .await?

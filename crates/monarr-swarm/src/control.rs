@@ -22,6 +22,21 @@ mod membership;
 pub mod renewal;
 use membership::Member;
 
+/// Closed set of legacy CLI reads. Only the embedded Monarr owner serves
+/// these projections. A standalone reader grant cannot request them.
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum EmbeddedRead {
+    Status,
+    Standing,
+    Tree,
+    Search { query: String, limit: usize },
+    Requests,
+    Flags,
+    IngestPolicy,
+    Diagnostics,
+}
+
 fn policy(msg: &str) -> MonarrError {
     MonarrError::Policy(msg.into())
 }
@@ -35,6 +50,14 @@ fn required<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MonarrError::Parse(format!("{field} required")))
 }
+
+fn dry_run(body: &Value) -> Result<bool> {
+    match body.get("dry_run") {
+        None => Ok(true),
+        Some(Value::Bool(v)) => Ok(*v),
+        _ => Err(policy("dry_run must be boolean")),
+    }
+}
 fn sql_rows(conn: &rusqlite::Connection, query: &str, now: i64) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(query).map_err(db_err)?;
     let rows = stmt
@@ -46,7 +69,7 @@ fn sql_rows(conn: &rusqlite::Connection, query: &str, now: i64) -> Result<Vec<Va
     .collect()
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq)]
 struct PolicyUpdate {
     allow_qbittorrent: Option<bool>,
     auto_publish_enabled: Option<bool>,
@@ -57,13 +80,75 @@ struct PolicyUpdate {
     min_height_px: Option<u32>,
 }
 
+struct PolicyEdit {
+    patch: PolicyUpdate,
+    authorizer: String,
+    // Only exclusive local commands can edit without a two-phase review.
+    review: Option<(Uuid, String)>,
+}
+
+// Stored atomically with the rules in the owner's existing private row.
+// Older profiles contain just the flattened rules. Do not infer a reviewer
+// from the first operator who reads, freezes or resumes such a profile.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyApproval {
+    revision: Uuid,
+    authorizer: String,
+    approved_at: i64,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+struct StoredPolicy {
+    #[serde(flatten)]
+    rules: SwarmIngestPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<PolicyApproval>,
+    // Changing a limit does not make the editor the person who enabled
+    // recurring scans. Keep the two approvals separate while enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule: Option<PolicyApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    freeze_revision: Option<Uuid>,
+}
+
+impl StoredPolicy {
+    // Include the complete starting policy even on legacy profiles that
+    // have no persisted revision. Never expose the approvers to the host.
+    fn review_id(&self, generation: Uuid, frozen: bool) -> Result<String> {
+        let bytes = serde_json::to_vec(&(generation, frozen, self))
+            .map_err(|_| policy("invalid stored ingest policy"))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+}
+
+/// Private snapshot carried by one embedded library scan. Its equality
+/// includes the approving principal and both revisions. Deliberately no
+/// Debug or Serialize implementation on the object passed to the host.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BackfillPolicy(StoredPolicy);
+
+impl BackfillPolicy {
+    pub fn rules(&self) -> &SwarmIngestPolicy {
+        &self.0.rules
+    }
+
+    pub fn revision(&self) -> Option<Uuid> {
+        self.0.approval.as_ref().map(|approval| approval.revision)
+    }
+
+    pub fn schedule_id(&self) -> Option<Uuid> {
+        self.0.schedule.as_ref().map(|approval| approval.revision)
+    }
+}
+
 impl SwarmDb {
     async fn controls(
         &self,
-        update: Option<PolicyUpdate>,
+        update: Option<PolicyEdit>,
         cryo: Option<bool>,
         dry: bool,
-    ) -> Result<(bool, SwarmIngestPolicy)> {
+    ) -> Result<(bool, StoredPolicy)> {
         self.call_conn(move |conn| {
             let (active, raw): (bool, Option<String>) = conn
                 .query_row(
@@ -72,14 +157,22 @@ impl SwarmDb {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(db_err)?;
-            let mut p: SwarmIngestPolicy = raw
+            let mut stored: StoredPolicy = raw
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(|_| policy("invalid stored ingest policy"))?
                 .unwrap_or_default();
             let write = update.is_some() || cryo.is_some();
-            if let Some(patch) = update {
+            if let Some(PolicyEdit { patch, authorizer, review }) = update {
+                // Check in the same serialized database call as the patch.
+                // A check before queuing it would leave a second race.
+                if let Some((generation, expected)) = review {
+                    if stored.review_id(generation, active)? != expected {
+                        return Err(policy("Mycelium sharing policy changed. Review it again."));
+                    }
+                }
+                let p = &mut stored.rules;
                 if let Some(allow) = patch.allow_qbittorrent {
                     p.allowed_source_backends
                         .retain(|b| !b.eq_ignore_ascii_case("qbittorrent"));
@@ -111,17 +204,36 @@ impl SwarmDb {
                 if let Some(v) = patch.max_auto_publishes_per_hour {
                     p.max_auto_publishes_per_hour = v.min(ingest::HARD_MAX_AUTO_PUBLISHES_PER_HOUR);
                 }
+                if !dry {
+                    let approval = PolicyApproval {
+                        revision: Uuid::new_v4(),
+                        authorizer,
+                        approved_at: Utc::now().timestamp(),
+                    };
+                    if !p.auto_backfill_enabled {
+                        stored.schedule = None;
+                    } else if stored.schedule.is_none() && patch.auto_backfill_enabled == Some(true) {
+                        stored.schedule = Some(approval.clone());
+                    }
+                    stored.approval = Some(approval);
+                }
             }
-            let active = cryo.unwrap_or(active);
             if write && !dry {
-                let val = serde_json::to_string(&p).map_err(|_| policy("invalid ingest policy"))?;
-                conn.execute(
-                    "UPDATE swarm_controls SET cryo=?1, policy_json=?2 WHERE singleton=1",
-                    params![active, val],
+                if cryo.is_some_and(|next| next != active) {
+                    stored.freeze_revision = Some(Uuid::new_v4());
+                }
+                let val = serde_json::to_string(&stored).map_err(|_| policy("invalid ingest policy"))?;
+                let saved = conn.execute(
+                    "UPDATE swarm_controls SET cryo=?1, policy_json=?2
+                     WHERE singleton=1 AND cryo=?3 AND policy_json IS ?4",
+                    params![cryo.unwrap_or(active), val, active, raw],
                 )
                 .map_err(db_err)?;
+                if saved != 1 {
+                    return Err(policy("Mycelium sharing policy changed. Review it again."));
+                }
             }
-            Ok((active, p))
+            Ok((cryo.unwrap_or(active), stored))
         })
         .await
     }
@@ -312,6 +424,67 @@ impl SwarmModule {
         (report, false, Some("Peer credentials unavailable"))
     }
 
+    async fn embedded_owner(&self) -> Result<std::sync::Arc<MonarrSwarmBackend>> {
+        if !self.config().enabled {
+            return Err(policy("Mycelium disabled"));
+        }
+        let state = self.state.read().await;
+        let open = state
+            .as_ref()
+            .ok_or_else(|| policy("embedded Mycelium owner unavailable"))?;
+        #[cfg(unix)]
+        if self.paths().root_identity().ok() != Some(open.profile) {
+            return Err(policy("embedded Mycelium profile changed"));
+        }
+        Ok(open.backend.clone())
+    }
+
+    /// The host binds this opaque value to a confirmation on both passes.
+    /// Reading it never opens the profile or changes the policy.
+    pub async fn ingest_policy_revision(&self) -> Result<String> {
+        let backend = self.embedded_owner().await?;
+        let (frozen, stored) = backend.swarm_db().controls(None, None, true).await?;
+        stored.review_id(backend.control_generation, frozen)
+    }
+
+    pub async fn reviewed_ingest_policy(
+        &self,
+        body: Value,
+        actor: &str,
+        expected: &str,
+    ) -> Result<Value> {
+        let backend = self.embedded_owner().await?;
+        let dry = dry_run(&body)?;
+        backend
+            .edit_ingest_policy(body, actor, dry, Some(expected))
+            .await
+    }
+
+    /// Read from the running generation only. Opening a closed profile here
+    /// would run recovery and could change transfer or repair state.
+    pub async fn read_embedded(&self, read: EmbeddedRead) -> Result<Value> {
+        let backend = self.embedded_owner().await?;
+        let (action, body) = match read {
+            EmbeddedRead::Status => ("status", json!({})),
+            EmbeddedRead::Standing => ("standing", json!({})),
+            EmbeddedRead::Tree => ("tree", json!({})),
+            EmbeddedRead::Search { query, limit } => {
+                ("search", json!({ "query": query, "limit": limit }))
+            }
+            EmbeddedRead::Requests => ("requests", json!({})),
+            EmbeddedRead::Flags => ("flags", json!({})),
+            EmbeddedRead::IngestPolicy => ("ingest_policy", json!({})),
+            EmbeddedRead::Diagnostics => ("diagnostics", json!({})),
+        };
+        let value = self
+            .dispatch_on(&backend, action, body, None, None, None)
+            .await?;
+        if !std::sync::Arc::ptr_eq(&self.embedded_owner().await?, &backend) {
+            return Err(policy("embedded Mycelium owner changed"));
+        }
+        Ok(value)
+    }
+
     /// Secret arguments are passed out of band only by the local CLI.
     pub async fn dispatch(
         &self,
@@ -320,19 +493,45 @@ impl SwarmModule {
         secret: Option<&SecretString>,
         key: Option<&SecretString>,
     ) -> Result<Value> {
+        self.dispatch_as(action, body, secret, key, "embedded:owner")
+            .await
+    }
+
+    /// The host authenticates this principal. Never take it from the JSON
+    /// request or forward it to a peer, a public projection or a log.
+    pub async fn dispatch_as(
+        &self,
+        action: &str,
+        body: Value,
+        secret: Option<&SecretString>,
+        key: Option<&SecretString>,
+        actor: &str,
+    ) -> Result<Value> {
+        if actor.trim().is_empty() || actor.chars().any(char::is_control) {
+            return Err(policy("Mycelium operator required"));
+        }
         if !self.config().enabled {
             return Err(policy("Mycelium disabled"));
         }
         let backend = self.ensure_opened().await?;
+        self.dispatch_on(&backend, action, body, secret, key, Some(actor))
+            .await
+    }
+
+    async fn dispatch_on(
+        &self,
+        backend: &std::sync::Arc<MonarrSwarmBackend>,
+        action: &str,
+        body: Value,
+        secret: Option<&SecretString>,
+        key: Option<&SecretString>,
+        actor: Option<&str>,
+    ) -> Result<Value> {
         let db = backend.swarm_db();
         let catalog = backend.catalog_db();
         let now = Utc::now();
         let ts = now.timestamp();
-        let dry = match body.get("dry_run") {
-            None => true,
-            Some(Value::Bool(v)) => *v,
-            _ => return Err(policy("dry_run must be boolean")),
-        };
+        let dry = dry_run(&body)?;
         let requests = SwarmRequestService::new(db.clone());
         match action {
             "file_repairs" => return backend.file_repairs().await,
@@ -353,10 +552,8 @@ impl SwarmModule {
                 return Ok(json!({"dry_run":dry,"cryo_active":enabled,"applied":!dry}));
             }
             "ingest_policy_set" => {
-                let patch: PolicyUpdate = serde_json::from_value(body)
-                    .map_err(|_| policy("invalid ingest policy update"))?;
-                let (_, p) = db.controls(Some(patch), None, dry).await?;
-                return Ok(json!({"dry_run":dry,"applied":!dry,"policy":p}));
+                let actor = actor.ok_or_else(|| policy("Mycelium operator required"))?;
+                return backend.edit_ingest_policy(body, actor, dry, None).await;
             }
             "tree" => return db.tree(ts).await,
             "search" => {
@@ -445,7 +642,7 @@ impl SwarmModule {
                     "data_dir_exists":self.paths().root().exists(),
                     "checks":[{"name":"swarm_db_exclusive_wal_full","ok":valid(&sw)},{"name":"catalog_db_exclusive_wal_full","ok":valid(&cat)}]});
                 let status = self.renewal_status.read().await;
-                let (report, available, _) = self.renewal_report(&backend, &status).await;
+                let (report, available, _) = self.renewal_report(backend, &status).await;
                 out["membership_renewal"] = report;
                 out["peer_transport_available"] = json!(available);
                 if let (Some(dst), Value::Object(fields)) = (out.as_object_mut(), capmail) {
@@ -686,12 +883,13 @@ impl SwarmModule {
             action,
             "status" | "standing" | "ingest_policy" | "ingest_preview"
         ) {
-            let (cryo, mut p) = db.controls(None, None, true).await?;
+            let (cryo, stored) = db.controls(None, None, true).await?;
+            let mut p = stored.rules;
             let status = self.renewal_status.read().await;
             let now = Utc::now();
             let ts = now.timestamp();
             let mut v = db.standing(ts).await?;
-            let (report, available, warning) = self.renewal_report(&backend, &status).await;
+            let (report, available, warning) = self.renewal_report(backend, &status).await;
             drop(status);
             let pause = if cryo {
                 Some("cryo_freeze".to_owned())
@@ -969,13 +1167,19 @@ impl SwarmModule {
     }
 
     pub async fn backfill_policy(&self, node_key: &SecretString) -> Result<SwarmIngestPolicy> {
+        Ok(self.backfill_revision(node_key).await?.0.rules)
+    }
+
+    /// Capture both the policy and its private authorization in one read.
+    pub async fn backfill_revision(&self, node_key: &SecretString) -> Result<BackfillPolicy> {
         let backend = self
             .backend_if_open()
             .await
             .ok_or_else(|| policy("Mycelium is unavailable"))?;
         let db = backend.swarm_db();
         ingest::require_legacy_profile(db).await?;
-        let (frozen, p) = db.controls(None, None, true).await?;
+        let (frozen, stored) = db.controls(None, None, true).await?;
+        let p = &stored.rules;
         if frozen
             || p.circuit_breaker_paused_reason.is_some()
             || !p.auto_cross_seed_enabled
@@ -1000,7 +1204,7 @@ impl SwarmModule {
             return Err(policy("Automatic sharing paused"));
         }
         member.signer(Some(node_key))?;
-        Ok(p)
+        Ok(BackfillPolicy(stored))
     }
 
     /// Size is only a cheap prefilter. Ingest still verifies exact content.
@@ -1052,8 +1256,26 @@ impl SwarmModule {
         key: &SecretString,
         expected: &SwarmIngestPolicy,
     ) -> Result<ingest::IngestDisposition> {
+        let owner = std::sync::Arc::downgrade(&self.embedded_owner().await?);
+        let reviewed = self.backfill_revision(key).await?;
+        if reviewed.rules() != expected {
+            return Err(policy("Backfill scope or sharing settings changed"));
+        }
+        self.backfill_import_for_owner(input, key, &reviewed, &owner)
+            .await
+    }
+
+    /// A queued scan must still address the same open owner after waiting
+    /// for the import writer. A review must never reopen a disabled profile.
+    pub async fn backfill_import_for_owner(
+        &self,
+        input: Value,
+        key: &SecretString,
+        expected: &BackfillPolicy,
+        owner: &std::sync::Weak<MonarrSwarmBackend>,
+    ) -> Result<ingest::IngestDisposition> {
         Ok(self
-            .ingest_with_policy(input, Some(key), Some(expected))
+            .ingest_with_policy(input, Some(key), Some((expected, owner)))
             .await?
             .0)
     }
@@ -1062,26 +1284,35 @@ impl SwarmModule {
         &self,
         candidate_json: Value,
         node_key: Option<&SecretString>,
-        expected: Option<&SwarmIngestPolicy>,
+        expected: Option<(&BackfillPolicy, &std::sync::Weak<MonarrSwarmBackend>)>,
     ) -> Result<(ingest::IngestDisposition, Option<String>)> {
         // Serialize release lookup, signing and staging with new import events.
         let _writer = self.ingest_lock.lock().await;
         if !self.config().enabled {
             return Ok((ingest::IngestDisposition::SkippedDisabled, None));
         }
-        let backend = self.ensure_opened().await?;
+        let backend = if let Some((_, owner)) = expected {
+            let active = self.embedded_owner().await?;
+            if !owner.ptr_eq(&std::sync::Arc::downgrade(&active)) {
+                return Err(policy("Backfill owner changed"));
+            }
+            active
+        } else {
+            self.ensure_opened().await?
+        };
         let db = backend.swarm_db();
         let catalog = backend.catalog_db();
-        let (cryo, policy_cfg) = db.controls(None, None, true).await?;
-        if let Some(expected) = expected {
+        let (cryo, stored) = db.controls(None, None, true).await?;
+        if let Some((expected, _)) = expected {
             if cryo
-                || expected != &policy_cfg
+                || expected.0 != stored
                 || candidate_json["source_backend"] != "qbittorrent"
                 || candidate_json["exclusive"] != false
             {
                 return Err(policy("Backfill scope or sharing settings changed"));
             }
         }
+        let policy_cfg = &stored.rules;
         if (!policy_cfg.auto_publish_enabled && !policy_cfg.auto_cross_seed_enabled) || cryo {
             return Ok((ingest::IngestDisposition::SkippedDisabled, None));
         }
@@ -1169,7 +1400,7 @@ impl SwarmModule {
             .await?;
         let outcome = svc
             .ingest_candidate(
-                &policy_cfg,
+                policy_cfg,
                 &candidate,
                 &signer,
                 u64::try_from(next_log_seq.max(1)).unwrap_or(1),
@@ -1246,8 +1477,10 @@ impl SwarmModule {
                     if let Some(bridge) = self.capmail_bridge_if_open().await {
                         let (frozen, current) = db.controls(None, None, true).await?;
                         if !frozen
-                            && current.auto_publish_enabled
+                            && current == stored
+                            && current.rules.auto_publish_enabled
                             && current
+                                .rules
                                 .allowed_source_backends
                                 .contains(&candidate.source_backend)
                         {
@@ -1263,6 +1496,30 @@ impl SwarmModule {
 }
 
 impl MonarrSwarmBackend {
+    async fn edit_ingest_policy(
+        &self,
+        body: Value,
+        actor: &str,
+        dry: bool,
+        expected: Option<&str>,
+    ) -> Result<Value> {
+        if actor.trim().is_empty() || actor.chars().any(char::is_control) {
+            return Err(policy("Mycelium operator required"));
+        }
+        let patch: PolicyUpdate =
+            serde_json::from_value(body).map_err(|_| policy("invalid ingest policy update"))?;
+        if !dry && patch == PolicyUpdate::default() {
+            return Err(policy("Choose at least one sharing setting"));
+        }
+        let edit = PolicyEdit {
+            patch,
+            authorizer: monarr_core::principal_from_secret("mycelium:ingest", actor),
+            review: expected.map(|base| (self.control_generation, base.to_owned())),
+        };
+        let (_, stored) = self.swarm_db().controls(Some(edit), None, dry).await?;
+        Ok(json!({"dry_run":dry, "applied":!dry, "policy":stored.rules}))
+    }
+
     async fn preview(
         &self,
         policy_cfg: &SwarmIngestPolicy,
@@ -1432,6 +1689,344 @@ mod tests {
         genesis::{GenesisSupernode, SwarmGenesis},
         AlgId, SigEnvelope,
     };
+
+    #[tokio::test]
+    async fn embedded_read_never_opens_or_recovers_a_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().join("swarm-data"),
+                listen_addr: "127.0.0.1:0".into(),
+                ..Default::default()
+            },
+            EventBus::new(8),
+        );
+        assert!(module.read_embedded(EmbeddedRead::Status).await.is_err());
+        assert!(!module.paths().root().exists());
+        module.ensure_opened().await.unwrap();
+        assert!(module.read_embedded(EmbeddedRead::Status).await.is_ok());
+        #[cfg(unix)]
+        {
+            // Simulate a path resolving to another directory without moving
+            // the live SQLite files.
+            module.state.write().await.as_mut().unwrap().profile[1] ^= 1;
+            let err = module
+                .read_embedded(EmbeddedRead::Diagnostics)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("profile changed"));
+        }
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+        assert!(module.read_embedded(EmbeddedRead::Tree).await.is_err());
+        assert!(module.backend_if_open().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn embedded_policy_revision_survives_restart_and_invalidates_queued_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().join("swarm-data"),
+                listen_addr: "127.0.0.1:0".into(),
+                ..Default::default()
+            },
+            EventBus::new(4),
+        );
+        let backend = module.ensure_opened().await.unwrap();
+        let db = backend.swarm_db();
+        let legacy = SwarmIngestPolicy {
+            min_height_px: Some(720),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&legacy).unwrap();
+        db.call_conn(move |c| {
+            c.execute(
+                "UPDATE swarm_controls SET policy_json=?1 WHERE singleton=1",
+                [raw],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (_, original) = db.controls(None, None, true).await.unwrap();
+        assert_eq!(original.rules, legacy);
+        assert!(original.approval.is_none());
+
+        let actor = "web:swarm:session:reviewer-a";
+        let patch = |dry| {
+            json!({
+                "dry_run": dry, "min_height_px": 1080, "actor": "forged",
+                "approval": {"authorizer":"forged", "revision":"forged"}
+            })
+        };
+        assert!(module
+            .dispatch_as("ingest_policy_set", patch(false), None, None, " ")
+            .await
+            .is_err());
+        let preview = module
+            .dispatch_as("ingest_policy_set", patch(true), None, None, actor)
+            .await
+            .unwrap();
+        assert_eq!(preview["policy"]["min_height_px"], 1080);
+        assert!(original == db.controls(None, None, true).await.unwrap().1);
+        let saved = module
+            .dispatch_as("ingest_policy_set", patch(false), None, None, actor)
+            .await
+            .unwrap();
+        let (_, reviewed) = db.controls(None, None, true).await.unwrap();
+        let approval = reviewed.approval.as_ref().unwrap();
+        assert_eq!(
+            approval.authorizer,
+            monarr_core::principal_from_secret("mycelium:ingest", actor)
+        );
+        assert!(approval.approved_at > 0);
+        let raw = serde_json::to_string(&reviewed).unwrap();
+        assert!(!raw.contains(actor) && !raw.contains("forged"));
+        assert_eq!(
+            serde_json::from_str::<SwarmIngestPolicy>(&raw).unwrap(),
+            reviewed.rules
+        );
+        let public = module
+            .read_embedded(EmbeddedRead::IngestPolicy)
+            .await
+            .unwrap();
+        for projection in [preview, saved, public] {
+            let encoded = projection.to_string();
+            assert!(!encoded.contains("approval") && !encoded.contains(&approval.authorizer));
+            assert!(!encoded.contains(actor) && !encoded.contains("forged"));
+        }
+
+        // A waiting writer must notice even when the final values match.
+        let guard = module.ingest_lock.lock().await;
+        let owner = std::sync::Arc::downgrade(&backend);
+        let rules = BackfillPolicy(reviewed.clone());
+        let key = SecretString::new("unused");
+        let candidate = json!({"source_backend":"qbittorrent","exclusive":false});
+        let pending = module.backfill_import_for_owner(candidate, &key, &rules, &owner);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("backfill did not wait for the writer"),
+            _ = std::future::ready(()) => {}
+        }
+        for enabled in [true, false] {
+            module
+                .dispatch(
+                    "cryo_freeze",
+                    json!({"dry_run":false,"enabled":enabled}),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        drop(guard);
+        let err = pending.await.unwrap_err();
+        assert!(err.to_string().contains("sharing settings changed"));
+        let (frozen, resumed) = db.controls(None, None, true).await.unwrap();
+        assert!(!frozen && resumed.rules == reviewed.rules);
+        assert!(resumed.approval == reviewed.approval && resumed != reviewed);
+        module
+            .dispatch_as(
+                "ingest_policy_set",
+                patch(false),
+                None,
+                None,
+                "mcp:operator-b",
+            )
+            .await
+            .unwrap();
+        let (_, renewed) = db.controls(None, None, true).await.unwrap();
+        let second = renewed.approval.as_ref().unwrap();
+        assert_eq!(renewed.rules, reviewed.rules);
+        assert_ne!(second.revision, approval.revision);
+        assert_ne!(second.authorizer, approval.authorizer);
+        drop(backend);
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+        let reopened = module.ensure_opened().await.unwrap();
+        assert!(
+            reopened
+                .swarm_db()
+                .controls(None, None, true)
+                .await
+                .unwrap()
+                .1
+                == renewed
+        );
+        drop(reopened);
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sharing_review_fences_parallel_edits_freeze_and_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().join("swarm-data"),
+                listen_addr: "127.0.0.1:0".into(),
+                ..Default::default()
+            },
+            EventBus::new(4),
+        );
+        assert!(module.ingest_policy_revision().await.is_err());
+        assert!(module.backend_if_open().await.is_none());
+        let backend = module.ensure_opened().await.unwrap();
+        let first = module.ingest_policy_revision().await.unwrap();
+        let schedule = |dry| {
+            json!({"auto_backfill_enabled": true,
+            "allow_qbittorrent":true, "auto_cross_seed_enabled":true, "dry_run":dry})
+        };
+        let preview = module
+            .reviewed_ingest_policy(schedule(true), "operator-a", &first)
+            .await
+            .unwrap();
+        assert_eq!(preview["policy"]["max_auto_publishes_per_hour"], 10);
+        assert_eq!(module.ingest_policy_revision().await.unwrap(), first);
+        let limit = |n| json!({"max_auto_publishes_per_hour":n, "dry_run":false});
+        module
+            .reviewed_ingest_policy(limit(1), "operator-b", &first)
+            .await
+            .unwrap();
+        let second = module.ingest_policy_revision().await.unwrap();
+        assert_ne!(first, second);
+        let mut forged = schedule(false);
+        forged["policy_revision"] = json!(second);
+        assert!(module
+            .reviewed_ingest_policy(forged, "operator-a", &first)
+            .await
+            .is_err());
+        let (_, state) = backend.swarm_db().controls(None, None, true).await.unwrap();
+        assert_eq!(state.rules.max_auto_publishes_per_hour, 1);
+        assert!(!state.rules.auto_backfill_enabled && state.schedule.is_none());
+
+        // Restoring the original value must not revive an old confirmation.
+        module
+            .reviewed_ingest_policy(limit(10), "operator-b", &second)
+            .await
+            .unwrap();
+        assert!(module
+            .reviewed_ingest_policy(schedule(false), "operator-a", &first)
+            .await
+            .is_err());
+        let current = module.ingest_policy_revision().await.unwrap();
+        let (a, b) = tokio::join!(
+            module.reviewed_ingest_policy(limit(3), "operator-a", &current),
+            module.reviewed_ingest_policy(limit(4), "operator-b", &current),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let current = module.ingest_policy_revision().await.unwrap();
+        for enabled in [true, false] {
+            module
+                .dispatch(
+                    "cryo_freeze",
+                    json!({"enabled":enabled, "dry_run":false}),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(module
+            .reviewed_ingest_policy(schedule(false), "operator-a", &current)
+            .await
+            .is_err());
+
+        let current = module.ingest_policy_revision().await.unwrap();
+        drop(backend);
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+        assert!(module
+            .reviewed_ingest_policy(schedule(false), "operator-a", &current)
+            .await
+            .is_err());
+        assert!(module.backend_if_open().await.is_none());
+        module.ensure_opened().await.unwrap();
+        assert!(module
+            .reviewed_ingest_policy(schedule(false), "operator-a", &current)
+            .await
+            .is_err());
+        let latest = module.ingest_policy_revision().await.unwrap();
+        let saved = module
+            .reviewed_ingest_policy(schedule(false), "operator-a", &latest)
+            .await
+            .unwrap();
+        assert_eq!(saved["policy"]["auto_backfill_enabled"], true);
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_backfill_records_initiator_separately_from_later_policy_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = SwarmModule::new(
+            SwarmConfig {
+                enabled: true,
+                data_dir: tmp.path().join("swarm-data"),
+                listen_addr: "127.0.0.1:0".into(),
+                ..Default::default()
+            },
+            EventBus::new(4),
+        );
+        let backend = module.ensure_opened().await.unwrap();
+        let db = backend.swarm_db();
+        let change =
+            |settings, actor| module.dispatch_as("ingest_policy_set", settings, None, None, actor);
+        let enable = json!({"auto_backfill_enabled":true,"allow_qbittorrent":true,
+            "auto_cross_seed_enabled":true,"dry_run":false});
+        change(enable.clone(), "operator-a").await.unwrap();
+        let (_, first) = db.controls(None, None, true).await.unwrap();
+        let original = first.schedule.as_ref().unwrap();
+        assert!(first.schedule == first.approval);
+        assert!(
+            change(json!({"dry_run":false,"actor":"operator-a"}), "operator-b")
+                .await
+                .is_err()
+        );
+        assert!(db.controls(None, None, true).await.unwrap().1 == first);
+        change(
+            json!({"dry_run":false,"max_auto_publishes_per_hour":1}),
+            "operator-b",
+        )
+        .await
+        .unwrap();
+        let (_, edited) = db.controls(None, None, true).await.unwrap();
+        assert!(edited.schedule == first.schedule);
+        let latest = edited.approval.as_ref().unwrap();
+        assert_ne!(original.authorizer, latest.authorizer);
+        assert_ne!(original.revision, latest.revision);
+        assert_eq!(edited.rules.effective_max_auto_publishes_per_hour(), 1);
+        // Disabling a prerequisite cancels this grant. A fresh opt-in gets
+        // a new ID, even if every setting will have the same value again.
+        change(
+            json!({"dry_run":false,"allow_qbittorrent":false}),
+            "operator-b",
+        )
+        .await
+        .unwrap();
+        let (_, stopped) = db.controls(None, None, true).await.unwrap();
+        assert!(stopped.schedule.is_none() && !stopped.rules.auto_backfill_enabled);
+        change(enable, "operator-b").await.unwrap();
+        let (_, restarted) = db.controls(None, None, true).await.unwrap();
+        let next = restarted.schedule.unwrap();
+        assert_ne!(next.revision, original.revision);
+        assert_eq!(next.authorizer, latest.authorizer);
+        drop(backend);
+        module
+            .shutdown_graceful(std::time::Duration::from_secs(2))
+            .await;
+    }
 
     #[tokio::test]
     async fn operator_controls_survive_reopen_and_do_not_pretend_to_be_enrolled() {

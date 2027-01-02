@@ -7,28 +7,40 @@ pub(crate) mod backfill;
 #[path = "swarm_bridge/season.rs"]
 mod season;
 
-use chrono::{DateTime, Utc};
+#[cfg(feature = "indexers")]
+use chrono::DateTime;
+use chrono::Utc;
 use monarr_core::arr::NotificationSeverity;
 use monarr_core::events::SwarmAlertTier;
 use monarr_core::{EventBus, MonarrError, MonarrEvent, Result, SecretString, SecretVault};
 use monarr_db::Database;
-use monarr_swarm::catalog::{CatalogQuery, CatalogSearchHit, SwarmCatalogEngine};
+#[cfg(any(feature = "indexers", feature = "web"))]
+use monarr_swarm::catalog::CatalogSearchHit;
+#[cfg(any(test, feature = "indexers", feature = "web"))]
+use monarr_swarm::catalog::{CatalogQuery, SwarmCatalogEngine};
 use monarr_swarm::SwarmModule;
+#[cfg(any(feature = "indexers", feature = "web"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
+#[cfg(any(feature = "indexers", feature = "web"))]
+use std::sync::Mutex as StdMutex;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+#[cfg(any(feature = "indexers", feature = "web"))]
 const MAX_CATALOG_QUERY_LIMIT: usize = 250;
 const NODE_KEY_VAULT_SLOT: &str = "swarm.node_ed25519_pkcs8";
 
+#[cfg(any(feature = "indexers", feature = "web"))]
 #[derive(Debug, Clone)]
 struct ActiveReleaseRow {
     info_hash_v1: String,
+    #[cfg(feature = "indexers")]
     info_hash_v2: Option<String>,
     raw_info_sha256: String,
     title: String,
+    #[cfg(feature = "indexers")]
     category: u32,
     total_bytes: u64,
     seeders: u32,
@@ -36,12 +48,17 @@ struct ActiveReleaseRow {
     is_freeleech: bool,
     bounty_multiplier: f64,
     published_at: String,
+    #[cfg(feature = "indexers")]
     imdb_id: Option<String>,
+    #[cfg(feature = "indexers")]
     tmdb_id: Option<u64>,
+    #[cfg(feature = "indexers")]
     tvdb_id: Option<u64>,
+    #[cfg(feature = "indexers")]
     uploader_id: Option<String>,
 }
 
+#[cfg(any(feature = "indexers", feature = "web"))]
 #[derive(Debug, Clone, Default)]
 struct ActiveReleaseFilter {
     q: Option<String>,
@@ -62,6 +79,7 @@ struct ActiveReleaseFilter {
 /// Fails closed whenever `!module.config().enabled` or the isolated `swarm-data/`
 /// backend is not open. Queries strictly return `quarantined_state = 'active'` rows
 /// with zero tracker passkeys or external URLs.
+#[cfg(any(feature = "indexers", feature = "web"))]
 pub(crate) struct SwarmCatalogRuntimeAdapter {
     module: Arc<SwarmModule>,
     open_flag: AtomicBool,
@@ -69,6 +87,7 @@ pub(crate) struct SwarmCatalogRuntimeAdapter {
     last_synced_at: StdMutex<Option<String>>,
 }
 
+#[cfg(any(feature = "indexers", feature = "web"))]
 impl SwarmCatalogRuntimeAdapter {
     pub(crate) fn new(module: Arc<SwarmModule>, initially_open: bool) -> Self {
         let enabled_open = module.config().enabled && initially_open;
@@ -186,9 +205,11 @@ impl SwarmCatalogRuntimeAdapter {
             })
             .map(|h| ActiveReleaseRow {
                 info_hash_v1: h.info_hash_v1,
+                #[cfg(feature = "indexers")]
                 info_hash_v2: (!h.info_hash_v2.is_empty()).then_some(h.info_hash_v2),
                 raw_info_sha256: h.raw_info_sha256,
                 title: h.title,
+                #[cfg(feature = "indexers")]
                 category: h.category,
                 total_bytes: h.total_bytes,
                 seeders: h.seeders_est,
@@ -196,9 +217,13 @@ impl SwarmCatalogRuntimeAdapter {
                 is_freeleech: h.is_freeleech,
                 bounty_multiplier: h.bounty_multiplier,
                 published_at: h.published_at,
+                #[cfg(feature = "indexers")]
                 imdb_id: h.imdb_id,
+                #[cfg(feature = "indexers")]
                 tmdb_id: h.tmdb_id,
+                #[cfg(feature = "indexers")]
                 tvdb_id: h.tvdb_id,
+                #[cfg(feature = "indexers")]
                 uploader_id: (!h.uploader_id.is_empty()).then_some(h.uploader_id),
             })
             .collect();
@@ -230,6 +255,7 @@ impl SwarmCatalogRuntimeAdapter {
     }
 }
 
+#[cfg(any(feature = "indexers", feature = "web"))]
 fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -511,7 +537,7 @@ pub(crate) fn spawn_auto_ingest_listener(
     })
 }
 
-#[cfg(all(test, feature = "indexers"))]
+#[cfg(all(test, feature = "indexers", feature = "media-tv"))]
 async fn open_vault_slot(db: &Database, vault: &SecretVault, slot: &str) -> Option<SecretString> {
     match db.get_vault_secret_blob(slot).await {
         Ok(Some(blob)) => match vault.open(slot, &blob.ciphertext, &blob.nonce) {
@@ -536,8 +562,12 @@ mod tests {
     mod library_backfill;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
     use chrono::Duration as ChronoDuration;
-    use monarr_core::{MediaKind, SearchQuery};
-    use monarr_swarm::{CatalogFileInput, CatalogReleaseInput, SwarmConfig};
+    use monarr_core::MediaKind;
+    #[cfg(feature = "indexers")]
+    use monarr_core::SearchQuery;
+    use monarr_swarm::SwarmConfig;
+    #[cfg(all(feature = "indexers", feature = "web"))]
+    use monarr_swarm::{CatalogFileInput, CatalogReleaseInput};
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::json;
@@ -546,6 +576,7 @@ mod tests {
     use tempfile::TempDir;
     use uuid::Uuid;
 
+    #[cfg(all(feature = "indexers", feature = "web"))]
     fn sample_release(
         seq: i64,
         byte: u8,

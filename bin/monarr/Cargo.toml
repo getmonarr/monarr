@@ -95,7 +95,9 @@ crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
 maker = ["dep:monarr-maker"]
-swarm = ["maker", "dep:monarr-bt", "dep:monarr-capmail", "dep:monarr-swarm"]
+# Only the legacy embedded owner needs the transfer router. The Unix
+# reader remains usable without any transfer backend features.
+swarm = ["maker", "dep:monarr-bt", "dep:monarr-capmail", "dep:monarr-clients", "dep:monarr-swarm"]
 transcode = ["dep:monarr-arr", "monarr-arr/tdarr", "dep:monarr-postprocess"]
 integrity = ["dep:monarr-arr", "monarr-arr/checkrr", "dep:monarr-postprocess"]
 collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-postprocess"]
@@ -169,6 +171,8 @@ monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+mycelium-api.workspace = true
+mycelium-client = { workspace = true, features = ["cli"] }
 signal-hook = "0.3"
 nix = { version = "0.29", features = ["user", "signal", "process"] }
 rustix = { workspace = true, features = ["termios", "process"] }

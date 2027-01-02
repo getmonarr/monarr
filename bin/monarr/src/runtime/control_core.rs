@@ -1067,18 +1067,8 @@ impl MonarrRuntime {
             self.bazarr
                 .update_subtitles_config(cfg.arr.subtitles.clone());
         }
-        #[cfg(not(any(
-            feature = "media-library",
-            feature = "guardian",
-            feature = "collections",
-            feature = "plex",
-            feature = "requests",
-            feature = "policy-sync",
-            feature = "retention",
-            feature = "media-subtitles",
-            feature = "mediaserver",
-            feature = "notifications"
-        )))]
+        // A client build may use only cfg (for example web + requests),
+        // or neither argument if no configurable engine is compiled.
         let _ = (cfg, patch);
     }
 
@@ -6873,6 +6863,18 @@ mod indexer_ssrf_tests {
         rt.shutdown(std::time::Duration::from_secs(2)).await;
     }
 
+    #[cfg(all(
+        feature = "requests",
+        feature = "bt-external",
+        any(
+            feature = "mediaserver",
+            feature = "media-subtitles",
+            feature = "media-feeds",
+            feature = "collections",
+            feature = "transcode",
+            feature = "integrity"
+        )
+    ))]
     #[tokio::test]
     async fn w1_rc01_as16_cds03_as09_web_p0_01_runtime_guards() {
         let tmp = TempDirGuard::new("monarr-w1-runtime-guards");

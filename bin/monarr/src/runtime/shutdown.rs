@@ -237,30 +237,8 @@ impl MonarrRuntime {
         if id == ModuleId::Swarm {
             if enabled {
                 let backend = self.swarm.ensure_opened().await?;
-                #[cfg(any(
-                    feature = "bt-external",
-                    feature = "usenet",
-                    feature = "crossseed",
-                    feature = "guardian",
-                    feature = "media-library"
-                ))]
                 self.transfers.register_swarm_backend(backend).await?;
-                #[cfg(not(any(
-                    feature = "bt-external",
-                    feature = "usenet",
-                    feature = "crossseed",
-                    feature = "guardian",
-                    feature = "media-library"
-                )))]
-                let _ = backend;
             } else {
-                #[cfg(any(
-                    feature = "bt-external",
-                    feature = "usenet",
-                    feature = "crossseed",
-                    feature = "guardian",
-                    feature = "media-library"
-                ))]
                 self.transfers
                     .unregister_backend_kind(monarr_core::TransferBackendKind::MonarrSwarm)
                     .await;

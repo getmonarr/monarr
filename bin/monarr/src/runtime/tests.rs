@@ -1,4 +1,5 @@
 use super::*;
+use monarr_core::CatalogItem;
 
 mod vault_client;
 
@@ -1251,6 +1252,7 @@ async fn library_artwork_enrichment_uses_ttl_cache_and_invalidates() {
     );
 }
 
+#[cfg(feature = "media-library")]
 #[tokio::test]
 async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_poster() {
     let tmp = TempDirGuard::new("monarr-transfer-titles");
@@ -1505,10 +1507,12 @@ async fn transfer_titles_name_only_one_clear_visible_title_with_the_library_post
     );
 }
 
+#[cfg(feature = "media-library")]
 fn percent_encoding_decode(raw: &str) -> String {
     raw.replace("%2D", "-")
 }
 
+#[cfg(feature = "media-library")]
 fn assert_no_unsigned_artwork_urls(val: &Value) {
     match val {
         Value::String(s) => {
@@ -1533,6 +1537,7 @@ fn assert_no_unsigned_artwork_urls(val: &Value) {
     }
 }
 
+#[cfg(feature = "media-library")]
 #[tokio::test]
 async fn control_plane_new_ops_respect_lock_policy_and_artwork_signing() {
     let tmp = TempDirGuard::new("monarr-cp-new-ops");
@@ -2079,6 +2084,13 @@ async fn parity_fixes_racer_probe_feeds_worker_and_crossseed_auth() {
     assert!(good_wh.is_object());
 }
 
+#[cfg(all(
+    feature = "media-library",
+    feature = "media-subtitles",
+    feature = "requests",
+    feature = "collections",
+    feature = "plex"
+))]
 #[tokio::test]
 async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
     let tmp = TempDirGuard::new("monarr-parity-c");
@@ -5258,6 +5270,7 @@ async fn compute_wanted_subtitle_records_db_resolves_episode_code_and_dedupes_sl
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
 }
 
+#[cfg(feature = "media-tv")]
 #[tokio::test]
 async fn activity_history_and_blocklist_enrich_indexer_names_and_channels() {
     let tmp = TempDirGuard::new("monarr-hist-enrich");

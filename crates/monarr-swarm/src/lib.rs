@@ -10,7 +10,7 @@ pub mod backend;
 pub mod capmail_bridge;
 pub mod catalog;
 mod control;
-pub use control::renewal;
+pub use control::{renewal, BackfillPolicy, EmbeddedRead};
 pub mod db;
 pub mod flagging;
 pub mod ingest;
@@ -139,6 +139,8 @@ impl SwarmDb {
 }
 
 struct SwarmOpenState {
+    #[cfg(unix)]
+    profile: [u64; 2],
     stop: CancellationToken,
     swarm_db: SwarmDb,
     catalog_db: SwarmCatalogDb,
@@ -193,6 +195,8 @@ impl SwarmModule {
             return Ok(Arc::clone(&existing.backend));
         }
         self.paths.ensure_dirs_0700()?;
+        #[cfg(unix)]
+        let profile = self.paths.root_identity()?;
         let swarm_db = SwarmDb::open(&self.paths.swarm_db_path())?;
         let catalog_db = SwarmCatalogDb::open_with_cache_limit(
             &self.paths.catalog_db_path(),
@@ -241,6 +245,8 @@ impl SwarmModule {
             "Monarr Mycelium module opened with isolated swarm-data/"
         );
         *guard = Some(SwarmOpenState {
+            #[cfg(unix)]
+            profile,
             stop: backend.stop.clone(),
             swarm_db,
             catalog_db,

@@ -1835,7 +1835,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) fn validate_manual_tags(tags: &[String]) -> Result<()> {
         if tags
@@ -2224,7 +2225,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn transfer_hash_is_restricted(&self, info_hash: &str) -> Result<bool> {
         self.db.transfer_hash_is_restricted(info_hash).await
@@ -2234,7 +2236,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn ensure_transfer_visible(&self, info_hash: &str) -> Result<()> {
         if self.transfer_hash_is_restricted(info_hash).await? {
@@ -2280,7 +2283,8 @@ impl MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "swarm"
     ))]
     pub(super) async fn restricted_transfer_hashes(
         &self,
@@ -2327,7 +2331,9 @@ impl MonarrRuntime {
             .await
             .ok()
             .and_then(|view| serde_json::to_value(view).ok());
-        let mut diag = classify_torrent_stall(&info, detail.as_ref());
+        let diag = classify_torrent_stall(&info, detail.as_ref());
+        #[cfg(feature = "bt-external")]
+        let mut diag = diag;
         #[cfg(feature = "bt-external")]
         if info.backend == TransferBackendKind::Qbittorrent {
             let inst = (!info.instance_id.is_empty()).then_some(info.instance_id.as_str());

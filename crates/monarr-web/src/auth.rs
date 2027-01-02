@@ -663,7 +663,7 @@ pub(crate) fn build_clear_session_cookie_header(secure: bool) -> String {
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{sec}")
 }
 
-fn parse_principal_from_validation(val: &Value) -> Option<AuthPrincipal> {
+pub(crate) fn parse_principal_from_validation(val: &Value) -> Option<AuthPrincipal> {
     if !val.get("valid").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }

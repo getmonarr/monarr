@@ -13,6 +13,7 @@ pub mod lidarr_compat;
 pub mod livetv_routes;
 mod mcp_http;
 mod middleware;
+mod mycelium_reader;
 pub mod parity_routes;
 mod plex_history;
 pub mod prowlarr_routes;
@@ -528,6 +529,10 @@ fn build_router_with_telemetry_live_config_and_livetv_and_swarm(
             post(api_transfer_blocklist),
         )
         .route("/api/v1/ecosystem", get(api_ecosystem))
+        .route(
+            "/api/v1/ecosystem/mycelium/read",
+            post(mycelium_reader::read),
+        )
         .route("/api/v1/hunt/run", post(api_hunt_run))
         .route("/api/v1/hygiene/evaluate", post(api_hygiene_evaluate))
         .route("/api/v1/subtitles/scan", post(api_subtitles_scan))

@@ -1,0 +1,98 @@
+[
+  {
+    "ok": true,
+    "challenge": "8c435b1562f83a2e9a4f50fd",
+    "invitation": {
+      "body": {
+        "id": "11111111111111111111111111111111",
+        "actor": "22222222222222222222222222222222",
+        "product": "monarr",
+        "client": "YpdgqLVHAlumCT9HDvG7rJc41J88WNlbb_MfKV-ULko",
+        "profile": "GMhuL-SDhwleS-LyTpqEZKRSx7ilZa49fKlzatPQCF4",
+        "pool": "33333333333333333333333333333333",
+        "catalog": true,
+        "confirm_by": 1767225720
+      },
+      "signature": "GdRHzXQoY7jCOABf_H00m4-S0RYXeNmw4ejqcLjEas7UkgRSTLU0rF59IbqlU2_naVLhmVyVn_tdyIN-Ol8lCQ"
+    }
+  },
+  {
+    "hello": {
+      "body": {
+        "min_version": 1,
+        "max_version": 1,
+        "required_policy": 1,
+        "required_storage_protocol": 1,
+        "required": "catalog.read",
+        "grant_id": "11111111111111111111111111111111",
+        "actor": "22222222222222222222222222222222",
+        "product": "monarr",
+        "nonce": "44444444444444444444444444444444"
+      },
+      "signature": "smEMk0H4x6duO_6-HOsUYak1IP9DGOLbnjHmBTjXkWzDR6fqfPKpPJv1IBkrtRWZ2ws2_dbyRVEL0Nv14ctEAA"
+    }
+  },
+  {
+    "welcome": {
+      "body": {
+        "service": "myceliumd",
+        "version": 1,
+        "reader_policy": 1,
+        "storage_protocol": 1,
+        "scopes": [
+          "status.read",
+          "catalog.read"
+        ],
+        "hello_digest": "323399752ecdef07a4d0353eaaa04bd9346ad407582935d639df3f2ad95103a0",
+        "grant_digest": "8c435b1562f83a2e9a4f50fd5b497b833a5fb65527cfe938c47b5b8b93f45813",
+        "generation": "55555555555555555555555555555555",
+        "nonce": "66666666666666666666666666666666",
+        "expires_at": 1767225660
+      },
+      "signature": "tpUmyGZf46q4NQGiLzjDxr8p1-Il-CiEj2nTdvAOtVQ9riR9HfkvqB2iS3eiWNSV5Rc0aaie048GmoiKhRDHDw"
+    }
+  },
+  {
+    "read": {
+      "body": {
+        "session": "1853ce928f46aecc6151efbd772a9f584a55bce3f13661d1c0ecc036782534a3",
+        "query": {
+          "method": "list_releases",
+          "query": "Orbit \"Δ\"",
+          "limit": 1,
+          "after": null
+        }
+      },
+      "signature": "KpvF_RC4VNq8sON1itCiL8KfevhQtCeC0KBl8Jb8hg_2mc35bmiFqA7K612rKRzxRgrOPSyoYqjlDAvm8gMLBg"
+    }
+  },
+  {
+    "view": {
+      "body": {
+        "call_digest": "e34c5495d7db194ec59c7134435653e4aa41c2a8022fcff3fec5efb406952ed6",
+        "view": {
+          "kind": "releases",
+          "catalog": {
+            "sequence": 1,
+            "last_synced_unix": 1767225600
+          },
+          "releases": [
+            {
+              "id": "77777777777777777777777777777777",
+              "revision": "88888888888888888888888888888888",
+              "title": "Orbit \"Δ\" Survey",
+              "media_kind": "tv",
+              "season": 1,
+              "episode": 1,
+              "total_bytes": 4096
+            }
+          ],
+          "count": 1,
+          "next": null,
+          "read_only": true
+        }
+      },
+      "signature": "dS5tEF1NceCxyzaa_bSvBaX6_rGDsjSFSMga99dda_AXq8Rip1yOTuHfZGKUHOA_y-CmGSz3MLxFZCquK7NhBg"
+    }
+  }
+]

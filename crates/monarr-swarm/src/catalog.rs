@@ -1,6 +1,7 @@
 //! Replicated signed `ReleaseManifest` catalog, Merkle-diff delta sync,
 //! local `<5ms` FTS5 + B-tree search engine, and verified `.torrent` cache.
 
+pub mod reader;
 mod rescue;
 
 use crate::backend::{
