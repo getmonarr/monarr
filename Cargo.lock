@@ -2000,7 +2000,7 @@ dependencies = [
  "monarr-web",
  "mycelium-api",
  "mycelium-client",
- "nix 0.29.0",
+ "nix",
  "reqwest",
  "ring",
  "rustix",
@@ -2177,7 +2177,7 @@ dependencies = [
  "monarr-metainfo",
  "monarr-storage",
  "monarr-usenet",
- "nix 0.32.0",
+ "nix",
  "quick-xml",
  "rand 0.10.5",
  "reqwest",
@@ -2252,7 +2252,7 @@ version = "0.1.4"
 dependencies = [
  "chrono",
  "monarr-core",
- "nix 0.29.0",
+ "nix",
  "ring",
  "rusqlite",
  "rustix",
@@ -2976,18 +2976,6 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
-
-[[package]]
-name = "nix"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
 
 [[package]]
 name = "nix"
@@ -5581,7 +5569,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix 0.32.0",
+ "nix",
  "typed-path",
  "windows-sys 0.101.0",
  "zeroize",
