@@ -25,6 +25,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adler32furious"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -121,7 +127,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -132,7 +138,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -197,7 +203,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "time",
 ]
 
@@ -238,9 +244,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.96"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "6491e096401d419d2abba99a285e935e36e791093ff7cb9ce1fc2f45ee595ae6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -274,7 +280,7 @@ dependencies = [
  "num-traits",
  "pastey 0.1.1",
  "rayon",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "v_frame",
  "y4m",
 ]
@@ -1085,12 +1091,13 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flate2"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
+ "sirocco",
  "zlib-rs",
 ]
 
@@ -1409,9 +1416,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1627,7 +1634,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
 ]
 
@@ -1681,7 +1688,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "windows-link 0.100.0",
 ]
 
@@ -1746,7 +1753,7 @@ checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
 dependencies = [
  "enumflags2",
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -1757,9 +1764,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "less-avc"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7df4e93ee0791bea98e60f024103d8648642d4496c632db290a16fab41bb9bf"
+checksum = "a7f7c09269df2d2613fcb4829bc834002713892cda3aa0c03bc24cb8f451ed14"
 dependencies = [
  "bitvec",
  "memchr",
@@ -1889,9 +1896,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mibz2"
-version = "0.5.33"
+version = "0.5.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "450c5b74b87b6cd61da7b4b671f1da7b3eabe2a533a30aff8b546c073951c8c1"
+checksum = "ae95289e6f69fc7f37b9967cc5ee0c27f88deba77da5014c7732b15ad8a30104"
 
 [[package]]
 name = "mimalloc"
@@ -2153,7 +2160,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
  "url",
@@ -2211,7 +2218,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-util",
  "toml",
@@ -2289,7 +2296,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -2620,7 +2627,7 @@ dependencies = [
  "sha2",
  "symphonia",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
 ]
 
@@ -2731,7 +2738,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -2757,7 +2764,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "uuid",
  "zeroize",
 ]
@@ -2771,7 +2778,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "uuid",
 ]
 
@@ -2949,7 +2956,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "uuid",
 ]
 
@@ -3229,7 +3236,7 @@ checksum = "955674e1e16afb39cbc6332076392acbcad6769b9662340bb084d06cb3a4c3ab"
 dependencies = [
  "bytemuck",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -3248,7 +3255,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba1ae4f141778cd9cd9be573d9f54fdcb9e4f3ab4cf8c7419a5918fd66c3e9f3"
 dependencies = [
  "oxideav-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -3461,7 +3468,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
  "web-time",
@@ -3483,7 +3490,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3621,7 +3628,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha",
  "simd_helpers",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "v_frame",
 ]
 
@@ -3661,14 +3668,12 @@ dependencies = [
 
 [[package]]
 name = "reflink-copy"
-version = "0.1.34"
+version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "667833429ba2d8b9127d5055883ca41a217bf65e23defcd552e33919919f3af6"
+checksum = "c6c08dd4eaffac03792a173e1d61c501614e08e8026dd8559d45a5526bc61b50"
 dependencies = [
- "cfg-if",
  "libc",
- "rustix",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3792,7 +3797,7 @@ dependencies = [
  "crc32fast",
  "md-5",
  "rayon",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "tracing",
 ]
 
@@ -3834,9 +3839,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -4196,6 +4201,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
+name = "sirocco"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
+dependencies = [
+ "adler32furious",
+ "crc32fast",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4520,11 +4535,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -4540,13 +4555,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -4606,9 +4622,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -4860,7 +4876,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -4940,13 +4956,13 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.18.1"
+version = "1.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f87b8aa10b915a06587d0dec516c282ff295b475d94abf425d62b57710070a2"
+checksum = "d565c3f46bc4b62bdbff868a5e8625e36af4ec6e6f1d95e4a0a224166335fdb7"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "js-sys",
- "serde",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -4988,7 +5004,7 @@ dependencies = [
  "cc",
  "libc",
  "same-file",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5284,15 +5300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-sys"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
-dependencies = [
- "windows-link 0.101.0",
-]
-
-[[package]]
 name = "windows-targets"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5409,7 +5416,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.32",
  "time",
 ]
 
@@ -5583,7 +5590,7 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "typed-path",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
 ]
