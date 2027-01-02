@@ -18,25 +18,12 @@ import os
 import re
 from pathlib import Path
 import secrets
-import select
 import stat
 import subprocess
 import tempfile
 import time
 
-from verify_mycelium_renewal import build
-
-
-def stop(proc):
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(4)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(4)
-    if proc.stdout:
-        proc.stdout.close()
+from verify_mycelium_renewal import build, relay_address, stop
 
 
 def load(path):
@@ -476,12 +463,11 @@ def run(suite, executable, root, pair_suite=None, *, epoch_hint=False, wall_cloc
                          stderr=subprocess.DEVNULL if epoch_hint else None)
             # The journal must be durable before readiness. Cold process startup
             # is separate from signed HTTP, quorum and transfer deadlines.
-            if not select.select([proc.stdout], [], [], 30)[0]:
+            try:
+                return proc, relay_address(proc.stdout)
+            except TimeoutError:
                 raise TimeoutError(f"{role} startup timed out (exit={proc.poll()}, "
-                                   f"journal={(path / 'nonces.json').is_file()})")
-            ready = proc.stdout.readline().strip().split()
-            assert len(ready) == 2 and ready[0] == "ready" and ready[1].startswith("127.0.0.1:")
-            return proc, ready[1]
+                                   f"journal={(path / 'nonces.json').is_file()})") from None
 
         members = [root / f"member{i}" for i in range(2)]
         for member in members:

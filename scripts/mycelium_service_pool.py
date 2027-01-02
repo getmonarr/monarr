@@ -207,7 +207,7 @@ def _expected(index, pack):
 class _Route:
     """An independent tracker and one exact tracker-authorized peer endpoint."""
 
-    def __init__(self, stack, job, info_hash, pack, *, block_data=None):
+    def __init__(self, stack, job, info_hash, pack, *, block_data=None, observe_announce=None):
         self.job = job
         self.pack = pack
         self.block_data = block_data
@@ -241,6 +241,10 @@ class _Route:
                         key, value = pair.split("=", 1)
                         assert key not in fields
                         fields[key] = unquote_to_bytes(value)
+                    if observe_announce is not None:
+                        # Observe at the receiving endpoint, before replying or
+                        # counting the event. Never persist the request.
+                        observe_announce(self.headers, fields)
                     assert fields["info_hash"] == info_hash
                     assert fields["downloaded"] == fields["left"] == b"0"
                     event = fields.get("event", b"")
@@ -277,7 +281,10 @@ class _Route:
         stack.callback(http.shutdown)
 
     def _message(self):
-        length, = struct.unpack(">I", self.reader.read(4))
+        prefix = self.reader.read(4)
+        if not prefix:
+            raise EOFError("Peer closed during a verified read")
+        length, = struct.unpack(">I", prefix)
         assert 0 < length <= BLOCK + 9
         return self.reader.read(length)
 

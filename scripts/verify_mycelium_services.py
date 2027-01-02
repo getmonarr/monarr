@@ -27,13 +27,17 @@ REQUIRED_CASES = (
 )
 
 
-def artifacts(root, suite, membership_suite=None):
-    """Use one explicit Cargo output tree. Never search deps for the newest suite."""
+def build_directory(root):
     for folder in (root, root / "deps"):
         meta = folder.lstat()
         if not stat.S_ISDIR(meta.st_mode) or meta.st_mode & 0o022:
             raise ValueError("Expected an unaliased build directory without group or public write access")
-    root = root.resolve(strict=True)
+    return root.resolve(strict=True)
+
+
+def artifacts(root, suite, membership_suite=None):
+    """Use one explicit Cargo output tree. Never search deps for the newest suite."""
+    root = build_directory(root)
     if (suite.parent.is_symlink() or suite.parent.resolve(strict=True) != root / "deps"
             or not re.fullmatch(r"myceliumd-[a-f0-9]{16}", suite.name)):
         raise ValueError("Expected the myceliumd test executable from this bin-dir/deps")
@@ -44,6 +48,11 @@ def artifacts(root, suite, membership_suite=None):
                 or not re.fullmatch(r"monarr_swarm-[a-f0-9]{16}", membership_suite.name)):
             raise ValueError("Expected the matching monarr_swarm test executable from this bin-dir/deps")
         files["membership_helper"] = root / "deps" / membership_suite.name
+    return executable_files(files)
+
+
+def executable_files(files):
+    """Validate the exact program paths before fingerprinting or starting a lab."""
     seen = set()
     for name, path in files.items():
         meta = path.lstat()
@@ -68,7 +77,7 @@ def fingerprint(files):
     return result
 
 
-def verify(suite):
+def verify(suite, *, record=None):
     if not __debug__:
         raise RuntimeError("Run without -O so assertions are enabled")
     evidence = artifacts(suite.parent.parent, suite)
@@ -109,7 +118,7 @@ def verify(suite):
         ("received", lambda: wallet("--received", "--corrections")),
     ]:
         print(f"Running {name}", file=sys.stderr, flush=True)
-        results[name] = run()
+        results[name] = run() if record is None else record(name, run)
         if fingerprint(artifacts(suite.parent.parent, suite)) != original:
             raise RuntimeError("Executables changed during the rehearsal")
     return results

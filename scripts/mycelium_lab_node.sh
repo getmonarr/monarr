@@ -357,13 +357,16 @@ EOF
       }
     cat membership-result.json
     ;;
-  renewal-rotate)
-    # The first valid request was durably reserved after loading revision 0.
+  renewal-applied)
+    # Receiver-side evidence. The relay can reserve before finishing its response.
     n=0
-    until grep -q '[-0-9a-f]\{36\}' issuer/nonces.json; do
+    until grep -qx '1' renewal-v0.ready 2>/dev/null; do
       n=$((n+1)); test "$n" -lt 240 || exit 6
       sleep .1
     done
+    ;;
+  renewal-rotate)
+    test "$(grep -o '[-0-9a-f]\{36\}' issuer/nonces.json | wc -l)" -eq 1
     mv issuer/next.json issuer/bundle.json
     ;;
   renewal-close)

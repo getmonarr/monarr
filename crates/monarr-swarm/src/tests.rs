@@ -691,21 +691,31 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     }
     let db = SwarmDb::open_with_migration(&db_path, 5, crate::db::migrate_swarm_db).unwrap();
     assert_eq!(db.pragma_snapshot().await.unwrap().user_version, 5);
-    db.call_conn(|c| {
-        let (token, bits): (String, Option<Vec<u8>>) = c
-            .query_row(
-                "SELECT generation,verified_map FROM swarm_staged_torrents",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(token.len(), 32);
-        assert!(bits.is_none());
-        Ok(())
-    })
-    .await
-    .unwrap();
+    let generation_v5 = db
+        .call_conn(|c| {
+            let (token, bits): (String, Option<Vec<u8>>) = c
+                .query_row(
+                    "SELECT generation,verified_map FROM swarm_staged_torrents",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(token.len(), 32);
+            assert!(bits.is_none());
+            Ok(token)
+        })
+        .await
+        .unwrap();
     drop(db);
+    let v4_snapshot = migration_recovery::private_snapshot(&tmp.path().join("swarm.db.pre-v5.bak"));
+    let prior_version: i64 = v4_snapshot
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(prior_version, 4);
+    assert!(v4_snapshot
+        .prepare("SELECT generation FROM swarm_staged_torrents")
+        .is_err());
+    drop(v4_snapshot);
     for (path, previous) in [(&db_path, 5), (&direct, 4)] {
         let db = SwarmDb::open(path).unwrap();
         assert_eq!(
@@ -713,7 +723,8 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
             SWARM_DB_SCHEMA_VERSION
         );
         assert_eq!(db.integrity_check().await.unwrap(), "ok");
-        db.call_conn(|c| {
+        let expected = (previous == 5).then(|| generation_v5.clone());
+        db.call_conn(move |c| {
             let (generation, marker, binding): (String, Option<String>, Option<String>) = c
                 .query_row(
                     "SELECT generation, submission_marker, broker_seed FROM swarm_staged_torrents",
@@ -722,6 +733,17 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
                 )
                 .unwrap();
             assert_eq!(generation.len(), 32);
+            if let Some(expected) = expected {
+                assert_eq!(generation, expected);
+            }
+            let versions = c
+                .prepare("SELECT version FROM swarm_schema_migrations ORDER BY version")
+                .unwrap()
+                .query_map([], |r| r.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(versions, (1..=SWARM_DB_SCHEMA_VERSION).collect::<Vec<_>>());
             assert!(marker.is_none());
             assert!(binding.is_none());
             Ok(())
@@ -733,31 +755,22 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
             "{}.pre-v{SWARM_DB_SCHEMA_VERSION}.bak",
             path.file_name().unwrap().to_string_lossy()
         ));
-        let before = rusqlite::Connection::open_with_flags(
-            snapshot,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
+        let before = migration_recovery::private_snapshot(&snapshot);
         assert_eq!(
             before
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
             previous
         );
-        assert_eq!(
-            before
-                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                .unwrap(),
-            "ok"
-        );
         drop(before);
-        let reopened = SwarmDb::open(path).unwrap();
+        let reopened = SwarmDb::open_with_migration(path, SWARM_DB_SCHEMA_VERSION, |_, _, _| {
+            panic!("a current database must not rerun migrations")
+        })
+        .unwrap();
         assert_eq!(reopened.integrity_check().await.unwrap(), "ok");
         drop(reopened);
         assert!(SwarmDb::open_with_migration(path, 5, crate::db::migrate_swarm_db).is_err());
     }
-    assert!(tmp.path().join("swarm.db.pre-v5.bak").exists());
-
     let bak_conn = rusqlite::Connection::open(&bak_path).unwrap();
     let bak_ver: i64 = bak_conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
@@ -784,6 +797,8 @@ async fn premigration_backup_snapshot_created_on_upgrade() {
     assert_no_shm_files(tmp.path());
 }
 
+mod migration_recovery;
+
 #[tokio::test]
 async fn catalog_fts5_triggers_and_lru_eviction() {
     let tmp = TempDir::new().unwrap();
@@ -791,6 +806,19 @@ async fn catalog_fts5_triggers_and_lru_eviction() {
 
     let db =
         SwarmCatalogDb::open_with_cache_limit(&tmp.path().join("swarm_catalog.db"), 1024).unwrap();
+    assert_eq!(
+        db.pragma_snapshot().await.unwrap().user_version,
+        SWARM_CATALOG_SCHEMA_VERSION
+    );
+    db.call_conn(|conn| {
+        let id: i32 = conn
+            .pragma_query_value(None, "application_id", |r| r.get(0))
+            .unwrap();
+        assert_eq!(id, SWARM_CATALOG_APPLICATION_ID);
+        Ok(())
+    })
+    .await
+    .unwrap();
 
     // INSERT sync.
     let mut r1 = sample_release(1, 0x11, "Solaris Remux 2160p", "aaaa1111");

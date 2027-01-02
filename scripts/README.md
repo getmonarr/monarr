@@ -8,6 +8,7 @@ Run these commands from the **repository root**. Start with the local checks. Th
 
 | Goal | Command | Result |
 | --- | --- | --- |
+| Verify the [Mycelium M0 baseline](../docs/operations/mycelium-m0.md) | `python3 -B scripts/verify_mycelium_m0.py` | Runs the synthetic smoke suite and emits a redacted JSON summary. Use `--suite extended` for the slower recovery and service checks. |
 | Preview checks for changed files | `cargo run --locked -p xtask -- verify crates/monarr-clients/src/lib.rs` | Prints a JSON command list for the paths you supply. Replace the example with your own paths. |
 | Run those checks | `cargo run --locked -p xtask -- verify --run crates/monarr-clients/src/lib.rs` | Runs the selected checks with Cargo offline. Fetch dependencies first. |
 | Check docs and packaging | `cargo run --locked -p xtask -- docs-parity` | Prints `DOCS_PARITY_OK` on success. Review example commands and links separately. |

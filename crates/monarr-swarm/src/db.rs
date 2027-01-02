@@ -1944,3 +1944,40 @@ impl SwarmCatalogDb {
         self.handle.call(op).await
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_snapshot_keeps_last_complete_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swarm.db");
+        let mut source = Connection::open(&path).unwrap();
+        source
+            .execute_batch("CREATE TABLE fixture(id INTEGER); INSERT INTO fixture VALUES(1);")
+            .unwrap();
+        let backup = create_premigrate_backup_with_rusqlite(&source, &path, 6).unwrap();
+        let previous = fs::read(&backup).unwrap();
+
+        // SQLite refuses to copy from a connection with an active write.
+        // This reaches backup.step after creating the private staging file.
+        let write = source.transaction().unwrap();
+        write.execute("INSERT INTO fixture VALUES(2)", []).unwrap();
+        let error = create_premigrate_backup_with_rusqlite(&write, &path, 6).unwrap_err();
+        assert!(error.to_string().contains("snapshot incomplete"), "{error}");
+        write.rollback().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), previous);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        let restored =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(
+            restored
+                .query_row("SELECT count(*) FROM fixture", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}

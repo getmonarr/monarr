@@ -4,6 +4,10 @@
 
 [Machine-readable results and executable SHA-256 digests](mycelium-lab-evidence.json) · [Local operation](../MYCELIUM_LOCAL_SERVICES.md) · [Full release gates](../design/mycelium-standalone-cutover.md#6-release-decision)
 
+## M0 local baseline and observer checks
+
+The [January 2 reports](mycelium-local-m0.json) cover eight smoke cases and nine extended cases on one Mac. The [M0 procedure](mycelium-m0.md) detected a temporary duplicate, a stopped reader and a private field in each synthetic tracker trace. Both handoff routes resumed the final 34,771 bytes and transferred zero bytes on replay. Replaying a reward added no practice credit. The test account could still write directly to the file. Host-wide writer exclusion, hosted Linux results and live acceptance remain open.
+
 ## Signed wallet audits, dormant integrity, and storage guards
 
 [January 1 test results](mycelium-local-wallet-audit.json) come from a fresh consistent native build pinned under `target/mycelium-native-set-v0rDVpKW` and an unsigned macOS bundle (`monarr-v0.1.4-darwin-arm64`, `manifest_sha256` `52f2f77c86ee0a2773687bbcabfff0185e5531167989a841f15f3cbf1a1a9afd`). All seven native digests stayed unchanged across all three local rehearsals. Linux `x86_64-unknown-linux-musl` artifacts (eight binaries and test helpers) were cross-compiled only (`executed: false`). Production remains on hold.

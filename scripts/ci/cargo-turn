@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Only installed on a fresh GitHub-hosted Ubuntu runner. Each job has its
+# own VM and temp directory. Never replace a developer's existing turnstile.
+set -euo pipefail
+[[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_OS:-}" == Linux ]]
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+for slot in {1..8}; do
+    exec 9>"${RUNNER_TEMP:?}/cargo-turn-$slot"
+    if flock -n 9; then
+        exec cargo "$@"
+    fi
+done
+echo "No free build slot on this CI runner" >&2
+exit 1

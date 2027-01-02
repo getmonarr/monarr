@@ -1,0 +1,334 @@
+{
+  "date_utc": "2027-01-02",
+  "release": "hold",
+  "scope": "Synthetic loopback fixtures on one Mac with uncommitted M0 changes.",
+  "smoke": {
+    "cases": {
+      "different_ninth": {
+        "elapsed_ns": 3103243958,
+        "observed": {
+          "original_peer_reads": {
+            "a": 6,
+            "b": 6
+          },
+          "physical_files": 2,
+          "received_bytes": 0
+        },
+        "status": "passed"
+      },
+      "economy": {
+        "elapsed_ns": 2812953625,
+        "observed": {
+          "executable_sha256": {
+            "tests": "c7e9aa349beb22633090a9c2c3c787d88d69255ca0cff1a8e8cc0e6a1782b779"
+          },
+          "passed": 11
+        },
+        "status": "passed"
+      },
+      "migration": {
+        "elapsed_ns": 14465202125,
+        "observed": {
+          "executable_sha256": {
+            "tests": "9a07a7a812654ab6c9bb95c1659ab62c0427893a1e1152d54cc14ff2d97a8ade"
+          },
+          "passed": 9
+        },
+        "status": "passed"
+      },
+      "observers": {
+        "elapsed_ns": 6488669292,
+        "observed": {
+          "controls": {
+            "interrupted_reader": true,
+            "rejected_private_fields": 2,
+            "transient_duplicates": 1
+          },
+          "inventory": {
+            "active_jobs": 2,
+            "broker_allows_writes": false,
+            "broker_bindings": 2,
+            "broker_objects": 1,
+            "broker_writers": 0,
+            "embedded_swarm": false,
+            "external_clients_configured": 0,
+            "host_writer_exclusion_verified": false,
+            "layout": {
+              "available_bytes": 5014360064,
+              "block_bytes": 4096,
+              "devices": 1,
+              "payload_owner_can_write": true,
+              "private_directories": 7,
+              "private_files": 9,
+              "private_sockets": 4,
+              "privileged": false
+            },
+            "pending_jobs": 0,
+            "profiles": 1
+          },
+          "peers": {
+            "a": {
+              "before": {
+                "bytes_per_second": 25540379,
+                "elapsed_ns": 5777792,
+                "max_ns": 683583,
+                "median_ns": 615291,
+                "reads": 12,
+                "verified_bytes": 147567
+              },
+              "continuous_reads": 14,
+              "during_service": {
+                "bytes_per_second": 23400734,
+                "elapsed_ns": 6306084,
+                "max_ns": 711250,
+                "median_ns": 624125,
+                "reads": 12,
+                "verified_bytes": 147567
+              },
+              "seed_to_first_piece_ns": 7054625,
+              "tracker": {
+                "announces": 7,
+                "periodic": 5,
+                "stopped_acknowledged": true,
+                "wire_bytes": 491853
+              }
+            },
+            "b": {
+              "before": {
+                "bytes_per_second": 25443862,
+                "elapsed_ns": 5799709,
+                "max_ns": 704042,
+                "median_ns": 608021,
+                "reads": 12,
+                "verified_bytes": 147567
+              },
+              "continuous_reads": 14,
+              "during_service": {
+                "bytes_per_second": 25206639,
+                "elapsed_ns": 5854291,
+                "max_ns": 771500,
+                "median_ns": 567542,
+                "reads": 12,
+                "verified_bytes": 147567
+              },
+              "seed_to_first_piece_ns": 3895584,
+              "tracker": {
+                "announces": 7,
+                "periodic": 5,
+                "stopped_acknowledged": true,
+                "wire_bytes": 508237
+              }
+            }
+          },
+          "physical_files": 1,
+          "workload": {
+            "block_bytes": 16384,
+            "cache": "warm",
+            "concurrent_seeds": 2,
+            "full_reads_per_window": 3,
+            "new_payload_budget_bytes": 0,
+            "payload_bytes": 49189,
+            "spending_budget_mbp": 0
+          }
+        },
+        "status": "passed"
+      },
+      "season": {
+        "elapsed_ns": 3214117958,
+        "observed": {
+          "names": 11,
+          "original_peer_reads": {
+            "A": 65,
+            "B": 65
+          },
+          "physical_files": 10
+        },
+        "status": "passed"
+      },
+      "season_pack": {
+        "elapsed_ns": 9057015792,
+        "observed": {
+          "original_peer_reads": {
+            "a": 27,
+            "b": 27
+          },
+          "physical_files": 10,
+          "received_bytes": 393512
+        },
+        "status": "passed"
+      },
+      "standalone": {
+        "elapsed_ns": 6252393333,
+        "observed": {
+          "names": 4,
+          "original_peer_reads": {
+            "A": 127,
+            "B": 127
+          },
+          "physical_files": 3
+        },
+        "status": "passed"
+      },
+      "storage_owner": {
+        "elapsed_ns": 10412058500,
+        "observed": {
+          "executable_sha256": {
+            "monarr-storaged": "eec99338aa5c289550694c2d1dab397aa5bf7c68187ece79dde58f83540da2c8",
+            "tests": "a3957319d9a68ff8a985bc7897e0c24e560c7f77e9e8c8760000a13ecc49cd79"
+          },
+          "passed": 39
+        },
+        "status": "passed"
+      }
+    },
+    "executable_sha256": {
+      "monarr": "774da718714a2b027b8fa11622269dba30144990901fa9c0299d183d3c0b2227",
+      "monarr-storaged": "7654e8426fba722f7f3bedcca7c85d9d90bc4a75d29e4f51c8f4ecf7d43db333",
+      "monarrbt": "f9f015cef1de85fce04a8eec18436e5112d195dc3ddcaa300183b4b4e625ab22",
+      "myceliumd": "4302033b884e68791b3ae49eb8b7a3397c82ea4baa6d268197c293689b8e8789"
+    },
+    "format": 1,
+    "ok": true,
+    "platform": {
+      "arch": "arm64",
+      "logical_cpus": 16,
+      "release": "25.6.0",
+      "system": "Darwin"
+    },
+    "production_qualified": false,
+    "source": {
+      "commit": "6cc61fe67a086fc01090f73990551481e3fde508",
+      "dirty": true,
+      "drivers_sha256": "ecd45e1b521e48c845a5a4522d157f10bb4525332e59495d3d5aa79147174d80"
+    },
+    "started_utc": 1798894982,
+    "suite": "smoke",
+    "synthetic": true
+  },
+  "extended": {
+    "cases": {
+      "direct": {
+        "elapsed_ns": 6282061667,
+        "observed": {
+          "film_bytes": 82034,
+          "film_replay_bytes": 0,
+          "physical_files_per_pool": 4,
+          "resumed_bytes": 34771,
+          "season_bytes": 200419,
+          "season_replay_bytes": 0
+        },
+        "status": "passed"
+      },
+      "governance": {
+        "elapsed_ns": 39655569667,
+        "observed": {
+          "members": 2,
+          "roster": [
+            5,
+            4
+          ]
+        },
+        "status": "passed"
+      },
+      "integrated": {
+        "elapsed_ns": 130894229292,
+        "observed": {
+          "film_bytes": 82034,
+          "film_replay_bytes": 0,
+          "physical_files_per_pool": 4,
+          "resumed_bytes": 34771,
+          "season_bytes": 200419,
+          "season_replay_bytes": 0
+        },
+        "status": "passed"
+      },
+      "prefix": {
+        "elapsed_ns": 4615537042,
+        "observed": {
+          "held_at_bytes": 16384,
+          "original_bytes": 32768,
+          "preview_download_bytes": 0,
+          "proposed_bytes": 49189
+        },
+        "status": "passed"
+      },
+      "received": {
+        "elapsed_ns": 327334742750,
+        "observed": {
+          "distinct_witnesses": 2,
+          "observer_payload_files": 0,
+          "replay_added_mbp": 0,
+          "samples_per_check": 8
+        },
+        "status": "passed"
+      },
+      "renewal": {
+        "elapsed_ns": 24351886000,
+        "observed": {
+          "epoch_revision": 1,
+          "listener_preserved": true,
+          "renewed_before_expiry": true
+        },
+        "status": "passed"
+      },
+      "rewards": {
+        "elapsed_ns": 158521186542,
+        "observed": {
+          "distinct_witnesses": 2,
+          "observer_payload_files": 0,
+          "replay_added_mbp": 0,
+          "samples_per_check": 8
+        },
+        "status": "passed"
+      },
+      "same_lease": {
+        "elapsed_ns": 83341716000,
+        "observed": {
+          "distinct_witnesses": 2,
+          "observer_payload_files": 0,
+          "replay_added_mbp": 0,
+          "samples_per_check": 8
+        },
+        "status": "passed"
+      },
+      "storage_startup": {
+        "elapsed_ns": 149457763458,
+        "observed": {
+          "outage_seconds": 70.292,
+          "physical_files": 1,
+          "pool_changes": 0,
+          "premature_announces": 0,
+          "waiting_seconds": 70.143,
+          "writers": 0
+        },
+        "status": "passed"
+      }
+    },
+    "executable_sha256": {
+      "membership_helper": "9a07a7a812654ab6c9bb95c1659ab62c0427893a1e1152d54cc14ff2d97a8ade",
+      "monarr": "774da718714a2b027b8fa11622269dba30144990901fa9c0299d183d3c0b2227",
+      "monarr-storaged": "7654e8426fba722f7f3bedcca7c85d9d90bc4a75d29e4f51c8f4ecf7d43db333",
+      "monarrbt": "f9f015cef1de85fce04a8eec18436e5112d195dc3ddcaa300183b4b4e625ab22",
+      "mycelium-renewald": "27e3a35a93416ea70543a3fb08fcb7b78ab8eaa03d75d30d3bb65c54af7f176a",
+      "myceliumd": "4302033b884e68791b3ae49eb8b7a3397c82ea4baa6d268197c293689b8e8789",
+      "test_helper": "0adeddf1054405c2e17002fd58be56ecd7c7630a15cd4ebb6b5a12a846768752"
+    },
+    "format": 1,
+    "ok": true,
+    "platform": {
+      "arch": "arm64",
+      "logical_cpus": 16,
+      "release": "25.6.0",
+      "system": "Darwin"
+    },
+    "production_qualified": false,
+    "source": {
+      "commit": "6cc61fe67a086fc01090f73990551481e3fde508",
+      "dirty": true,
+      "drivers_sha256": "ecd45e1b521e48c845a5a4522d157f10bb4525332e59495d3d5aa79147174d80"
+    },
+    "started_utc": 1798895051,
+    "suite": "extended",
+    "synthetic": true
+  }
+}

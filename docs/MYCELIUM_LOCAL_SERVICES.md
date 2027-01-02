@@ -4,6 +4,8 @@
 
 For embedded deployments, follow the [CAPMail bridge upgrade procedure](operations/mycelium-capmail-privacy.md) on both contacts. Keep existing tracker jobs running under their current owner.
 
+Start with the [M0 local baseline](operations/mycelium-m0.md) for a single command that checks migration, storage, tracker reads, privacy controls and season reuse on disposable fixtures.
+
 ## Check a season with episodes 4 and 9 already seeding
 
 Run the [season exercise](../scripts/verify_mycelium_season_pack.py) with trusted native executables after building the services below. The standard `verify_mycelium_ecosystem.sh` exercise also runs this check. It uses generated files, two isolated households and three private loopback trackers.

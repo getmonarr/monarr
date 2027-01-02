@@ -182,11 +182,11 @@ def membership_roundtrip(authority, member, addr):
         assert set(setup["old"]) == {"lease", "membership", "swarm_id"}
         execute("flyctl", "ssh", "sftp", "put", "-a", member.app, "--mode", "0600", str(bootstrap), member.temp + "/bootstrap.json")
         member.sh(f"chown {member.user} bootstrap.json; test ! -e {member.area}/bootstrap.json; mv bootstrap.json {member.area}/bootstrap.json")
-    with ThreadPoolExecutor(2) as workers:
+    with ThreadPoolExecutor(1) as workers:
         client = workers.submit(member.run, "renewal-client", relay)
-        rotate = workers.submit(authority.run, "renewal-rotate")
+        member.run("renewal-applied")
+        authority.run("renewal-rotate")
         result = json.loads(client.result())
-        rotate.result()
 
     result["relay_requests_accepted"] = int(authority.run("renewal-close"))
     assert result["synthetic"] and result["transport_ready"] and result["denied_wrong_token"]

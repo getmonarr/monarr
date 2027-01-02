@@ -1,17 +1,68 @@
 """Offline checks for the synthetic Fly rehearsal. No remote calls or credentials."""
+from contextlib import redirect_stdout
+import io
+import ipaddress
 import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from verify_mycelium_fly import (
     check_entries,
     check_grant_denials,
     check_grant_previews,
+    membership_roundtrip,
     tracker_evidence,
     tracker_transcript,
 )
+
+
+class RenewalTests(unittest.TestCase):
+    def test_only_the_member_can_signal_the_first_revision_is_installed(self):
+        authority = Mock(app="authority", area="issuer")
+        member = Mock(app="receiver", area="member", user="fixture", temp="staging")
+        started, applied, rotated = (threading.Event() for _ in range(3))
+
+        def transfer(*args):
+            if args[3] == "get":
+                setup = dict(token="fixture", tls_root_der="fixture",
+                             old=dict(lease="expired", membership={}, swarm_id="fixture"))
+                Path(args[-1]).write_text(json.dumps(setup))
+
+        def issuer(command, *_):
+            if command == "renewal-authority":
+                return "[::1]:23456"
+            if command == "renewal-rotate":
+                self.assertTrue(applied.is_set())
+                rotated.set()
+                return ""
+            self.assertEqual(command, "renewal-close")
+            return "2"
+
+        def receiver(command, *_):
+            if command == "renewal-member-key":
+                return "x"*43
+            if command == "renewal-applied":
+                self.assertTrue(started.wait(5))
+                self.assertFalse(rotated.is_set())
+                applied.set()
+                return ""
+            self.assertEqual(command, "renewal-client")
+            started.set()
+            self.assertTrue(rotated.wait(5))
+            return json.dumps(dict(synthetic=True, transport_ready=True, denied_wrong_token=True,
+                                   mailbox_used=False, repeated_request=False, state_before="EXPIRED",
+                                   state_after="ACTIVE", lease_ttl_secs=120, psk_ttl_secs=120,
+                                   listener_preserved=True, renewed_before_expiry=True, epoch_revision=1))
+
+        member.run.side_effect = receiver
+        authority.run.side_effect = issuer
+        with patch("verify_mycelium_fly.execute", side_effect=transfer), redirect_stdout(io.StringIO()):
+            result = membership_roundtrip(authority, member, ipaddress.ip_address("::1"))
+        self.assertEqual(result["relay_requests_accepted"], 2)
 
 
 def transcript():

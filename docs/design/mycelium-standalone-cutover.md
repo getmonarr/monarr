@@ -6,7 +6,9 @@ Companion to the [standalone implementation plan](mycelium-standalone-plan.md) �
 
 ## 1. Confirm the baseline
 
-At this revision [the workspace](../../Cargo.toml#L1) contains `monarr-swarm`, `monarr-bt` and an offline root tool. The UI builds separately. The [current CLI](../../bin/monarr/src/swarm_cli.rs#L460) starts a Monarr runtime, and [current operations](../OPERATIONS.md#L433) require exclusive access. An installed standalone daemon, cross-process storage authority and general independent MonarrBT app are future deliverables.
+**Current check.** The measurements below describe the historical `a8dda7f` baseline. Run the [M0 checks](../operations/mycelium-m0.md) on the candidate build. The current [migration test](../../crates/monarr-swarm/src/tests.rs#L537) opens v5 explicitly and separately upgrades v4 to the current schema. [Recovery coverage](../../crates/monarr-swarm/src/tests/migration_recovery.rs) now checks an interrupted v5 → v6 upgrade and metadata-only restore. Live installation and identity handoff remain separate gates.
+
+At `a8dda7f`, the workspace contained `monarr-swarm`, `monarr-bt` and an offline root tool. The UI built separately. The embedded CLI started a Monarr runtime and required exclusive access. The [standalone services](../MYCELIUM_LOCAL_SERVICES.md) now have separate local exercises.
 
 Run from the worktree root with the repository's Rust turnstile. Use separate build targets for different worktrees. Loopback sockets are needed for the isolated fixtures.
 
@@ -22,10 +24,10 @@ Run from the worktree root with the repository's Rust turnstile. Use separate bu
 | Measured result | Meaning for the extraction |
 |---|---|
 | 12 distinct `monarr-*` packages in the normal tree including `monarr-swarm`. `monarr-db` also arrives through storage and BT. `monarr-kernel` also arrives through BT. No public-discovery feature appeared in this private tree. | Track transitive paths and file opens separately. This dependency shape does not establish that the database is accessed at runtime. |
-| 51 of 52 library tests passed with loopback available, including disabled mode, exclusive WAL crash recovery, isolation, restart of repair receipts, CAPMail and ledger checks. One failure reproduced alone. | Keep these fixtures. Treat the migration test as an unresolved release gate. This is a baseline of the current embedded runtime. |
+| 51 of 52 library tests passed with loopback available, including disabled mode, exclusive WAL crash recovery, isolation, restart of repair receipts, CAPMail and ledger checks. One failure reproduced alone. | The migration failure blocked qualification at that revision. Keep these fixtures and rerun the current checks on each candidate. |
 | All four [authenticated loopback transfer tests](../../crates/monarr-swarm/tests/swarm_live_transfer_e2e.rs#L159) passed, covering transfer and receipts, partial-peer fallback, stalled peer cancellation and incomplete final files. | Extend to separately installed processes. Existing tests permit legacy staging and cannot prove zero temporary copies or cross-seed continuity. |
 
-**First patch to schedule.** [The migration test](../../crates/monarr-swarm/src/tests.rs#L530) opens the default database after v4 and expects 5. [The current schema](../../crates/monarr-swarm/src/db.rs#L27) is 6. The observed value was 6. [The migrator](../../crates/monarr-swarm/src/db.rs#L823) names snapshots by destination version, so changing only the number would leave the later `pre-v5` assertion suspect.
+**Historical failure and regression checklist.** The original test opened the default database after v4 and expected 5 when the schema had reached 6. The migrator names snapshots by destination version. Keep the explicit version steps below as the [schema](../../crates/monarr-swarm/src/db.rs#L25) advances.
 
 - Preserve a targeted v4 → v5 step using the existing explicit migration helper. Assert the original generation, verified-map behavior, the v4 snapshot, file permissions and integrity.
 - Add a v5 → v6 step. Check [`submission_marker`](../../crates/monarr-swarm/src/db.rs#L997), legacy nulls, previous generations, request and lease rows and a valid `pre-v6` snapshot containing v5.

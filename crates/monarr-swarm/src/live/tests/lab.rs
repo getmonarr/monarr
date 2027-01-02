@@ -244,6 +244,11 @@ async fn member_renew() {
                         }
                         check_neighbor(&bootstrap, &t, 0).await;
                         first = Some((key, lease, t));
+                        // The relay reserves a nonce before its final bundle
+                        // recheck. Only the receiver can confirm installation.
+                        if bootstrap.get("peer").is_none() {
+                            save("renewal-v0.ready", b"1");
+                        }
                     }
                     (Some((previous, old, listener)), 1) => {
                         assert_ne!(&key, previous);

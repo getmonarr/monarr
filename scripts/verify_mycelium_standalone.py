@@ -658,6 +658,8 @@ def verify(lab):
     assert observed["names"] == 4 and observed["physical_files"] == 3
     print("PASS  Independent comparison preserved all three original names and files plus one library link", flush=True)
     print("PASS  Independent catalog after unpairing. One episode inode per member.", flush=True)
+    return dict(physical_files=observed["physical_files"], names=observed["names"],
+                original_peer_reads=reads)
 
 
 def season(lab):
@@ -759,6 +761,19 @@ def season(lab):
         assert observed["logical_bytes"] == sum(map(len, episodes))
         print("PASS  Season inventory preserved the original episode and found zero duplicate files", flush=True)
     print("PASS  Mycelium to MonarrBT pack, Monarr episode 6, 11 names for 10 physical files, peer reads", reads, flush=True)
+    return dict(physical_files=observed["physical_files"], names=observed["names"],
+                original_peer_reads=reads)
+
+
+def run_case(binaries, check):
+    if not __debug__:
+        raise RuntimeError("Run without -O so assertions are enabled")
+    with tempfile.TemporaryDirectory(prefix="myc-", dir="/tmp") as work:
+        lab = Lab(Path(work).resolve(), binaries)
+        try:
+            return check(lab)
+        finally:
+            lab.close()
 
 
 def main():
@@ -768,12 +783,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=REPO / "target/debug")
     args = parser.parse_args()
     for check in (verify, season):
-        with tempfile.TemporaryDirectory(prefix="myc-", dir="/tmp") as work:
-            lab = Lab(Path(work).resolve(), args.bin_dir.resolve())
-            try:
-                check(lab)
-            finally:
-                lab.close()
+        run_case(args.bin_dir.resolve(), check)
 
 
 if __name__ == "__main__":
