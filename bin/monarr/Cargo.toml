@@ -174,7 +174,7 @@ monarr-web = { workspace = true, optional = true }
 mycelium-api.workspace = true
 mycelium-client = { workspace = true, features = ["cli"] }
 signal-hook = "0.3"
-nix = { version = "0.29", features = ["user", "signal", "process"] }
+nix = { version = "0.32", features = ["user", "signal", "process"] }
 rustix = { workspace = true, features = ["termios", "process"] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
