@@ -30,7 +30,7 @@ hound = "3.5"
 rust_h264 = "0.6.1"
 rust_h265 = "0.5.0"
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
-less-avc = "=0.1.5"
+less-avc = "=0.1.6"
 mp4-atom = "0.17.1"
 containr = { version = "0.2", features = ["mp4", "mkv"] }
 serde.workspace = true
